@@ -1,11 +1,16 @@
 [package]
 name = "spawnbox-client"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://github.com/TulipFarm/spawnbox"
+documentation = "https://docs.rs/spawnbox-client"
+readme = "README.md"
 description = "Async Rust HTTP client SDK for the self-hosted Spawnbox sandbox runtime"
+keywords = ["spawnbox", "sandbox", "microvm", "firecracker", "sdk"]
+categories = ["api-bindings", "asynchronous"]
 
 [lints]
 workspace = true

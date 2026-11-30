@@ -1,0 +1,76 @@
+name: Release spawnbox-client
+
+# Tagging `spawnbox-client-vX.Y.Z` verifies the crate, publishes it to crates.io,
+# and creates a GitHub Release with notes from `crates/spawnbox-client/CHANGELOG.md`.
+# Running manually via workflow_dispatch performs a dry-run verification without publishing.
+on:
+  push:
+    tags: ["spawnbox-client-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Verify crate version matches tag
+        if: startsWith(github.ref, 'refs/tags/spawnbox-client-v')
+        run: |
+          tag_version="${GITHUB_REF_NAME#spawnbox-client-v}"
+          crate_version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "spawnbox-client") | .version')"
+          echo "tag=${tag_version} crate=${crate_version}"
+          test "$tag_version" = "$crate_version"
+
+      - name: Check formatting, lints, and tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy -p spawnbox-client --all-targets --locked -- -D warnings
+          cargo test -p spawnbox-client --locked
+
+      - name: Dry-run package verification
+        run: cargo publish --dry-run -p spawnbox-client --locked
+
+      - name: Publish to crates.io
+        if: startsWith(github.ref, 'refs/tags/spawnbox-client-v')
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not configured" >&2
+            exit 1
+          fi
+          cargo publish -p spawnbox-client --locked
+
+      - name: Extract changelog notes
+        if: startsWith(github.ref, 'refs/tags/spawnbox-client-v')
+        run: |
+          version="${GITHUB_REF_NAME#spawnbox-client-v}"
+          awk -v ver="$version" '
+            $0 ~ "^## \\[" ver "\\]" { in_section = 1; next }
+            in_section && /^## \[/ { exit }
+            in_section { print }
+          ' crates/spawnbox-client/CHANGELOG.md > release-notes.md
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/spawnbox-client-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -s release-notes.md ]; then
+            gh release create "$GITHUB_REF_NAME" \
+              --title "spawnbox-client v${GITHUB_REF_NAME#spawnbox-client-v}" \
+              --notes-file release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "spawnbox-client v${GITHUB_REF_NAME#spawnbox-client-v}" \
+              --generate-notes
+          fi
