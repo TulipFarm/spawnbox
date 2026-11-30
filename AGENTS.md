@@ -32,6 +32,7 @@
 | `crates/spawn-egress`   | Network egress policy enforcement                        |
 | `crates/spawn-proto`    | Shared protocol definitions                              |
 | `crates/spawn-bench`    | Sandbox benchmarks                                       |
+| `crates/spawnbox`       | Official async Rust SDK (`spawnbox` crate on crates.io)  |
 | `crates/spawnbox-cli`   | CLI client                                               |
 | `guest/`, `templates/`  | Guest rootfs/kernel setup and sandbox templates          |
 | `deploy/`, `scripts/`   | Deployment manifests and helper scripts                  |
