@@ -1,6 +1,6 @@
-name: Verify spawnbox-client release
+name: Verify spawnbox crate release
 
-# Dry-run verification of the `spawnbox-client` crate before a local `cargo publish`.
+# Dry-run verification of the `spawnbox` crate before a local `cargo publish`.
 on:
   workflow_dispatch:
 
@@ -19,8 +19,8 @@ jobs:
       - name: Check formatting, lints, and tests
         run: |
           cargo fmt --all -- --check
-          cargo clippy -p spawnbox-client --all-targets --locked -- -D warnings
-          cargo test -p spawnbox-client --locked
+          cargo clippy -p spawnbox --all-targets --locked -- -D warnings
+          cargo test -p spawnbox --locked
 
       - name: Dry-run package verification
-        run: cargo publish --dry-run -p spawnbox-client --locked
+        run: cargo publish --dry-run -p spawnbox --locked

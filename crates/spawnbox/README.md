@@ -1,4 +1,4 @@
-# spawnbox-client
+# spawnbox
 
 Async Rust HTTP client SDK for the self-hosted Spawnbox sandbox runtime.
 
@@ -7,10 +7,10 @@ Async Rust HTTP client SDK for the self-hosted Spawnbox sandbox runtime.
 ```rust,no_run
 use std::time::Duration;
 use serde_json::json;
-use spawnbox_client::{ForwardClient, Method, SpawnboxClient};
+use spawnbox::{ForwardClient, Method, SpawnboxClient};
 
 #[tokio::main]
-async fn main() -> spawnbox_client::Result<()> {
+async fn main() -> spawnbox::Result<()> {
     let client = SpawnboxClient::new("http://127.0.0.1:8080", "sbx_api_key")?;
 
     client.ensure_tenant("default", None).await?;

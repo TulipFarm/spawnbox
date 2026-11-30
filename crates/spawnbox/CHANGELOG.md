@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `spawnbox-client` are documented in this file.
+All notable changes to `spawnbox` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

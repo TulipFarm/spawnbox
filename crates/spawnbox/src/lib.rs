@@ -426,7 +426,7 @@ pub fn encode_path_segment(segment: &str) -> String {
 fn build_http_client() -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(reqwest::Client::builder()
-        .user_agent(concat!("spawnbox-client/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("spawnbox/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
 
