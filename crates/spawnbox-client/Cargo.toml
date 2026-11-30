@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/TulipFarm/spawnbox"
 documentation = "https://docs.rs/spawnbox-client"
 readme = "README.md"
 description = "Async Rust HTTP client SDK for the self-hosted Spawnbox sandbox runtime"
