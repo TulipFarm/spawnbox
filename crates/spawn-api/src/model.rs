@@ -1709,11 +1709,10 @@ mod tests {
         Ok(spec)
     }
 
-    #[test]
-    fn repo_templates_are_valid() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+    fn check_templates_dir(rel: &str) -> usize {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         let mut count = 0;
-        for entry in std::fs::read_dir(dir).unwrap() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|ext| ext == "json") {
                 let spec = template(&std::fs::read_to_string(&path).unwrap())
@@ -1725,7 +1724,17 @@ mod tests {
                 count += 1;
             }
         }
-        assert!(count > 0);
+        count
+    }
+
+    #[test]
+    fn repo_templates_are_valid() {
+        assert!(check_templates_dir("../../templates") > 0);
+    }
+
+    #[test]
+    fn example_templates_are_valid() {
+        assert!(check_templates_dir("../../templates/examples") >= 4);
     }
 
     #[test]

@@ -1,0 +1,15 @@
+{
+  "name": "python-data",
+  "base": "python:3.12-slim-bookworm",
+  "setup": [
+    "python3 -m venv /opt/venv",
+    "/opt/venv/bin/pip install --no-cache-dir numpy==2.2.6 pandas==2.2.3 matplotlib==3.10.3"
+  ],
+  "warmup": ["/opt/venv/bin/python -c 'import numpy, pandas, matplotlib'"],
+  "env": {
+    "MPLBACKEND": "Agg",
+    "PATH": "/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "VIRTUAL_ENV": "/opt/venv"
+  },
+  "resources": {"vcpus": 2, "memory_mib": 2048, "disk_gib": 10}
+}

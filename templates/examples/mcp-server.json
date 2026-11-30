@@ -1,0 +1,19 @@
+{
+  "name": "mcp-server",
+  "base": "node:26-bookworm-slim",
+  "setup": [
+    "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-pip python3-venv git ca-certificates && rm -rf /var/lib/apt/lists/*",
+    "python3 -m venv /opt/mcp-venv && /opt/mcp-venv/bin/pip install --no-cache-dir mcp==1.9.4 uvicorn==0.34.3",
+    "npm install -g --no-fund --no-audit tsx@4.19.4"
+  ],
+  "warmup": [
+    "node --version",
+    "python3 --version",
+    "/opt/mcp-venv/bin/python -c 'import mcp'"
+  ],
+  "env": {
+    "PATH": "/opt/mcp-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "VIRTUAL_ENV": "/opt/mcp-venv"
+  },
+  "resources": {"vcpus": 2, "memory_mib": 1024, "disk_gib": 10}
+}
