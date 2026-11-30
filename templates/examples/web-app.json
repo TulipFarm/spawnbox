@@ -1,6 +1,6 @@
 {
   "name": "web-app",
-  "base": "node:22-bookworm-slim",
+  "base": "node:26-bookworm-slim",
   "setup": [
     "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*",
     "npm install -g --no-fund --no-audit pnpm@10.11.0"

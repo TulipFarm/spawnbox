@@ -1,6 +1,6 @@
 {
   "name": "browser-playwright",
-  "base": "node:22-bookworm-slim",
+  "base": "node:26-bookworm-slim",
   "setup": [
     "npm install -g --no-fund --no-audit playwright@1.52.0",
     "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright playwright install --with-deps chromium && chmod -R a+rX /opt/ms-playwright && rm -rf /var/lib/apt/lists/*"

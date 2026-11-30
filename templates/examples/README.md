@@ -6,9 +6,9 @@ not auto-built by `deploy/install.sh`; build only the ones you need.
 
 | File | Template name | Base image | Resources | Purpose |
 | --- | --- | --- | --- | --- |
-| `browser-playwright.json` | `browser-playwright` | `node:22-bookworm-slim` | 2 vCPU, 2048 MiB, 20 GiB | Headless Chromium + Playwright on Node.js 22 (non-root safe) |
-| `web-app.json` | `web-app` | `node:22-bookworm-slim` | 2 vCPU, 2048 MiB, 20 GiB | Node.js 22 LTS + pnpm runtime for Next.js, Vite, or Express services |
-| `mcp-server.json` | `mcp-server` | `node:22-bookworm-slim` | 2 vCPU, 1024 MiB, 10 GiB | Node.js 22 LTS (`tsx`) + Python 3 (`mcp`, `uvicorn`) for Streamable HTTP MCP servers |
+| `browser-playwright.json` | `browser-playwright` | `node:26-bookworm-slim` | 2 vCPU, 2048 MiB, 20 GiB | Headless Chromium + Playwright on Node.js 26 (non-root safe) |
+| `web-app.json` | `web-app` | `node:26-bookworm-slim` | 2 vCPU, 2048 MiB, 20 GiB | Node.js 26 + pnpm runtime for Next.js, Vite, or Express services |
+| `mcp-server.json` | `mcp-server` | `node:26-bookworm-slim` | 2 vCPU, 1024 MiB, 10 GiB | Node.js 26 (`tsx`) + Python 3 (`mcp`, `uvicorn`) for Streamable HTTP MCP servers |
 | `python-data.json` | `python-data` | `python:3.12-slim-bookworm` | 2 vCPU, 2048 MiB, 10 GiB | Python 3.12 virtualenv with `numpy`, `pandas`, and headless `matplotlib` |
 
 ## Usage
