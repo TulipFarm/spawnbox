@@ -400,12 +400,11 @@ impl ForwardClient {
         let mut builder = self
             .http
             .request(method, url)
-            .header("X-Spawnbox-Sandbox", sandbox_id)
-            .header("X-Spawnbox-Port", port.to_string());
+            .header("x-spawnbox-target", format!("{sandbox_id}:{port}"));
         if let Some(key) = self.forward_api_key.as_deref()
             && !key.is_empty()
         {
-            builder = builder.header("X-Spawnbox-Forward-Key", key);
+            builder = builder.header("x-spawnbox-key", key);
         }
         builder
     }
@@ -862,21 +861,11 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].path, "/events");
         assert_eq!(
-            reqs[0]
-                .headers
-                .get("x-spawnbox-sandbox")
-                .map(String::as_str),
-            Some("sbx_abc")
+            reqs[0].headers.get("x-spawnbox-target").map(String::as_str),
+            Some("sbx_abc:3000")
         );
         assert_eq!(
-            reqs[0].headers.get("x-spawnbox-port").map(String::as_str),
-            Some("3000")
-        );
-        assert_eq!(
-            reqs[0]
-                .headers
-                .get("x-spawnbox-forward-key")
-                .map(String::as_str),
+            reqs[0].headers.get("x-spawnbox-key").map(String::as_str),
             Some("fwd_secret")
         );
     }

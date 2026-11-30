@@ -5,6 +5,11 @@ All notable changes to `spawnbox` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-11-30
+
+### Fixed
+- `ForwardClient::request` now sends the `x-spawnbox-target: <sandbox_id>:<port>` and `x-spawnbox-key` headers expected by `spawn-api`'s app-forward gateway.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added
