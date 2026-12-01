@@ -1,5 +1,3 @@
-//! Where `spawnbox login` keeps the server URL and API key.
-
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +10,6 @@ pub struct Config {
     pub key: Option<String>,
 }
 
-/// `$XDG_CONFIG_HOME/spawnbox/config.json`, else `~/.config/spawnbox/config.json`.
 pub fn path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
@@ -31,7 +28,6 @@ pub fn load(path: &Path) -> Result<Config> {
     }
 }
 
-/// Writes the file readable only by its owner, because it holds the key.
 pub fn save(path: &Path, config: &Config) -> Result<()> {
     let dir = path.parent().context("config path has no parent")?;
     create_private_dir(dir).with_context(|| format!("create {}", dir.display()))?;

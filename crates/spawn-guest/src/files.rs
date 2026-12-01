@@ -1,7 +1,3 @@
-//! The `Files` and `Image` services. File calls run on blocking threads with
-//! the filesystem uid and gid of the requested user, so permissions and
-//! ownership match what that user's commands would see.
-
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -26,7 +22,6 @@ pub const CHUNK: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_PATH: usize = 4096;
 
-/// `_IOWR('X', 119, int)` from `linux/fs.h`.
 const FIFREEZE: u32 = 0xC004_5877;
 
 pub type ReadSender = mpsc::Sender<Result<ReadChunk, Status>>;
@@ -47,7 +42,6 @@ pub fn user(name: &str) -> Result<User, Status> {
         .ok_or_else(|| Status::invalid_argument(format!("no such user: {name}")))
 }
 
-/// Runs `work` on a blocking thread as `user` for file permission checks.
 async fn as_user<T: Send + 'static>(
     user: User,
     path: PathBuf,
@@ -61,12 +55,10 @@ async fn as_user<T: Send + 'static>(
     .map_err(|error| Status::internal(format!("file task failed: {error}")))?
 }
 
-/// Filesystem ids of the current thread, set back to root on drop.
 struct FsIds;
 
 impl FsIds {
     fn switch(uid: Uid, gid: Gid) -> Self {
-        // gid first: after giving up uid 0 the thread may not change it.
         setfsgid(gid);
         setfsuid(uid);
         Self
@@ -135,12 +127,9 @@ pub async fn stat(path: &str, user_name: &str) -> Result<FileInfo, Status> {
     .await
 }
 
-/// Opens a regular file and returns its info. Streaming the bytes is
-/// `send_file`'s job.
 pub async fn open(path: &str, user_name: &str) -> Result<(File, FileInfo), Status> {
     let (path, user) = (resolve(path)?, user(user_name)?);
     as_user(user, path, |path| {
-        // Non-blocking, so opening a FIFO cannot hang the agent.
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -157,7 +146,6 @@ pub async fn open(path: &str, user_name: &str) -> Result<(File, FileInfo), Statu
     .await
 }
 
-/// Sends the file's info, then at most `info.size` bytes of it.
 pub async fn send_file(file: File, info: FileInfo, tx: ReadSender) {
     let size = info.size;
     let path = info.path.clone();
@@ -187,8 +175,6 @@ pub async fn send_file(file: File, info: FileInfo, tx: ReadSender) {
     }
 }
 
-/// Writes to a temporary file next to the target and renames it into place
-/// once the stream commits.
 pub async fn write(mut stream: Streaming<WriteChunk>) -> Result<FileInfo, Status> {
     let header = match stream.message().await?.and_then(|c| c.chunk) {
         Some(WritePart::Header(header)) => header,
@@ -227,8 +213,6 @@ pub async fn write(mut stream: Streaming<WriteChunk>) -> Result<FileInfo, Status
         })
         .await?
     };
-    // Also removes the partial file when the host cancels the upload, which
-    // drops this future at an await.
     let _guard = TempFile(temp.clone());
 
     let mut file = tokio::fs::File::from_std(file);
@@ -255,7 +239,6 @@ pub async fn write(mut stream: Streaming<WriteChunk>) -> Result<FileInfo, Status
     .await;
     drop(file);
     copied?;
-    // After the rename the guard's unlink finds nothing.
     as_user(user, path, move |path| {
         fs::rename(&temp, path)?;
         Ok(info(display(path), &fs::metadata(path)?))
@@ -283,7 +266,6 @@ pub async fn list(path: &str, user_name: &str) -> Result<ListResponse, Status> {
             }
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            // An entry removed while listing is skipped.
             if let Ok(meta) = entry.metadata() {
                 entries.push(info(name, &meta));
             }
@@ -313,17 +295,14 @@ pub async fn remove(path: &str, user_name: &str, recursive: bool) -> Result<(), 
     .await
 }
 
-/// Flushes and freezes the writable disk. Writes to it block from now on.
 pub async fn seal() -> Result<(), Status> {
     tokio::task::spawn_blocking(|| {
         nix::unistd::sync();
-        // Under gVisor the host unmounts the layer after the container stops.
         if crate::under_gvisor() {
             return Ok(());
         }
         let dir = File::open(UPPER_MOUNT)?;
-        // SAFETY: `dir` is an open descriptor for the whole call, and
-        // FIFREEZE takes no pointer argument (the third value is unused).
+        // SAFETY: `dir` is an open descriptor for the whole call and FIFREEZE takes no pointer argument.
         let result = unsafe { libc::ioctl(dir.as_raw_fd(), FIFREEZE as libc::Ioctl, 0) };
         if result == 0 {
             Ok(())
@@ -336,7 +315,6 @@ pub async fn seal() -> Result<(), Status> {
     .map_err(|error| Status::internal(format!("freeze {UPPER_MOUNT}: {error}")))
 }
 
-/// Unique enough for a temporary file name; `create_new` catches the rest.
 fn unique() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()

@@ -10,7 +10,6 @@ use nix::unistd::{chdir, pivot_root};
 use crate::reaper::Reaper;
 use crate::supervisor::{self, Supervisor};
 
-/// Where the writable disk stays mounted after the switch to the overlay.
 pub const UPPER_MOUNT: &str = "/spawn/upper";
 
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -29,16 +28,9 @@ const DEV: Mount = Mount {
     data: "mode=0755",
 };
 
-/// Writable layer for the root filesystem. Without it the guest keeps the
-/// upper layer in memory. The host attaches disks in a fixed order; see
-/// `spawn_node::node::Node::boot`.
 const UPPER_DISK: &str = "/dev/vdb";
-/// Read-only layer from a template build, between the base disk and the
-/// writable layer. Only templates with setup steps have one. It comes after
-/// the volume disks.
 const LAYER_DISK: &str = "/dev/vdk";
 
-/// Mounted after the root overlay is in place.
 const MOUNTS: &[Mount] = &[
     Mount {
         target: "/proc",
@@ -70,7 +62,6 @@ const MOUNTS: &[Mount] = &[
         flags: MsFlags::MS_NOSUID.union(MsFlags::MS_NOEXEC),
         data: "newinstance,ptmxmode=0666,mode=0620,gid=5",
     },
-    // Chromium crashes with a small /dev/shm.
     Mount {
         target: "/dev/shm",
         fstype: "tmpfs",
@@ -97,8 +88,6 @@ pub fn run() -> ExitCode {
         prepare_vm();
     }
 
-    // Reaps every orphan, and tells the agent's and the services' starters
-    // when their children exit.
     let reaper = Reaper::pid1();
     start_supervisor(&reaper);
 
@@ -127,8 +116,6 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// Runs the services' supervisor on its own thread, so it outlives the
-/// agent.
 fn start_supervisor(reaper: &std::sync::Arc<Reaper>) {
     let supervisor = Supervisor::new(supervisor::Config::vm(), std::sync::Arc::clone(reaper));
     let started = std::thread::Builder::new()
@@ -155,8 +142,6 @@ fn start_supervisor(reaper: &std::sync::Arc<Reaper>) {
     }
 }
 
-/// Mounts `/dev`, the root overlay and the rest. Under gVisor, runsc and the
-/// OCI bundle do this.
 fn prepare_vm() {
     if let Err(error) = mount_one(&DEV) {
         eprintln!("spawn-guest: mount /dev failed: {error}");
@@ -174,8 +159,6 @@ fn prepare_vm() {
     }
 }
 
-/// devtmpfs lacks the links that udev or systemd would add. Bash process
-/// substitution, `<(...)`, needs `/dev/fd`.
 const DEV_LINKS: &[(&str, &str)] = &[
     ("fd", "/proc/self/fd"),
     ("stdin", "/proc/self/fd/0"),
@@ -194,13 +177,9 @@ fn link_dev(dev: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Makes `/` writable: the read-only base disk is the lower layer and the
-/// upper disk holds every change. Then switches the root to the overlay.
 fn overlay_root() -> nix::Result<()> {
     let none = None::<&str>;
     if Path::new(UPPER_DISK).exists() {
-        // `noinit_itable` stops a background thread from writing to the
-        // whole disk, which would make every clone's disk copy large.
         mount(
             Some(UPPER_DISK),
             "/spawn/upper",
@@ -220,12 +199,10 @@ fn overlay_root() -> nix::Result<()> {
     for dir in ["/spawn/upper/root", "/spawn/upper/work"] {
         std::fs::create_dir_all(dir).map_err(io_errno)?;
     }
-    // Only root may look at the raw layers once they are visible again.
     std::fs::set_permissions("/spawn/upper", std::fs::Permissions::from_mode(0o700))
         .map_err(io_errno)?;
     let mut lower = "/";
     if Path::new(LAYER_DISK).exists() {
-        // The layer was frozen clean, so there is no journal to replay.
         mount(
             Some(LAYER_DISK),
             "/spawn/layer",
@@ -252,7 +229,6 @@ fn overlay_root() -> nix::Result<()> {
     )?;
     pivot_root("/spawn/newroot", "/spawn/newroot/spawn/oldroot")?;
     chdir("/")?;
-    // The agent freezes the writable disk here when a template build ends.
     mount(
         Some("/spawn/oldroot/spawn/upper"),
         UPPER_MOUNT,
@@ -273,7 +249,6 @@ fn mount_one(m: &Mount) -> nix::Result<()> {
     }
     let data = (!m.data.is_empty()).then_some(m.data);
     match mount(Some(m.fstype), m.target, Some(m.fstype), m.flags, data) {
-        // The kernel may mount devtmpfs itself.
         Err(Errno::EBUSY) => Ok(()),
         result => result,
     }

@@ -1,5 +1,3 @@
-//! What each command does.
-
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
@@ -142,7 +140,6 @@ pub async fn run(cli: Cli) -> Result<i32> {
     }
 }
 
-/// Human output by default, the server's JSON with `--json`.
 struct Out {
     json: bool,
 }
@@ -196,7 +193,6 @@ fn render_table(headers: &[String], rows: &[Vec<String>]) -> String {
     out
 }
 
-/// A field as text; `a.b` reads nested fields; missing or null is `-`.
 fn cell(item: &Value, key: &str) -> String {
     let value = key.split('.').fold(item, |v, k| &v[k]);
     match value {
@@ -215,7 +211,6 @@ fn text(value: &Value) -> String {
     }
 }
 
-/// A JSON object of the fields that are set.
 fn object<const N: usize>(fields: [(&str, Option<Value>); N]) -> Value {
     Value::Object(
         fields
@@ -270,7 +265,6 @@ async fn login(url: &str, key: Option<String>, path: Option<&std::path::Path>) -
     let api = Api::new(url, key.clone(), None)?;
     match api.get("/sandboxes?limit=1").await {
         Ok(_) => {}
-        // The key works but cannot list sandboxes (scopes); still save it.
         Err(error) if ApiError::is(&error, StatusCode::FORBIDDEN) => {}
         Err(error) => return Err(error.context("check the key")),
     }
@@ -361,8 +355,6 @@ async fn state_change(api: &Api, out: &Out, ids: &[String], action: &str) -> Res
     Ok(0)
 }
 
-/// One argument is a shell line as written. More arguments are quoted, so
-/// that `exec ID -- ls "my dir"` means what it says.
 pub fn shell_line(args: &[String]) -> String {
     if let [line] = args {
         return line.clone();
@@ -484,8 +476,6 @@ async fn ports(api: &Api, out: &Out, command: PortsCommand) -> Result<i32> {
     Ok(0)
 }
 
-/// The services of `--service` values, then those of a `--service-file`
-/// that holds a list.
 fn service_list(items: &[String], file: Option<&str>) -> Result<Vec<Value>> {
     let mut services = items
         .iter()
@@ -810,7 +800,6 @@ async fn secrets(api: &Api, out: &Out, command: SecretsCommand) -> Result<i32> {
     Ok(0)
 }
 
-/// `NAME:/path` or `NAME:/path:ro`.
 fn volume_mount(text: &str) -> Result<Value> {
     let (name, rest) = text
         .split_once(':')
@@ -897,20 +886,13 @@ async fn volumes(api: &Api, out: &Out, command: VolumesCommand) -> Result<i32> {
     Ok(0)
 }
 
-/// How often `nodes drain --wait` looks at the node, and asks the primary
-/// for another pass over what is left.
 const DRAIN_POLL: Duration = Duration::from_secs(5);
 const DRAIN_RETRY: Duration = Duration::from_secs(60);
 
-/// Whether `nodes drain --wait` should ask for another pass: things are
-/// left, no pass runs (it ended, or a new leader never started one), and
-/// the last ask was a while ago. A server too old to say whether a pass
-/// runs is asked every `DRAIN_RETRY`; it then runs passes side by side.
 fn ask_again(node: &Value, no_move: bool, since_asked: Duration) -> bool {
     !no_move && !drained(node) && node["drain_running"] != json!(true) && since_asked >= DRAIN_RETRY
 }
 
-/// Whether a node view shows nothing left on the node.
 fn drained(node: &Value) -> bool {
     node["sandboxes"].as_u64() == Some(0) && node["volumes"].as_u64().unwrap_or(0) == 0
 }
@@ -970,8 +952,6 @@ async fn nodes(api: &Api, out: &Out, command: NodesCommand) -> Result<i32> {
                         return Ok(1);
                     }
                     tokio::time::sleep(DRAIN_POLL).await;
-                    // Errors here, such as while a standby takes over, are
-                    // waited out until the deadline.
                     let step = async {
                         let mut next = api.get(&get).await?;
                         if ask_again(&next, no_move, asked.elapsed()) {
@@ -1007,8 +987,6 @@ async fn nodes(api: &Api, out: &Out, command: NodesCommand) -> Result<i32> {
     Ok(0)
 }
 
-/// From an environment variable, a hidden prompt, or all of stdin. Never
-/// from the command line, where `ps` and shell history would show it.
 fn secret_value(from_env: Option<&str>) -> Result<String> {
     let value = if let Some(var) = from_env {
         std::env::var(var).with_context(|| format!("environment variable {var} is not set"))?
@@ -1262,7 +1240,6 @@ mod tests {
     #[test]
     fn a_node_is_drained_when_it_holds_nothing() {
         assert!(drained(&json!({ "sandboxes": 0, "volumes": 0 })));
-        // From a primary that does not count volumes.
         assert!(drained(&json!({ "sandboxes": 0 })));
         assert!(!drained(&json!({ "sandboxes": 1, "volumes": 0 })));
         assert!(!drained(&json!({ "sandboxes": 0, "volumes": 2 })));

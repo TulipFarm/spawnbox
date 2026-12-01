@@ -1,13 +1,9 @@
-//! Whether the disk under a directory is encrypted, from `/proc` and
-//! `/sys`.
-
 #[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::Outcome;
 
-/// What the doctor reads of the host's `/proc`, `/sys` and `/dev`.
 pub trait Host {
     fn read(&self, path: &str) -> Option<String>;
     fn list(&self, dir: &str) -> Vec<String>;
@@ -39,13 +35,10 @@ impl Host for SysFs {
     }
 }
 
-/// From safest to least safe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Disk {
     Crypt(String),
-    /// AWS encrypts instance store NVMe volumes in hardware.
     InstanceStore(String),
-    /// Whether an EBS volume is encrypted cannot be seen from the instance.
     Ebs(String),
     Unknown(String),
     Plain(String),
@@ -60,7 +53,6 @@ pub fn encryption(host: &dyn Host, mountinfo: &str, data_dir: &Path, path: &Path
         return Outcome::Warn(format!("cannot find the file system of {dir}"));
     };
     let name = if mount.device.starts_with("0:") {
-        // Not a block device itself, as for btrfs: try its source.
         mount
             .source
             .strip_prefix("/dev/")
@@ -95,9 +87,6 @@ pub fn encryption(host: &dyn Host, mountinfo: &str, data_dir: &Path, path: &Path
     }
 }
 
-/// Prefixes cryptsetup gives the device-mapper UUIDs of the formats that
-/// encrypt. Its integrity and verity devices also start with `CRYPT-` but
-/// do not.
 const ENCRYPTING: [&str; 5] = [
     "CRYPT-LUKS1-",
     "CRYPT-LUKS2-",
@@ -106,8 +95,6 @@ const ENCRYPTING: [&str; 5] = [
     "CRYPT-BITLK-",
 ];
 
-/// `name` is under `/sys/class/block`. Encrypted if it is a dm-crypt
-/// device, or every device it is built on is encrypted.
 fn classify(host: &dyn Host, name: &str, depth: u8) -> Disk {
     let dir = format!("/sys/class/block/{name}");
     if host
@@ -127,7 +114,6 @@ fn classify(host: &dyn Host, name: &str, depth: u8) -> Disk {
             .max()
             .unwrap_or_else(|| Disk::Unknown(name.to_owned()));
     }
-    // A partition's model is its disk's.
     let disk = if host.read(&format!("{dir}/partition")).is_some() {
         host.link(&dir)
             .and_then(|l| l.rsplit('/').nth(1).map(str::to_owned))
@@ -153,14 +139,11 @@ fn last(path: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 struct Mount {
     point: PathBuf,
-    /// `major:minor`
     device: String,
     fstype: String,
     source: String,
 }
 
-/// The mount that holds `path`: the longest mount point above it, and of
-/// equal ones the last, which hides the others.
 fn mount_of(mountinfo: &str, path: &Path) -> Option<Mount> {
     let mut best: Option<Mount> = None;
     for line in mountinfo.lines() {
@@ -196,7 +179,6 @@ fn mount_of(mountinfo: &str, path: &Path) -> Option<Mount> {
     best
 }
 
-/// Mount info writes space, tab, newline and backslash as octal escapes.
 fn unescape(field: &str) -> String {
     let mut out = String::new();
     let mut rest = field;
@@ -220,7 +202,6 @@ fn unescape(field: &str) -> String {
     out
 }
 
-/// A host for tests: files and links by path.
 #[cfg(test)]
 #[derive(Default)]
 struct FakeHost {

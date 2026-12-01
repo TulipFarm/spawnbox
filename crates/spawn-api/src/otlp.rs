@@ -1,6 +1,3 @@
-//! Sends every stored event to an OpenTelemetry collector as an OTLP log
-//! record over HTTP.
-
 use anyhow::{Context, Result};
 use opentelemetry::logs::{AnyValue, LogRecord, Logger, LoggerProvider, Severity};
 use opentelemetry::{SpanId, TraceFlags, TraceId};
@@ -17,8 +14,6 @@ pub struct Otlp {
 }
 
 impl Otlp {
-    /// `endpoint` is the collector's base URL; `/v1/logs` is added. Headers
-    /// come from `OTEL_EXPORTER_OTLP_HEADERS`.
     pub fn new(endpoint: &str) -> Result<Self> {
         let url = format!("{}/v1/logs", endpoint.trim_end_matches('/'));
         let exporter = opentelemetry_otlp::LogExporter::builder()
@@ -34,7 +29,6 @@ impl Otlp {
         Ok(Self { provider, logger })
     }
 
-    /// Queues one event. The batch processor sends it from its own thread.
     pub fn export(&self, id: i64, event: &NewEvent) {
         let mut record = self.logger.create_log_record();
         record.set_event_name(event.kind);
@@ -78,7 +72,6 @@ impl Otlp {
         self.logger.emit(record);
     }
 
-    /// Sends what is queued and stops. Blocks.
     pub fn shutdown(&self) {
         if let Err(err) = self.provider.shutdown() {
             eprintln!("otlp: shutdown: {err}");

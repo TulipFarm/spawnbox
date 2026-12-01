@@ -1,7 +1,3 @@
-//! Loads a build's memory file from the build store part by part, while
-//! sandboxes already run from it. A part a sandbox waits for is fetched
-//! next, then the build's hot list, then the rest in order.
-
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -16,9 +12,7 @@ use tokio::task::JoinSet;
 
 use crate::store::{BuildStore, PART_BYTES_MEM, Paged};
 
-/// Parts fetched at the same time.
 const PARALLEL: usize = 8;
-/// How long a part may keep failing before the load gives up.
 const RETRY_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,7 +24,6 @@ enum Part {
 
 struct State {
     parts: Vec<Part>,
-    /// Parts a sandbox waits for, newest first.
     asked: VecDeque<u32>,
     failed: Option<String>,
 }
@@ -48,7 +41,6 @@ pub struct LazyMem {
 }
 
 impl LazyMem {
-    /// Starts an empty sparse `<name>.lazy` in `dir`. Call `run` to fill it.
     pub fn new(store: Arc<BuildStore>, paged: Paged, dir: &Path) -> Result<Arc<Self>> {
         let partial = dir.join(format!("{}.lazy", paged.name));
         let file = File::options()
@@ -88,7 +80,6 @@ impl LazyMem {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The next part to fetch, marked as being fetched.
     fn next(&self, order: &mut impl Iterator<Item = u32>) -> Option<u32> {
         let mut state = self.state();
         let i = loop {
@@ -104,8 +95,6 @@ impl LazyMem {
         Some(i)
     }
 
-    /// Fetches every part, then moves the file to its name. On error,
-    /// sandboxes waiting for a part get the error too.
     pub async fn run(self: &Arc<Self>) -> Result<()> {
         let result = self.fetch_all().await;
         if let Err(error) = &result {
@@ -150,7 +139,6 @@ impl LazyMem {
         Ok(())
     }
 
-    /// Fetches part `i` into the file, retrying for `RETRY_FOR`.
     async fn fetch(&self, i: u32) -> Result<()> {
         let mut first_error = None;
         let mut delay = Duration::from_millis(100);
@@ -176,8 +164,6 @@ impl LazyMem {
         }
     }
 
-    /// Tells `wait_done` callers that the build is local now, or that the
-    /// load ended without it.
     pub fn mark_done(&self) {
         self.done.send_replace(true);
     }

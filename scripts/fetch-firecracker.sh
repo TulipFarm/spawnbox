@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Downloads a pinned Firecracker release (firecracker and jailer) into a
-# directory and checks its SHA-256 sum.
 set -euo pipefail
 
 FIRECRACKER_VERSION="v1.17.0"

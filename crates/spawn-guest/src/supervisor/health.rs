@@ -1,21 +1,15 @@
-//! Health checks of a service's port.
-
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// What a check looks for.
 #[derive(Clone, Debug)]
 pub enum Check {
-    /// A 2xx reply to `GET` of this path.
     Http(String),
-    /// A connection.
     Tcp,
 }
 
-/// Whether the check passes within `timeout`.
 pub async fn passes(check: &Check, port: u16, timeout: Duration) -> bool {
     tokio::time::timeout(timeout, run(check, port))
         .await
@@ -56,7 +50,6 @@ async fn connect(port: u16) -> Option<TcpStream> {
     None
 }
 
-/// Whether an HTTP reply starts with a 2xx status line.
 fn is_success(head: &[u8]) -> bool {
     let line = head.split(|b| *b == b'\r').next().unwrap_or_default();
     let mut parts = line.split(|b| *b == b' ');

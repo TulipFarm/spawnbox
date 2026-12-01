@@ -1,6 +1,3 @@
-//! Fork and snapshot: copies of a running sandbox, as new sandboxes or as a
-//! template.
-
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -23,10 +20,8 @@ use crate::model::{
 };
 use crate::tenancy::{Quotas, scoped};
 
-/// Copies one fork makes at most.
 pub const MAX_FORK: u32 = 16;
 
-/// What a copy takes from a running sandbox.
 struct Source {
     tenant: String,
     env: BTreeMap<String, String>,
@@ -42,14 +37,12 @@ struct Source {
     protected: bool,
 }
 
-/// A copy with its quota and slot, before it starts.
 struct Child {
     id: String,
     index: u32,
     admission: Admission,
 }
 
-/// What every copy of one fork shares.
 struct Fork<'a> {
     source: Source,
     row: db::Sandbox,
@@ -60,8 +53,6 @@ struct Fork<'a> {
 }
 
 impl Sandboxes {
-    /// Saves running sandbox `id` as template `name` of its tenant. It runs
-    /// on. Returns the template's spec and build.
     pub async fn snapshot(
         &self,
         id: &str,
@@ -83,7 +74,6 @@ impl Sandboxes {
             .iter()
             .map(|a| a.placeholder.as_str())
             .collect();
-        // Secrets are attached again to each new sandbox.
         let env = source
             .env
             .iter()
@@ -146,8 +136,6 @@ impl Sandboxes {
         Ok((spec, build.id))
     }
 
-    /// Starts `count` copies of running sandbox `id` on this host. It runs
-    /// on. Returns the copies that started.
     pub async fn fork(
         &self,
         id: &str,
@@ -166,8 +154,6 @@ impl Sandboxes {
         let row = self.get(id)?;
         let tenant = self.db.get_tenant(&source.tenant)?;
         let quotas = tenant.as_ref().map(|t| t.quotas).unwrap_or_default();
-        // Copies of a persistent sandbox are not persistent: they get the
-        // longest timeout.
         if source.persistent {
             let timeout_s = quotas.max_timeout_s(self.settings.max_timeout_s);
             source.expires_at =
@@ -257,7 +243,6 @@ impl Sandboxes {
         Ok(started)
     }
 
-    /// Hold the sandbox's lock. What a copy of running sandbox `id` takes.
     fn source(&self, id: &str) -> Result<Source, ApiError> {
         let inner = self.inner();
         let Some(record) = inner.records.get(id) else {
@@ -297,8 +282,6 @@ impl Sandboxes {
         })
     }
 
-    /// Hold the sandbox's lock. Saves running sandbox `id` to `dir` as a
-    /// build; it runs on. Returns the milliseconds it was stopped for.
     async fn save_running(&self, id: &str, dir: &Path, origin: &Origin) -> Result<f64, ApiError> {
         let not_running = || ApiError::new(Code::Conflict, "sandbox is not running");
         let (live, tenant) = {
@@ -363,7 +346,6 @@ impl Sandboxes {
         }
     }
 
-    /// Restores one copy. `None` if it failed, which is logged and recorded.
     async fn start_child(&self, child: Child, fork: &Fork<'_>) -> Option<db::Sandbox> {
         let Child {
             id,
@@ -460,7 +442,6 @@ impl Sandboxes {
                 tenant: source.tenant.clone(),
                 vm: VmState::Running(Box::new(live)),
                 env: source.env.clone(),
-                // The copy's services run already, from the snapshot.
                 ports: super::services::ports(&source.services).unwrap_or_default(),
                 egress: source.egress.clone(),
                 secrets: source.secrets.clone(),
@@ -517,7 +498,6 @@ impl Sandboxes {
     }
 }
 
-/// A template spec would show the env values of a sandbox created with them.
 fn refuse_protected(protected: bool) -> Result<(), ApiError> {
     if protected {
         return Err(ApiError::new(

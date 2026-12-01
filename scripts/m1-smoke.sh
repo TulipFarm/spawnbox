@@ -1,22 +1,4 @@
 #!/usr/bin/env bash
-# Runs the spawn-api checks end to end on a Linux host. Set
-# SPAWNBOX_BACKEND=gvisor to run them on gVisor instead of Firecracker:
-#   1. builds everything and starts `spawn-api serve` with a fresh database
-#   2. runs scripts/m1_smoke.py against it: the API checks, custom
-#      templates and file access, terminals, git clone and previews,
-#      pause and resume, volumes, secrets and egress policies, tenants, keys and
-#      quotas, then the event log and its export to a test OTLP receiver,
-#      and usage metering with its quotas
-#   3. stops the server with SIGTERM and checks nothing is left behind
-#   4. starts it again and checks the template build is reused, not rebuilt,
-#      and the sandbox left paused resumes
-#   5. starts it again, creates a sandbox, kills the server with SIGKILL,
-#      and checks that the next start cleans up and records the sandbox as
-#      deleted
-#   6. starts it with HTTPS on both listeners, and checks a renewed
-#      certificate is picked up without a restart
-# The server runs with sudo: it creates jails, cgroups, network namespaces
-# and firewall rules.
 set -euo pipefail
 
 data="${1:-$HOME/.cache/spawnbox/m1}"
@@ -45,7 +27,6 @@ log="$(mktemp)"
 
 server_pid() { sudo cat "$pidfile" 2>/dev/null || echo 0; }
 
-# Extra `serve` flags, for the TLS phase.
 extra=()
 curl_tls=()
 
@@ -54,7 +35,6 @@ start_server() {
     echo "something already listens on port $port" >&2
     return 1
   fi
-  # A stale pid would look like a server that died while starting.
   sudo rm -f "$pidfile"
   sudo bash -c 'echo $$ > "$1" && shift && exec "$@"' _ "$pidfile" \
     "$api" serve \
@@ -83,7 +63,6 @@ stop_server() {
   local signal="$1" pid
   pid="$(server_pid)"
   sudo kill "-$signal" "$pid" 2>/dev/null || true
-  # Shutdown waits for paused sandboxes' memory to reach the disk.
   for _ in $(seq 240); do
     sudo kill -0 "$pid" 2>/dev/null || return 0
     sleep 0.5
@@ -92,8 +71,6 @@ stop_server() {
   return 1
 }
 
-# An address on this host, outside the always-blocked ranges, with a web
-# server: sandboxes must not reach it through the egress proxy.
 host_ip="198.51.100.7"
 listener_pid=""
 otlp_pid=""
@@ -125,7 +102,6 @@ leftovers() {
 
 forward_before="$(sysctl -n net.ipv4.ip_forward)"
 
-# Appends every OTLP/HTTP request body to $otlp_log.
 python3 - "$otlp_port" "$otlp_log" <<'PY' &
 import http.server, sys
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -235,7 +211,6 @@ status="$(curl -s -o /dev/null -w '%{http_code}' "${curl_tls[@]}" \
   --resolve "3000-sbx-0000000000000000.localhost:${preview_port}:127.0.0.1" \
   "https://3000-sbx-0000000000000000.localhost:${preview_port}/")"
 [[ "$status" == "404" ]] || { echo "HTTPS preview returned $status" >&2; exit 1; }
-# A client that never finishes its handshake must not block others.
 exec 3<>"/dev/tcp/127.0.0.1/${port}"
 curl -fsS --max-time 5 "${curl_tls[@]}" "$base/healthz" >/dev/null
 exec 3>&-

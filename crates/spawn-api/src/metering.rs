@@ -1,6 +1,3 @@
-//! Usage metering: what each sandbox reserved, stored and sent, per tenant,
-//! sandbox and UTC hour.
-
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -12,7 +9,6 @@ use crate::db::Db;
 pub const HOUR_MS: i64 = 3_600_000;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Usage in one period.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct Totals {
     pub vcpu_s: f64,
@@ -30,7 +26,6 @@ impl Totals {
     }
 }
 
-/// What a sandbox holds while in one state.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rate {
     pub vcpus: u8,
@@ -38,16 +33,13 @@ pub struct Rate {
     pub disk_bytes: u64,
 }
 
-/// One row of `usage_hourly`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 pub struct Key {
     pub tenant: String,
     pub sandbox: String,
-    /// Unix ms at the start of the UTC hour.
     pub hour: i64,
 }
 
-/// Collects usage in memory until `flush` adds it to the database.
 pub struct Meter {
     db: Db,
     pending: Mutex<HashMap<Key, Totals>>,
@@ -65,7 +57,6 @@ impl Meter {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Counts a sandbox holding `rate` from `from_ms` to `to_ms`.
     pub fn charge(&self, tenant: &str, sandbox: &str, from_ms: i64, to_ms: i64, rate: Rate) {
         let mut pending = self.pending();
         for (hour, ms) in split(from_ms, to_ms) {
@@ -84,7 +75,6 @@ impl Meter {
         }
     }
 
-    /// Counts egress bytes in the hour of `at_ms`.
     pub fn egress(&self, tenant: &str, sandbox: &str, bytes: u64, at_ms: i64) {
         let mut pending = self.pending();
         let totals = pending
@@ -97,8 +87,6 @@ impl Meter {
         totals.egress_bytes = totals.egress_bytes.saturating_add(bytes);
     }
 
-    /// Adds what was collected to the database. On failure, keeps it for
-    /// the next try.
     pub fn flush(&self) -> crate::db::Result<()> {
         let rows = std::mem::take(&mut *self.pending());
         if rows.is_empty() {
@@ -112,7 +100,6 @@ impl Meter {
         })
     }
 
-    /// `tenant`'s egress bytes this UTC month, written or not.
     pub fn month_egress(&self, tenant: &str, now_ms: i64) -> crate::db::Result<u64> {
         let since = month_start(now_ms);
         let stored = self.db.egress_since(tenant, since)?;
@@ -126,12 +113,10 @@ impl Meter {
     }
 }
 
-/// Unix ms at the start of the UTC hour holding `ms`.
 pub fn hour_start(ms: i64) -> i64 {
     ms.div_euclid(HOUR_MS) * HOUR_MS
 }
 
-/// Unix ms at the start of the UTC month holding `ms`.
 pub fn month_start(ms: i64) -> i64 {
     OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000))
         .ok()
@@ -141,8 +126,6 @@ pub fn month_start(ms: i64) -> i64 {
         })
 }
 
-/// Splits `from_ms..to_ms` at hour boundaries: each hour's start and the ms
-/// in it.
 fn split(from_ms: i64, to_ms: i64) -> Vec<(i64, i64)> {
     let mut parts = Vec::new();
     let mut at = from_ms;
@@ -174,9 +157,7 @@ mod tests {
 
     #[test]
     fn month_starts_at_midnight_on_the_first() {
-        // 2026-11-04T10:25:14Z
         let ms = 1_793_787_914_000;
-        // 2026-11-01T00:00:00Z
         assert_eq!(month_start(ms), 1_793_491_200_000);
         assert_eq!(month_start(1_793_491_200_000), 1_793_491_200_000);
     }
@@ -193,7 +174,6 @@ mod tests {
         meter.charge("acme", "sbx_a", H - 1000, H + 2000, rate);
         meter.egress("acme", "sbx_a", 300, H + 5);
         meter.flush().unwrap();
-        // Flushing again adds to the stored rows.
         meter.charge("acme", "sbx_a", H + 2000, H + 3000, rate);
         meter.egress("other", "sbx_b", 7, H);
         meter.flush().unwrap();

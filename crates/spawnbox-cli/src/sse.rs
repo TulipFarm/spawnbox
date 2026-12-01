@@ -1,5 +1,3 @@
-//! A small parser for server-sent events, as `spawn-api` sends them.
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Event {
     pub event: String,
@@ -7,7 +5,6 @@ pub struct Event {
     pub id: Option<String>,
 }
 
-/// Feed it body chunks; it returns each event once its blank line arrives.
 #[derive(Default)]
 pub struct Parser {
     line: Vec<u8>,

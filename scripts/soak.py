@@ -85,27 +85,20 @@ import time
 import urllib.parse
 
 LIVE = ("starting", "running", "paused")
-# 503 codes that mean "not yet": the sandbox's host is restarting or cut
-# off, a wake is under way, or a volume's host is away.
-# Setup errors in a row that stop the run.
 SETUP_ERRORS_IN_A_ROW = 3
-
 
 class SetupError(Exception):
     """The soak cannot set up what it tests; not a fault of the server."""
 
-
 NOT_YET = ("node_unreachable", "sandbox_cold", "rebuilding", "volume_unavailable")
 VM_NAME = re.compile(r"sbx-[a-z0-9]{8,}")
 SOAK_NAME = re.compile(r"^soak-")
-
 
 def duration(text):
     m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", text.strip())
     if not m:
         raise argparse.ArgumentTypeError(f"not a duration: {text!r} (use 90s, 30m, 72h or 3d)")
     return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
-
 
 def parse_args(argv):
     p = argparse.ArgumentParser(
@@ -181,7 +174,6 @@ def parse_args(argv):
         p.error("--persistent-ratio must be 0 to 1")
     return args
 
-
 class Api:
     """Requests to whichever --api URL answers; a standby answers only after
     it takes over."""
@@ -246,7 +238,6 @@ class Api:
                 pass
         return None
 
-
 def retryable(status, body):
     """Whether a failed call may work if asked again soon."""
     if status == 503:
@@ -255,12 +246,10 @@ def retryable(status, body):
         return True
     return code(body) in ("no_capacity", "conflict")
 
-
 def code(body):
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
         return body["error"].get("code")
     return None
-
 
 class Hosts:
     def __init__(self, args, log):
@@ -333,10 +322,8 @@ echo @@API; pid=$(pgrep -xo spawn-api); if [ -n "$pid" ]; then
             "fds": int(api["fds"]) if "fds" in api else None,
         }
 
-
 def host_name(sid):
     return sid.replace("_", "-")
-
 
 class Soak:
     def __init__(self, args):
@@ -357,15 +344,12 @@ class Soak:
         }
         self.api = Api(args.api, args.key, args.insecure, self.log)
         self.hosts = Hosts(args, self.log)
-        # id -> {persistent, token, volume, disk_gen, generation, state}
         self.mine = {}
         self.suspects = {}
         self.baselines = {}
         self.first_rules = {}
         self.seq = 0
         self.setup_streak = 0
-
-    # --- reporting -------------------------------------------------------
 
     def log(self, msg):
         t = time.time() - self.started
@@ -403,8 +387,6 @@ class Soak:
         with open(self.args.summary, "w") as f:
             json.dump(self.summary, f, indent=2, sort_keys=True)
         self.log(f"summary in {self.args.summary}: {len(self.summary['violations'])} violation(s)")
-
-    # --- sandboxes -------------------------------------------------------
 
     def tq(self):
         return "tenant=" + urllib.parse.quote(self.args.tenant)
@@ -476,8 +458,6 @@ class Soak:
             data = f"echo {token} > /data/soak-marker && " if volume else ""
             stdout, exit_code, raw = self.exec(sid, f'{data}echo {token} > "$HOME/soak-marker" && sync && echo ok')
             if exit_code != 0 or (stdout or "").strip() != "ok":
-                # Nothing was stored yet, so nothing is lost: the soak
-                # itself cannot do its work.
                 self.count(kind, "marker_write_failed")
                 self.delete(sid)
                 self.setup_error(f"{sid}: cannot write the markers: {json.dumps(raw)[:300]}")
@@ -537,7 +517,6 @@ class Soak:
             if rec["disk_gen"] == gen and disk != rec["token"]:
                 self.violate("lost", f"{sid} ({why}): disk marker is {disk!r} at the same generation {gen}")
             if rec["disk_gen"] != gen:
-                # A cold start keeps volumes only; write the disk marker again.
                 self.exec(sid, f"echo {rec['token']} > \"$HOME/soak-marker\" && sync")
                 rec["disk_gen"] = gen
         if gen is not None and rec["generation"] is not None and gen < rec["generation"]:
@@ -577,8 +556,6 @@ class Soak:
                     if sample and host_name(view["id"]) in sample["vms"]:
                         return name
         return None
-
-    # --- actions ---------------------------------------------------------
 
     def act_pause(self):
         sid = self.pick(states=("running",))
@@ -650,15 +627,12 @@ class Soak:
         self.baselines = {k: v for k, v in self.baselines.items() if k[0] != host}
         if not self.wait_ready(host):
             self.violate("api", f"{host} is not ready {self.args.verify_wait}s after a restart")
-        # Ephemeral sandboxes on that host are gone by design.
         listing = self.listing() or {}
         for sid, rec in list(self.mine.items()):
             if not rec["persistent"] and listing.get(sid, {}).get("state") not in LIVE:
                 self.mine.pop(sid)
                 self.count("chaos_ephemeral_lost")
         self.count("chaos")
-
-    # --- invariants ------------------------------------------------------
 
     def check(self, final=False):
         self.summary["checks"] += 1
@@ -754,8 +728,6 @@ class Soak:
             self.violate("growth", f"spawn-api on {host} went from {base[1]} to {s['fds']} open files")
             self.baselines[key] = (s["rss_kib"], s["fds"])
 
-    # --- soak ------------------------------------------------------------
-
     def soak(self):
         self.setup()
         end = self.started + self.args.duration
@@ -782,7 +754,7 @@ class Soak:
                         self.delete(sid)
                 else:
                     getattr(self, "act_" + action)()
-            except Exception as e:  # keep soaking; a crash of the script is not a server fault
+            except Exception as e:
                 self.log(f"{action} raised {e!r}")
                 self.count(action, "script_error")
             if next_chaos and time.time() >= next_chaos:
@@ -809,8 +781,6 @@ class Soak:
                 self.check_hosts(listing, final=True)
                 time.sleep(self.args.leak_grace + 5)
                 self.check_hosts(self.listing() or listing, final=True)
-
-    # --- failover --------------------------------------------------------
 
     def watch_copies(self, ids, seconds, cut_host, cold_at=None, until_cold=False, grace=15):
         """Polls every host's processes and the API for `seconds`, or, with
@@ -932,7 +902,6 @@ class Soak:
         heal()
         if not self.wait_ready(host):
             self.violate("lost", f"{name}: {host} is not ready again, so its volumes cannot be checked")
-        # A returning host must not start its stale copies again.
         self.watch_copies(ids, 30, host, cold_at)
         for s in ids:
             if s in bare:
@@ -958,8 +927,6 @@ class Soak:
                 self.violate("api", "cannot tell which primary is the leader")
                 continue
             self.log(f"== {name} on {host}")
-            # Those with a volume reach a worker only when the primary is full;
-            # see place().
             volumes = max(1, n // 2) if name == "leader" else self.args.failover_volume_sandboxes
             ids = self.place(n, host, volume=False) + self.place(volumes, host)
             if name == "worker" or name == "leader":
@@ -1014,8 +981,6 @@ class Soak:
         self.log(f"{host} is not ready again")
         return False
 
-    # --- dry run ---------------------------------------------------------
-
     def dry_run(self):
         a = self.args
         plan = {
@@ -1048,7 +1013,6 @@ class Soak:
                   f"{len(s['cgroups'])} cgroups, {s['links']} links, nft {s['nft']} lines, iptables {s['ipt']} rules, "
                   f"spawn-api pid {s['pid']} rss {s['rss_kib']} KiB fds {s['fds']}")
 
-
 def main(argv):
     args = parse_args(argv)
     soak = Soak(args)
@@ -1068,14 +1032,13 @@ def main(argv):
         soak.summary["setup_failed"] = str(e)
         try:
             soak.teardown()
-        except Exception as cleanup:  # the summary matters more
+        except Exception as cleanup:
             soak.log(f"teardown raised {cleanup!r}")
     finally:
         soak.write_summary()
     if soak.summary["violations"]:
         return 1
     return 3 if soak.summary["setup_errors"] or "setup_failed" in soak.summary else 0
-
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

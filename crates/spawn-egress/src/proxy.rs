@@ -1,6 +1,3 @@
-//! The proxy server. nftables redirects every TCP connection a sandbox makes
-//! to it; the kernel keeps the address the sandbox wanted.
-
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -32,74 +29,57 @@ use crate::sniff::{MAX_SNIFF, Sniffed, request_host_is, sniff};
 use crate::tls::{Ca, provider};
 
 const SNIFF_TIMEOUT: Duration = Duration::from_secs(5);
-/// With `allow_all` a client that sends nothing is passed through sooner.
 const SNIFF_TIMEOUT_OPEN: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SMTP: u16 = 25;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// What the proxy did, for the API's event log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activity {
-    /// A connection from a sandbox was accepted. Its `Connection` follows
-    /// with the same `id`.
-    Opened { sandbox: String, id: u64 },
-    /// A connection ended or was refused.
+    Opened {
+        sandbox: String,
+        id: u64,
+    },
     Connection {
         id: u64,
         sandbox: String,
         tenant: Option<String>,
         dst: SocketAddrV4,
         host: Option<String>,
-        /// `allow`, `intercept`, `deny` or `error`.
         verdict: &'static str,
         reason: String,
         up: u64,
         down: u64,
         ms: u64,
     },
-    /// An HTTPS request on an intercepted connection.
     Request {
         sandbox: String,
         tenant: Option<String>,
         host: String,
         method: String,
-        /// `None` if refused or the server failed.
         status: Option<u16>,
-        /// Names and versions of the secrets added.
         secrets: Vec<(String, u32)>,
-        /// Why it was refused, if it was.
         refused: Option<&'static str>,
     },
-    /// A DNS query.
     Dns {
         sandbox: String,
         tenant: Option<String>,
         name: String,
-        /// `A`, `AAAA`, ...
         qtype: String,
-        /// `allow`, `deny` (the policy refused the name) or `error`.
         verdict: &'static str,
-        /// `NOERROR`, `NXDOMAIN`, ...
         rcode: String,
-        /// The A and AAAA addresses in the answer.
         answers: Vec<std::net::IpAddr>,
         ms: u64,
     },
 }
 
-/// Receives every `Activity`. Called on the proxy's tasks, so it must be
-/// quick.
 pub type Sink = Arc<dyn Fn(Activity) + Send + Sync>;
 
-/// What one sandbox may do.
 #[derive(Clone, Debug)]
 pub struct Registration {
     pub sandbox: String,
     pub tenant: Option<String>,
-    /// Every one must allow a connection: for example the tenant's and the
-    /// sandbox's.
     pub policies: Vec<Policy>,
     pub secrets: Vec<Attached>,
 }
@@ -130,7 +110,6 @@ impl Registration {
 
 struct Entry {
     registration: Arc<Registration>,
-    /// Dropping it ends the sandbox's open connections.
     _cancel: watch::Sender<()>,
     cancelled: watch::Receiver<()>,
 }
@@ -142,8 +121,6 @@ pub(crate) struct Inner {
     store: SecretStore,
     client: Arc<ClientConfig>,
     sandboxes: RwLock<HashMap<Ipv4Addr, Entry>>,
-    /// Tenants whose new connections are refused, for example over an
-    /// egress quota.
     blocked: RwLock<HashSet<String>>,
     pub(crate) sink: Sink,
 }
@@ -165,10 +142,6 @@ pub struct Egress {
 }
 
 impl Egress {
-    /// Listens on `port` on all addresses. The host firewall lets only
-    /// sandbox interfaces reach it. Connections to servers carry the
-    /// firewall mark `mark`, so the host firewall can keep them off the
-    /// host's own addresses. Call inside a Tokio runtime.
     pub async fn start(
         port: u16,
         mark: u32,
@@ -205,8 +178,6 @@ impl Egress {
         })
     }
 
-    /// Answers sandbox DNS queries on `port` (UDP and TCP), checked against
-    /// the same policies, by asking `upstream`.
     pub async fn serve_dns(&self, port: u16, upstream: Ipv4Addr) -> Result<()> {
         let tasks = crate::dns::start(Arc::clone(&self.inner), port, upstream).await?;
         self.dns
@@ -216,7 +187,6 @@ impl Egress {
         Ok(())
     }
 
-    /// Connections from `addr` belong to this sandbox from now on.
     pub fn register(&self, addr: Ipv4Addr, registration: Registration) {
         let (cancel, cancelled) = watch::channel(());
         let entry = Entry {
@@ -227,13 +197,10 @@ impl Egress {
         self.sandboxes().insert(addr, entry);
     }
 
-    /// Refuses new connections from `addr` and ends its open ones.
     pub fn unregister(&self, addr: Ipv4Addr) {
         self.sandboxes().remove(&addr);
     }
 
-    /// Refuses new connections of these tenants' sandboxes from now on.
-    /// Open connections stay.
     pub fn block_tenants(&self, tenants: HashSet<String>) {
         *self
             .inner
@@ -279,18 +246,15 @@ async fn accept(listener: TcpListener, inner: Arc<Inner>) {
     }
 }
 
-/// The outcome of one connection, for its log line.
 struct Conn {
     verdict: &'static str,
     reason: String,
     host: Option<String>,
     up: u64,
     down: u64,
-    /// Bytes of an intercepted connection, which `up` and `down` miss.
     intercepted: Option<Arc<Counted>>,
 }
 
-/// Bytes read from and written to the sandbox.
 #[derive(Default)]
 struct Counted {
     up: AtomicU64,
@@ -304,7 +268,6 @@ impl Conn {
     }
 }
 
-/// IDs that pair each `Activity::Opened` with its `Activity::Connection`.
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
 async fn handle(inner: Arc<Inner>, stream: TcpStream, peer: Ipv4Addr) {
@@ -422,10 +385,6 @@ async fn serve(
         conn.deny("allowlist allows only ports 80 and 443");
         return Ok(());
     }
-    // A name the policy checked must be the name connected to, or a client
-    // could send an allowed name to another server. With a deny list, every
-    // port needs a name, since an unnamed connection could reach a denied
-    // host.
     let checked_name =
         mode == Mode::Allowlist || !inner.policy.deny.is_empty() || registration.denies_any();
     let (head, sniffed) = if web || checked_name {
@@ -479,7 +438,6 @@ async fn serve(
     Ok(())
 }
 
-/// Reads until the first bytes show a host name, or the client stops.
 async fn read_head(stream: &mut TcpStream, wait: Duration) -> (Vec<u8>, Sniffed) {
     let deadline = tokio::time::Instant::now() + wait;
     let mut head = Vec::new();
@@ -508,8 +466,6 @@ async fn connect(addr: SocketAddr, mark: u32) -> Result<TcpStream> {
     Ok(stream)
 }
 
-/// Resolves `host` on the host and connects to an address sandboxes may
-/// reach.
 async fn connect_name(host: &str, port: u16, mark: u32) -> Result<TcpStream> {
     let addrs: Vec<_> = tokio::net::lookup_host((host, port))
         .await
@@ -526,8 +482,6 @@ async fn connect_name(host: &str, port: u16, mark: u32) -> Result<TcpStream> {
     Err(last)
 }
 
-/// Ends the sandbox's TLS with a certificate from the egress CA, adds the
-/// secrets to each request, and sends it on over a verified TLS connection.
 async fn intercept(
     inner: &Arc<Inner>,
     registration: &Arc<Registration>,
@@ -609,7 +563,6 @@ async fn forward(
     let sender = upstream.sender().await.map_err(BoxError::from)?;
     let response = sender.send_request(req).await.map_err(BoxError::from);
     let status = response.as_ref().ok().map(|r| r.status().as_u16());
-    // Names and versions only, so the log shows which secret was used where.
     let names: Vec<_> = used
         .iter()
         .map(|(name, v)| format!("{name}@v{v}"))
@@ -636,8 +589,6 @@ async fn forward(
     response
 }
 
-/// The verified connection to the real server, made on the first request
-/// and again if the server closes it.
 struct Upstream {
     host: String,
     port: u16,
@@ -680,7 +631,6 @@ impl Drop for Upstream {
     }
 }
 
-/// A stream that first returns bytes already read from it.
 struct Prefixed {
     head: Vec<u8>,
     pos: usize,

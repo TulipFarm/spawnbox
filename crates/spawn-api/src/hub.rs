@@ -1,7 +1,3 @@
-//! The event hub: one writer task stores events in batches, sends them to
-//! OTLP and to live feeds. Calls only queue events, so they never wait on
-//! the database.
-
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,27 +20,19 @@ use crate::otlp::Otlp;
 use crate::runtime::now_ms;
 use crate::traces::Traced;
 
-/// Events waiting to be stored. More are dropped and counted.
 const QUEUE: usize = 10_000;
-/// Most events stored in one transaction.
 const BATCH: usize = 500;
-/// Live events a slow feed may fall behind before it reads from the
-/// database again.
 const FEED: usize = 4096;
-/// Events per database page when a feed catches up.
 const PAGE: usize = 500;
 const PRUNE_BATCH: usize = 5000;
 
 enum Msg {
     Event(NewEvent),
-    /// A worker's events, stored once each. Replies with the newest of its
-    /// event IDs stored here.
     Remote {
         node: String,
         events: Vec<Event>,
         reply: oneshot::Sender<crate::db::Result<i64>>,
     },
-    /// Stores everything queued before it, then stops the writer.
     Close(oneshot::Sender<()>),
 }
 
@@ -54,9 +42,7 @@ pub struct Hub {
     feed: broadcast::Sender<Arc<Event>>,
     dropped: AtomicU64,
     active: Mutex<Active>,
-    /// The origin of each open egress connection when it opened.
     connections: Mutex<HashMap<u64, Origin>>,
-    /// Bytes of stdout and stderr kept in `exec.finished`.
     output_bytes: usize,
     stopping: watch::Sender<bool>,
 }
@@ -88,7 +74,6 @@ impl Hub {
         }
     }
 
-    /// Records an event that happens now.
     pub fn record(
         &self,
         kind: &'static str,
@@ -107,13 +92,10 @@ impl Hub {
         ));
     }
 
-    /// Ends live feeds, so they do not hold the server open.
     pub fn stop_feeds(&self) {
         self.stopping.send_replace(true);
     }
 
-    /// Ends live feeds, stores what is queued and sends the rest to OTLP.
-    /// Events after this are dropped.
     pub async fn close(&self) {
         self.stop_feeds();
         let (tx, rx) = oneshot::channel();
@@ -122,7 +104,6 @@ impl Hub {
         }
     }
 
-    /// Deletes events older than `before` (Unix ms) in batches.
     pub async fn prune(&self, before: i64) {
         loop {
             match self.db.prune_events(before, PRUNE_BATCH) {
@@ -136,8 +117,6 @@ impl Hub {
         }
     }
 
-    /// Marks an exec or terminal as running in `sandbox` until the guard
-    /// drops, so network events can carry its step.
     pub fn begin(self: &Arc<Self>, sandbox: &str, origin: &Origin) -> Running {
         let token = lock(&self.active).begin(sandbox, origin);
         Running {
@@ -147,7 +126,6 @@ impl Hub {
         }
     }
 
-    /// Records what the egress proxy did.
     pub fn egress(&self, activity: Activity) {
         let sandbox = match &activity {
             Activity::Opened { sandbox, .. }
@@ -167,8 +145,6 @@ impl Hub {
                 vec![("verdict", (*verdict).into())],
             );
         }
-        // Template builds also go through the proxy; only sandboxes have
-        // events.
         if !sandbox.starts_with("sbx_") {
             return;
         }
@@ -208,8 +184,6 @@ impl Hub {
                     }
                     ("net.connection", attrs)
                 };
-                // Only a step that ran from open to close made the
-                // connection; a later step or a background process did not.
                 let opened = lock(&self.connections).remove(&id).unwrap_or_default();
                 let origin = if opened == origin {
                     origin
@@ -239,7 +213,6 @@ impl Hub {
                     return;
                 }
                 for (name, version) in secrets {
-                    // Tenant secrets are stored as `tenant/name`.
                     let name = tenant
                         .as_deref()
                         .and_then(|t| name.strip_prefix(t)?.strip_prefix('/'))
@@ -283,8 +256,6 @@ impl Hub {
         }
     }
 
-    /// Starts recording an exec. `exec.started` is stored now and
-    /// `exec.finished` when the record drops.
     pub fn exec(
         self: &Arc<Self>,
         origin: &Origin,
@@ -311,8 +282,6 @@ impl Hub {
         }
     }
 
-    /// The live and stored events matching `filter` after ID `after`, as
-    /// server-sent events. Ends when the client leaves or the server stops.
     pub fn follow(
         self: &Arc<Self>,
         filter: Filter,
@@ -353,8 +322,6 @@ impl Hub {
         ReceiverStream::new(rx)
     }
 
-    /// Sends stored events after `last`. Returns false if the client left
-    /// or the server is stopping.
     async fn catch_up(
         &self,
         filter: &Filter,
@@ -382,8 +349,6 @@ impl Hub {
         }
     }
 
-    /// Stores a worker's events and sends the new ones to followers.
-    /// Returns the newest of its event IDs stored here.
     pub async fn ingest(&self, node: &str, events: Vec<Event>) -> crate::db::Result<i64> {
         let (reply, rx) = oneshot::channel();
         let msg = Msg::Remote {
@@ -401,14 +366,11 @@ impl Hub {
         )))
     }
 
-    /// The newest stored event's ID.
     pub fn latest(&self) -> crate::db::Result<i64> {
         self.db.latest_event_id()
     }
 }
 
-/// Sends to a follower unless it left or the server is stopping, so a
-/// slow reader cannot hold shutdown up.
 async fn send(
     tx: &mpsc::Sender<Result<sse::Event, Infallible>>,
     stopping: &mut watch::Receiver<bool>,
@@ -447,7 +409,6 @@ async fn write(
                     events,
                     reply,
                 } => {
-                    // Earlier local events first, so feed IDs keep rising.
                     store(&db, &mut batch, &feed, otlp.as_ref()).await;
                     let _ = reply.send(store_remote(&db, node, events, &feed).await);
                 }
@@ -522,7 +483,6 @@ async fn store_remote(
     Ok(cursor)
 }
 
-/// An exec or terminal running in a sandbox.
 pub struct Running {
     hub: Arc<Hub>,
     sandbox: String,
@@ -541,7 +501,6 @@ impl Drop for Running {
     }
 }
 
-/// Watches one exec's output and stores `exec.finished` when dropped.
 pub struct ExecLog {
     running: Running,
     id: String,
@@ -568,7 +527,6 @@ impl ExecLog {
         }
     }
 
-    /// The guest connection failed.
     pub fn failed(&mut self, error: &str) {
         self.error = Some(error.to_owned());
     }

@@ -1,14 +1,9 @@
-//! Turns a byte stream into UTF-8 text chunks without breaking characters
-//! that are split across chunks.
-
 #[derive(Default)]
 pub struct Utf8Stream {
     pending: Vec<u8>,
 }
 
 impl Utf8Stream {
-    /// Text decoded so far. Bytes of an unfinished character are kept for
-    /// the next call; invalid bytes become U+FFFD.
     pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
         let mut out = String::new();
@@ -28,7 +23,6 @@ impl Utf8Stream {
                             out.push(char::REPLACEMENT_CHARACTER);
                             rest = &after[len..];
                         }
-                        // An unfinished character at the end: wait for more.
                         None => {
                             rest = after;
                             break;
@@ -41,7 +35,6 @@ impl Utf8Stream {
         out
     }
 
-    /// Text left at the end of the stream.
     pub fn finish(&mut self) -> String {
         let out = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();

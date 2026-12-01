@@ -1,9 +1,5 @@
-//! Fix-ups that make each restored clone a distinct machine.
-
-/// Most bytes of host entropy accepted per call.
 pub const MAX_ENTROPY_BYTES: usize = 4096;
 
-/// Hostnames are set from sandbox IDs. Allow only DNS-label characters.
 pub fn validate_hostname(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > 63 {
         return Err("hostname must be 1 to 63 characters".to_owned());
@@ -17,8 +13,6 @@ pub fn validate_hostname(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds the `struct rand_pool_info` argument for the `RNDADDENTROPY` ioctl:
-/// entropy bits, buffer size in bytes, then the bytes themselves.
 pub fn rand_pool_info(entropy: &[u8]) -> Result<Vec<u8>, String> {
     if entropy.is_empty() || entropy.len() > MAX_ENTROPY_BYTES {
         return Err(format!("entropy must be 1 to {MAX_ENTROPY_BYTES} bytes"));
@@ -35,7 +29,6 @@ pub fn rand_pool_info(entropy: &[u8]) -> Result<Vec<u8>, String> {
 pub fn add_entropy(entropy: &[u8]) -> Result<(), String> {
     use std::os::fd::AsRawFd;
 
-    // _IOW('R', 0x03, int[2]); not exported by the libc crate.
     const RNDADDENTROPY: libc::Ioctl = 0x4008_5203;
 
     let info = rand_pool_info(entropy)?;
@@ -43,8 +36,7 @@ pub fn add_entropy(entropy: &[u8]) -> Result<(), String> {
         .write(true)
         .open("/dev/urandom")
         .map_err(|e| format!("open /dev/urandom: {e}"))?;
-    // SAFETY: `info` is a valid rand_pool_info whose buf_size matches the
-    // bytes that follow the header, and it outlives the call.
+    // SAFETY: `info` is a valid rand_pool_info whose buf_size matches the trailing bytes and outlives the call.
     let rc = unsafe { libc::ioctl(urandom.as_raw_fd(), RNDADDENTROPY, info.as_ptr()) };
     if rc < 0 {
         return Err(format!(

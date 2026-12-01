@@ -1,7 +1,3 @@
-//! `spawn-api`: the Spawnbox HTTP API for a Linux host, and the fleet's
-//! edge.
-
-// Pure helpers are used only by the Linux server but tested on every OS.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 mod check;
@@ -69,55 +65,36 @@ pub const DB_FILE: &str = "spawnbox.db";
 #[derive(Parser)]
 #[command(version, about)]
 enum Cli {
-    /// Build the base template and serve the HTTP API. Needs root and KVM.
     #[cfg(target_os = "linux")]
     Serve(Box<server::Args>),
-    /// Route clients' calls for a fleet: data calls go straight to the host
-    /// that runs the sandbox, the rest to the primary. Runs no sandboxes.
     #[cfg(target_os = "linux")]
     Edge(Box<fleet::edge::Args>),
-    /// Create an API key. It is printed once and only its hash is stored.
     CreateKey {
         #[arg(long, default_value = DEFAULT_DATA_DIR)]
         data_dir: PathBuf,
-        /// Make a tenant key that sees only this tenant. Without it, the key
-        /// is an org key that sees every tenant.
         #[arg(long)]
         tenant: Option<String>,
-        /// A label to tell keys apart.
         #[arg(long)]
         name: Option<String>,
-        /// The server's Postgres database, if it uses one.
         #[arg(long, env = "SPAWNBOX_DATABASE_URL")]
         database_url: Option<String>,
-        /// PEM CA certificates for the database's TLS certificate.
         #[arg(long, requires = "database_url")]
         database_ca_file: Option<PathBuf>,
     },
-    /// Check a data directory and its database, as after a restore: count
-    /// what they hold and decrypt every sealed value. Changes nothing: it
-    /// opens SQLite read-only and Postgres in read-only transactions, does
-    /// not migrate, and fails if the schema version is not this binary's.
     CheckData {
         #[arg(long, default_value = DEFAULT_DATA_DIR)]
         data_dir: PathBuf,
-        /// The server's Postgres database, if it uses one.
         #[arg(long, env = "SPAWNBOX_DATABASE_URL")]
         database_url: Option<String>,
-        /// PEM CA certificates for the database's TLS certificate.
         #[arg(long, requires = "database_url")]
         database_ca_file: Option<PathBuf>,
-        /// The secrets key. Defaults to secrets.key in the data directory.
         #[arg(long)]
         secrets_key_file: Option<PathBuf>,
     },
-    /// Started by `serve`: kills the server's VMs once the server is gone.
     #[command(hide = true)]
     Guard {
-        /// The parent cgroup of the VM cgroups.
         #[arg(long)]
         cgroup_parent: PathBuf,
-        /// The cgroup to move this process into.
         #[arg(long)]
         own_cgroup: Option<PathBuf>,
     },
@@ -177,7 +154,6 @@ fn create_key(db: &db::Db, tenant: Option<&str>, name: Option<&str>) -> Result<(
     Ok(())
 }
 
-/// Creates the data directory readable only by its owner.
 pub fn open_data_dir(dir: &Path) -> Result<PathBuf> {
     std::fs::DirBuilder::new()
         .recursive(true)

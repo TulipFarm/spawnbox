@@ -1,11 +1,3 @@
-//! Browser session tokens: short-lived JWTs (HS256) that let a browser open
-//! one sandbox's terminal, or the private preview of one of its ports,
-//! without holding an API key. The `aud` claim says which.
-//!
-//! A token names its sandbox and the key that made it, so revoking the key
-//! ends its tokens too. Every host of a fleet checks tokens with the same
-//! key, which the primary sends with the fleet config.
-
 use std::path::Path;
 use std::sync::RwLock;
 
@@ -21,39 +13,28 @@ use crate::model::{ApiError, Code};
 use crate::tenancy::Caller;
 
 pub const MAX_TTL_S: u64 = 900;
-/// Query parameter for the terminal WebSocket, which browsers cannot send
-/// headers on.
 pub const PTY_PARAM: &str = "session_token";
-/// Query parameter of a private preview link, traded for the cookie.
 pub const PREVIEW_PARAM: &str = "spawnbox_session";
 pub const COOKIE: &str = "spawnbox_session";
-/// The audience of a token for the terminal.
 pub const TERMINAL: &str = "terminal";
 
-/// The audience of a token for the private preview on `port`.
 pub fn preview(port: u16) -> String {
     format!("preview:{port}")
 }
 
-/// `{"alg":"HS256","typ":"JWT"}`. Tokens with any other header are refused,
-/// so the algorithm cannot be chosen by the token.
 const HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Claims {
-    /// The sandbox.
     pub sub: String,
     pub tenant: String,
-    /// What the token opens: [`TERMINAL`] or [`preview`] of one port.
     pub aud: String,
-    /// The API key that made it.
     pub kid: String,
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
 }
 
-/// The signing key. Workers have none until their first fleet sync.
 #[derive(Default)]
 pub struct Sessions(RwLock<Option<Vec<u8>>>);
 
@@ -94,18 +75,15 @@ impl Sessions {
         Ok(format!("{signed}.{}", B64.encode(tag.as_ref())))
     }
 
-    /// The claims of a well-signed token that has not expired at `now_ms`.
     pub fn verify(&self, token: &str, now_ms: i64) -> Option<Claims> {
         let claims = self.claims(token)?;
         (now_ms < claims.exp.saturating_mul(1000)).then_some(claims)
     }
 
-    /// Whether this host signed `token`, expired or not.
     pub fn signed(&self, token: &str) -> bool {
         self.claims(token).is_some()
     }
 
-    /// The claims of a well-signed token.
     fn claims(&self, token: &str) -> Option<Claims> {
         let key = self.key()?;
         let (signed, tag) = token.rsplit_once('.')?;
@@ -123,9 +101,6 @@ impl Sessions {
         serde_json::from_slice(&B64.decode(body).ok()?).ok()
     }
 
-    /// The caller behind a token for audience `aud` of sandbox `id` (its
-    /// key, if still active) and the token's claims. `None` for a bad,
-    /// expired or revoked token, or one for another sandbox or audience.
     pub fn caller(
         &self,
         db: &Db,
@@ -147,8 +122,6 @@ impl Sessions {
     }
 }
 
-/// New claims for `caller` on audience `aud` of sandbox `id`, valid `ttl_s`
-/// from `now_ms`.
 pub fn claims(
     caller: &Caller,
     tenant: &str,

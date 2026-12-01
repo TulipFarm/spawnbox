@@ -1,6 +1,3 @@
-//! The primary's side of the fleet: joins, heartbeats, config for workers,
-//! placing new sandboxes and forwarding calls to the worker that runs them.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,33 +46,20 @@ use crate::server::{App, AppState, parse};
 use crate::tenancy::{Tenant, scoped};
 use crate::traces::{self, Traced};
 
-/// How much longer than a cold start may take the primary waits for a
-/// worker's, and its claim lasts.
 const COLD_START_SLACK: std::time::Duration = std::time::Duration::from_secs(15);
-/// How long a sandbox admitted for a first start may wait for its claim
-/// before it is deleted to free its tenant's quota: as long as a claim
-/// lasts. Its start runs to the end in its own task, so only a primary that
-/// stopped mid-start leaves one waiting longer.
 const UNSTARTED_GRACE: std::time::Duration =
     std::time::Duration::from_secs(COLD_START_CLAIM.as_secs() + 2 * COLD_START_SLACK.as_secs());
-/// Most hosts a create is tried on.
 const PLACE_TRIES: usize = 3;
-/// Largest body on fleet calls: heartbeats list every sandbox.
 const MAX_FLEET_BODY: usize = 64 * 1024 * 1024;
-/// Largest create reply read back from a worker.
 const MAX_CREATE_REPLY: usize = 1024 * 1024;
 const TOKEN_TTL_S: u64 = 3600;
 const MAX_TOKEN_TTL_S: u64 = 7 * 86_400;
-/// A mirror this young may not be in a heartbeat yet.
 const MIRROR_GRACE_MS: i64 = 30_000;
-/// Template use is counted over this window to order joining hosts' builds.
 const USES_WINDOW_MS: i64 = 7 * 86_400_000;
 
-/// What the last heartbeat of a worker said.
 struct Live {
     capacity: Capacity,
     config_version: u64,
-    /// Creates sent to it and not answered yet.
     placing: usize,
 }
 
@@ -83,32 +67,20 @@ pub struct Primary {
     ca: FleetCa,
     identity: Identity,
     clients: Mutex<HashMap<String, Arc<ClientConfig>>>,
-    /// Changes whenever tenants, keys, secrets or templates do.
     version: AtomicU64,
     live: Mutex<HashMap<String, Live>>,
     pub moves: Moves,
-    /// Held to read while a create uses volumes already on one host; held
-    /// to write while volumes get a home or move.
     pub volume_lock: Arc<tokio::sync::RwLock<()>>,
-    /// The egress CA's certificate and key, which every host uses.
     egress_ca: EgressCa,
-    /// Set when the primary runs with `--autoscale-hook`.
     pub autoscaler: OnceLock<Arc<Autoscaler>>,
-    /// Calls that may still put a sandbox on each node.
     pub busy: Busy,
     pub retirer: Retirer,
     pub drain_passes: migrate::DrainPasses,
     failed_builds: FailedBuilds,
-    /// New persistent sandboxes may first start on workers, not only here.
     pub persistent_anywhere: bool,
-    /// Storage keys of the secrets pushed to each node since this primary
-    /// started. A node's config sync gets values only for these and the
-    /// secrets its sandboxes and templates attach.
     pushed: Mutex<HashMap<String, HashSet<String>>>,
 }
 
-/// When a node last failed to build a template spec, by node and spec hash;
-/// cold starts of that spec skip the node for `REBUILD_RETRY`.
 #[derive(Default)]
 struct FailedBuilds(Mutex<HashMap<(String, String), std::time::Instant>>);
 
@@ -159,7 +131,6 @@ impl Primary {
         })
     }
 
-    /// What each worker last reported it has room for.
     pub fn capacities(&self) -> Vec<(String, Capacity)> {
         self.live()
             .iter()
@@ -167,15 +138,12 @@ impl Primary {
             .collect()
     }
 
-    /// Whether `node` may not have the newest config.
     pub fn is_stale(&self, node: &str) -> bool {
         self.live()
             .get(node)
             .is_none_or(|l| l.config_version != self.version())
     }
 
-    /// TLS for the fleet listener. A client certificate is optional, for
-    /// joins; other calls check it.
     pub fn server_config(&self) -> Result<Arc<rustls::ServerConfig>> {
         self.identity.server_config(None)
     }
@@ -184,7 +152,6 @@ impl Primary {
         self.ca.fingerprint()
     }
 
-    /// Notes that the secrets with storage keys `keys` were sent to `node`.
     pub fn note_pushed(&self, node: &str, keys: &[String]) {
         self.pushed
             .lock()
@@ -207,7 +174,6 @@ impl Primary {
         self.version.load(Ordering::SeqCst)
     }
 
-    /// Records a change that workers must copy.
     pub fn bump(&self) {
         self.version.fetch_add(1, Ordering::SeqCst);
     }
@@ -249,8 +215,6 @@ pub(super) fn primary(app: &App) -> Result<&Arc<Primary>, ApiError> {
     }
 }
 
-/// The node a call comes from: named in its header, matching its
-/// certificate, of `kind`, and not removed.
 fn fleet_node(
     app: &App,
     peer: &Peer,
@@ -273,9 +237,6 @@ fn worker(app: &App, peer: &Peer, headers: &HeaderMap) -> Result<NodeRow, ApiErr
     fleet_node(app, peer, headers, node_kind::WORKER)
 }
 
-/// The fleet listener. Workers and edges call its fleet routes; edges also
-/// send clients' API, preview and forwarded calls, which the fallback
-/// serves.
 pub fn router(app: AppState) -> Router {
     let api = crate::server::router(Arc::clone(&app));
     let preview = crate::preview::router(Arc::clone(&app));
@@ -325,8 +286,6 @@ pub fn router(app: AppState) -> Router {
         .with_state(app)
 }
 
-/// `POST /fleet/v1/routes`: an edge's routing table. Also counts as the
-/// edge's heartbeat.
 async fn routes(
     State(app): State<AppState>,
     ConnectInfo(peer): ConnectInfo<Peer>,
@@ -405,7 +364,6 @@ async fn join(State(app): State<AppState>, body: Bytes) -> Result<Json<JoinReply
     }
     eprintln!("{} {id} joined from {}", req.kind, row.url);
     if edge {
-        // Workers learn of the new edge with their next config copy.
         p.bump();
     }
     app.sandboxes.hub.record(
@@ -437,8 +395,6 @@ async fn heartbeat(
             .iter()
             .filter(|s| !matches!(s.state.as_str(), state::DELETED | state::FAILED))
     };
-    // Persistent copies are checked by generation; releasing one would
-    // delete its volumes.
     let copies: Vec<(&str, i64)> = live_copies()
         .filter(|s| s.persistent)
         .map(|s| (s.id.as_str(), s.generation))
@@ -456,7 +412,6 @@ async fn heartbeat(
             stale: app.db.stale_copies(&node.id, &copies)?,
         }))
     };
-    // Calls may arrive out of order; an older report must not undo a newer.
     if node.boot.as_deref() == Some(hb.boot.as_str()) && hb.seq <= node.seq {
         return reply(&app);
     }
@@ -493,7 +448,6 @@ async fn heartbeat(
         cold_event(&app, &tenant, &id, "start_unfinished", &node.id);
     }
     let mut keep: HashSet<String> = hb.sandboxes.iter().map(|s| s.id.clone()).collect();
-    // A report from before a move must not count a moved sandbox as lost.
     keep.extend(p.moves.recent(now));
     for (id, tenant) in app
         .db
@@ -565,8 +519,6 @@ async fn config(
     let p = primary(&app)?;
     let node = worker(&app, &peer, &headers)?;
     let req: ConfigRequest = parse(&body)?;
-    // Read first: a change while copying gives a newer version, so the
-    // worker asks again.
     let version = p.version();
     let keys = app
         .db
@@ -594,9 +546,6 @@ async fn config(
         };
         *uses.entry(key).or_default() += count;
     }
-    // A worker gets values only for secrets it was sent or that its
-    // sandboxes and every host's template pulls attach, not for any key it
-    // names.
     let mut refs: Vec<(Option<String>, String)> = Vec::new();
     for sandbox in app.db.node_sandboxes(&node.id)? {
         refs.extend(
@@ -669,11 +618,6 @@ async fn usage(
     Ok(Json(json!({})))
 }
 
-/// Marks nodes suspect, then down, when their heartbeats stop, and makes
-/// cold the persistent sandboxes of lost nodes once their copies are
-/// known to be gone. `margin` is added to a worker's fence time. Also
-/// deletes sandboxes whose first start was cut off, at once and then on
-/// each check.
 pub fn watch(app: AppState, margin: std::time::Duration) -> tokio::task::JoinHandle<()> {
     let margin_ms = i64::try_from(margin.as_millis()).unwrap_or(i64::MAX);
     tokio::spawn(async move {
@@ -702,8 +646,6 @@ fn sweep(app: &App) {
     }
 }
 
-/// Deletes the sandboxes admitted for a first start that no claim took
-/// within `UNSTARTED_GRACE` of `now`, and returns their IDs.
 fn sweep_unstarted(db: &Db, now: i64) -> Result<Vec<String>> {
     let grace = i64::try_from(UNSTARTED_GRACE.as_millis()).unwrap_or(i64::MAX);
     let mut deleted = Vec::new();
@@ -715,7 +657,6 @@ fn sweep_unstarted(db: &Db, now: i64) -> Result<Vec<String>> {
     Ok(deleted)
 }
 
-/// Records that a persistent sandbox is cold again.
 fn cold_event(app: &App, tenant: &str, id: &str, reason: &str, node: &str) {
     eprintln!("{id} is cold: {reason} on {node}");
     app.sandboxes.hub.record(
@@ -727,9 +668,6 @@ fn cold_event(app: &App, tenant: &str, id: &str, reason: &str, node: &str) {
     );
 }
 
-/// What proves a lost node's copies are gone: an operator or the
-/// autoscaler said so, or the node fences itself and has not been heard
-/// from for its fence time and `margin_ms`. Being down proves nothing.
 pub fn fence_proof(
     fenced_by: Option<&str>,
     report: Option<&str>,
@@ -746,7 +684,6 @@ pub fn fence_proof(
     (fences && now >= last_seen + fence_after_s * 1000 + margin_ms).then(|| "self_fence".into())
 }
 
-/// Makes cold the persistent sandboxes of a node whose copies are gone.
 pub fn cool_fenced(app: &App, node: &str, proof: &str, origin: &Origin) -> Result<usize> {
     let cooled = app.db.cool_node(node)?;
     for (id, tenant) in &cooled {
@@ -818,7 +755,6 @@ fn check_nodes(app: &App) -> Result<()> {
     Ok(())
 }
 
-/// A host a new sandbox may go to. `None` is this one.
 struct Candidate {
     node: Option<NodeRow>,
     backend: String,
@@ -827,9 +763,6 @@ struct Candidate {
     memory_mib: u32,
 }
 
-/// Hosts that can take a sandbox of template `key`, best first. `cold`:
-/// the sandbox starts from a start record, so a worker needs a build of the
-/// template's current spec, also for `base`, and warm VMs do not help.
 fn candidates(
     app: &App,
     p: &Primary,
@@ -889,7 +822,6 @@ fn candidates(
                 || wanted.as_deref() == Some(template.spec_sha256.as_str());
             let warm = !cold && capacity.warm_ready(key, network) > 0;
             let room = capacity.free_slots.saturating_sub(placing) > 0;
-            // A warm VM already holds its memory, but it is not reserved yet.
             let asked = u64::from(template.memory_mib);
             let memory = capacity.memory_unreserved_mib() >= asked
                 && (warm || capacity.memory_available_mib >= asked);
@@ -916,7 +848,6 @@ fn candidates(
     out
 }
 
-/// What a worker's create reply says, to keep a copy of the sandbox here.
 #[derive(Deserialize)]
 struct Created {
     id: String,
@@ -970,11 +901,6 @@ impl Created {
     }
 }
 
-/// Starts cold persistent sandbox `id` on a worker with room, under a
-/// claim for the next generation, or leaves it for the call to start it
-/// here: then its volumes are gathered here first. `here` keeps it on this
-/// host. Fails with `volume_unavailable` while a volume's only copy is on
-/// a host that is not ready.
 pub async fn wake_cold(app: &App, id: &str, here: bool) -> Result<(), ApiError> {
     let p = primary(app)?;
     let gate = app.sandboxes.waking_gate(id);
@@ -1036,11 +962,9 @@ pub async fn wake_cold(app: &App, id: &str, here: bool) -> Result<(), ApiError> 
     if let Some(node) = worker {
         match start_on(app, p, &node, &tenant, sandbox, &start, need.as_ref()).await {
             Ok(()) => return Ok(()),
-            // The call never reached it: start it here instead.
             Err(Failure::Unreachable(error)) => {
                 eprintln!("cold start {id} on node {}: {error:#}", node.id);
             }
-            // It builds the sandbox's spec there: the next call takes it.
             Err(Failure::Refused { error, .. }) if error.code == Code::Rebuilding => {
                 return Err(error);
             }
@@ -1066,9 +990,6 @@ pub async fn wake_cold(app: &App, id: &str, here: bool) -> Result<(), ApiError> 
     Ok(())
 }
 
-/// Starts cold sandbox `sandbox` on `node` at the next generation. Its
-/// claim is given up only when the call surely did not start it there;
-/// otherwise the node's heartbeats settle it.
 async fn start_on(
     app: &App,
     p: &Primary,
@@ -1089,7 +1010,6 @@ async fn start_on(
             start.memory_mib,
         )
         .map_err(fail)?;
-    // Nothing started there before the claim.
     let before = |f: Failure| Failure::Unreachable(f.error());
     let tls = p.client(&node.id).map_err(fail)?;
     if p.is_stale(&node.id) {
@@ -1164,8 +1084,6 @@ async fn start_on(
     .unwrap_or_else(|_| Err(Failure::Broken(anyhow::anyhow!("the start took too long"))));
     drop(busy);
     match sent {
-        // It runs there now. If its claim was lost meanwhile, it must not
-        // start here too: that copy is dropped as stale first.
         Ok(_) => match app
             .db
             .finish_cold_start(&id, Some(&node.id), generation, &claim, now_ms())
@@ -1182,7 +1100,6 @@ async fn start_on(
             ))),
             Err(error) => Err(Failure::Broken(error.into())),
         },
-        // Refused before the worker claimed it: nothing started there.
         Err(failure @ (Failure::Unreachable(_) | Failure::Refused { .. })) if certain(&failure) => {
             if let Err(e) = app
                 .db
@@ -1196,8 +1113,6 @@ async fn start_on(
     }
 }
 
-/// Whether a failed cold-start call surely did not start the sandbox: it
-/// never reached the worker, or the worker refused it before its start.
 fn certain(failure: &Failure) -> bool {
     match failure {
         Failure::Unreachable(_) => true,
@@ -1209,9 +1124,6 @@ fn certain(failure: &Failure) -> bool {
     }
 }
 
-/// Whether a host with `capacity` can take the first start of a new
-/// persistent sandbox of template `key`, whose current spec hashes to
-/// `wanted`. That build becomes a root the sandbox may use all its life.
 fn takes_first_start(capacity: &Capacity, key: &str, wanted: &str) -> bool {
     capacity.first_starts
         && capacity
@@ -1219,10 +1131,6 @@ fn takes_first_start(capacity: &Capacity, key: &str, wanted: &str) -> bool {
             .is_some_and(|t| t.spec_sha256 == wanted)
 }
 
-/// Admits persistent sandbox `req` and starts it on the first worker in
-/// `candidates` that has a build of its template's current spec, as a cold
-/// start at generation 1. `None` when this host should create it instead:
-/// it ranks above every such worker, or each one surely did not start it.
 async fn first_start(
     app: &AppState,
     tenant: &Tenant,
@@ -1307,20 +1215,12 @@ async fn first_start(
     }
 }
 
-/// What became of an admitted sandbox's first start.
 enum FirstStart<W> {
-    /// `W` started it, or may have if the start failed.
     On(W, Result<(), Failure>),
-    /// No worker started it, and its row is gone.
     Deleted,
-    /// No worker started it, and something else claimed it since.
     Claimed,
 }
 
-/// Tries `start` on each of `workers` in turn until one starts admitted
-/// sandbox `id` or may have, and deletes the sandbox if none did. This runs
-/// in its own task: a client that disconnects must not leave the sandbox
-/// unstarted, holding the tenant's quota.
 async fn start_admitted<W, S, F>(
     db: Db,
     id: String,
@@ -1348,8 +1248,6 @@ where
     .await
 }
 
-/// A sandbox admitted for its first start on a worker, and what starting
-/// it needs.
 struct Admitted {
     app: AppState,
     p: Arc<Primary>,
@@ -1357,14 +1255,11 @@ struct Admitted {
     sandbox: db::Sandbox,
     start: db::StartRecord,
     need: Option<Need>,
-    /// The hash of its template's spec.
     wanted: String,
-    /// Keeps the create's volumes in place until the start ends.
     _volumes: Option<Arc<VolumeGuard>>,
 }
 
 impl Admitted {
-    /// Starts it on `node`, whose volumes use `backend`.
     async fn on(&self, node: &NodeRow, backend: &str) -> Result<(), Failure> {
         let (app, p) = (&self.app, &self.p);
         let need = self.need.as_ref();
@@ -1395,7 +1290,6 @@ impl Admitted {
     }
 }
 
-/// The create reply for persistent sandbox `id`, started by `first_start`.
 fn first_started(app: &App, id: &str) -> Result<Response, ApiError> {
     let sandbox = app.db.get_sandbox(id)?.ok_or_else(ApiError::not_found)?;
     let mut view = crate::server::view(sandbox, None);
@@ -1403,7 +1297,6 @@ fn first_started(app: &App, id: &str) -> Result<Response, ApiError> {
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 
-/// Creates a sandbox on this host or a worker.
 pub async fn create(
     app: &AppState,
     tenant: Tenant,
@@ -1445,7 +1338,6 @@ async fn place_any(
     span: &Traced,
 ) -> Result<Response, ApiError> {
     let p = primary(app)?;
-    // The worker's create span is a child of this one.
     let mut headers = headers.clone();
     if let Some(traceparent) = span
         .traceparent()
@@ -1466,7 +1358,6 @@ async fn place_any(
     if let Some(first) = &need {
         if first.is_simple() {
             let guard = Arc::clone(&p.volume_lock).read_owned().await;
-            // Read again under the lock: a copy may have moved them.
             let now = Need::of(app, &refs)?;
             if now.is_simple() {
                 volumes = Some(Arc::new(VolumeGuard::Read(guard)));
@@ -1539,7 +1430,6 @@ async fn place_any(
         match placed {
             Ok(Placed::Done(resp, maybe)) => {
                 drop(reservation);
-                // A lost reply may still have made the sandbox and the file.
                 if resp.status().is_success() || maybe {
                     for volume in need.iter().flat_map(|n| &n.unplaced) {
                         app.db
@@ -1555,7 +1445,6 @@ async fn place_any(
         }
     }
     if let Some(req) = local {
-        // No host has room for sure; this one says why.
         let fits_here = need
             .as_ref()
             .is_none_or(|n| n.fits(None, app.volumes.backend().name()));
@@ -1576,9 +1465,7 @@ enum VolumeGuard {
 }
 
 enum Placed {
-    /// `true`: the reply was lost, so the sandbox may exist there.
     Done(Response, bool),
-    /// The node did not create it; another may.
     Full(anyhow::Error),
 }
 
@@ -1664,7 +1551,6 @@ async fn place(
         Err(Failure::Unreachable(e)) => return Ok(Placed::Full(e)),
         Err(failure) => {
             let e = failure.error();
-            // It may exist there; the next heartbeat brings its copy.
             return Ok(Placed::Done(
                 ApiError::new(Code::Internal, format!("node {}: {e:#}", node.id))
                     .into_bad_gateway(),
@@ -1709,15 +1595,12 @@ fn host_of(url: &str) -> HeaderValue {
         .unwrap_or_else(|_| HeaderValue::from_static("spawnbox-node"))
 }
 
-/// Waits while sandbox `id` moves between hosts, so the call goes to
-/// where it ends up.
 pub async fn wait_for_move(app: &App, id: &str) {
     if let super::Role::Primary(p) = &app.role {
         p.moves.wait(id).await;
     }
 }
 
-/// The worker that runs sandbox `id`, if it is not this host.
 pub fn node_of(app: &App, id: &str) -> Option<String> {
     if !matches!(app.role, super::Role::Primary(_)) || !ids::is_valid_id("sbx", id) {
         return None;
@@ -1725,9 +1608,6 @@ pub fn node_of(app: &App, id: &str) -> Option<String> {
     remote_node(app.db.get_sandbox(id).ok().flatten()?)
 }
 
-/// The worker that runs `sandbox`, if it has not ended. Calls for an ended
-/// one are answered here, as its node may be gone, and so are calls for a
-/// persistent one that is cold or starting: this host places its start.
 pub fn remote_node(sandbox: db::Sandbox) -> Option<String> {
     let ended = matches!(sandbox.state.as_str(), state::DELETED | state::FAILED);
     let waking =
@@ -1735,8 +1615,6 @@ pub fn remote_node(sandbox: db::Sandbox) -> Option<String> {
     sandbox.node.filter(|_| !ended && !waking)
 }
 
-/// Sends a call for a worker's sandbox to that worker. `route` tells the
-/// worker which of its routers takes it.
 pub async fn forward(
     app: &App,
     node: &str,
@@ -1795,11 +1673,6 @@ fn gone(node: &str) -> Response {
     .into_response()
 }
 
-/// Forwards a call for a worker's sandbox and keeps the copy here up to
-/// date with deletes, pauses and resumes.
-/// Waits until the worker's report shows sandbox `id` cold and back with
-/// the primary, which the worker sends at once when a paused sandbox turns
-/// cold there. False if that did not happen within two heartbeats.
 pub async fn reported_cold(app: &App, id: &str) -> bool {
     let until = tokio::time::Instant::now() + 2 * super::HEARTBEAT_EVERY;
     loop {
@@ -1816,7 +1689,6 @@ pub async fn reported_cold(app: &App, id: &str) -> bool {
 }
 
 pub async fn forward_api(app: &App, node: &str, id: &str, req: Request) -> Response {
-    // `/v1/sandboxes/{id}` and `/v1/sandboxes/{id}:verb`.
     let exact = req
         .uri()
         .path()
@@ -1858,8 +1730,6 @@ pub async fn forward_api(app: &App, node: &str, id: &str, req: Request) -> Respo
     Response::from_parts(parts, Body::from(bytes))
 }
 
-/// Forwards a fork: holds quota for the copies while the worker starts
-/// them, then keeps copies of them here.
 async fn forward_fork(app: &App, node: &str, id: &str, req: Request) -> Result<Response, ApiError> {
     let source = app.db.get_sandbox(id)?.ok_or_else(ApiError::not_found)?;
     let quotas = app
@@ -1913,8 +1783,6 @@ async fn forward_fork(app: &App, node: &str, id: &str, req: Request) -> Result<R
     Ok(Response::from_parts(parts, Body::from(bytes)))
 }
 
-/// Forwards a snapshot, then saves the new template here so that the
-/// fleet learns of it.
 async fn forward_snapshot(app: &App, node: &str, id: &str, req: Request) -> Response {
     let resp = forward(app, node, req, None).await;
     if !resp.status().is_success() {
@@ -1958,7 +1826,6 @@ pub(super) fn new_join_token() -> Result<String, ApiError> {
     ))
 }
 
-/// `POST /v1/nodes/tokens`: a one-time token a worker joins with.
 pub async fn new_token(
     State(app): State<AppState>,
     body: Bytes,
@@ -1986,8 +1853,6 @@ pub async fn new_token(
     ))
 }
 
-/// What a node holds: sandboxes that are not cold, and volumes it is the
-/// home of.
 #[derive(Clone, Copy, Default)]
 struct Held {
     sandboxes: usize,
@@ -2067,8 +1932,6 @@ pub async fn get_node(
     Ok(Json(view_of(&app, p, &node)?))
 }
 
-/// `DELETE /v1/nodes/{id}`: the node can no longer call or be called. Its
-/// sandboxes are counted as lost; stop its server to stop them.
 pub async fn remove_node(
     State(app): State<AppState>,
     axum::extract::Extension(origin): axum::extract::Extension<Origin>,
@@ -2080,7 +1943,6 @@ pub async fn remove_node(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Removes a node. False if there is no such node.
 pub(super) fn remove(app: &App, id: &str, origin: &Origin) -> Result<bool, ApiError> {
     let p = primary(app)?;
     let now = now_ms();
@@ -2094,7 +1956,6 @@ pub(super) fn remove(app: &App, id: &str, origin: &Origin) -> Result<bool, ApiEr
     p.forget(id);
     retire::forget(app, id);
     if edge {
-        // Workers stop taking its calls with their next config copy.
         p.bump();
     }
     for (sandbox, tenant) in app.db.end_mirrors(id, &HashSet::new(), i64::MAX, now)? {
@@ -2127,7 +1988,6 @@ fn view_of(app: &App, p: &Primary, node: &NodeRow) -> Result<Value, ApiError> {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct DrainInput {
-    /// Also move its sandboxes to other hosts.
     #[serde(default)]
     migrate: bool,
 }
@@ -2135,7 +1995,6 @@ struct DrainInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetireInput {
-    /// Move its sandboxes away. If false, wait for them to end.
     #[serde(default = "yes")]
     migrate: bool,
     #[serde(default)]
@@ -2146,9 +2005,6 @@ fn yes() -> bool {
     true
 }
 
-/// `POST /v1/nodes/{id}:drain`, `:undrain`, `:retire` and `:fenced`. A
-/// draining node gets no new sandboxes. A retiring one also never takes
-/// them again: it is emptied until its machine can be stopped.
 pub async fn node_action(
     State(app): State<AppState>,
     axum::extract::Extension(origin): axum::extract::Extension<Origin>,
@@ -2205,8 +2061,6 @@ pub async fn node_action(
         json!({ "node": id, "migrate": input.migrate }),
     );
     eprintln!("node {id}: {kind}");
-    // A second `:drain` while a pass runs starts nothing; the running pass
-    // takes what is there.
     let pass = if !input.migrate {
         None
     } else if p.drain_passes.running(id) {
@@ -2235,8 +2089,6 @@ struct FencedInput {
     reason: Option<String>,
 }
 
-/// An operator states that a down or removed node's host is powered off,
-/// so its persistent sandboxes can start elsewhere.
 fn fenced_node(
     app: &App,
     p: &Primary,
@@ -2313,8 +2165,6 @@ fn retire_node(
     Ok((StatusCode::ACCEPTED, Json(view)))
 }
 
-/// Starts retiring `node`, or returns its retirement if it already is.
-/// `None` if it is not an active worker.
 pub(super) fn start_retirement(
     app: &App,
     node: &str,
@@ -2354,7 +2204,6 @@ pub(super) fn start_retirement(
     Ok(Some(retired))
 }
 
-/// `POST /v1/sandboxes/{id}:migrate`: moves a sandbox to another host.
 pub async fn migrate_sandbox(
     app: &AppState,
     id: &str,
@@ -2394,8 +2243,6 @@ mod tests {
             .unwrap()
     }
 
-    /// The state and node of `id` once it is no longer cold, or `None`
-    /// once it is gone. Gives up after 5 seconds.
     async fn settled(db: &Db, id: &str) -> Option<(String, Option<String>)> {
         for _ in 0..500 {
             match db.get_sandbox(id).unwrap() {
@@ -2448,7 +2295,6 @@ mod tests {
         let minute = 60_000;
         admit(&db, "sbx_old", now - 10 * minute).unwrap();
         admit(&db, "sbx_young", now - 1000).unwrap();
-        // Told to the client as maybe started: its claim was given up.
         admit(&db, "sbx_told", now - 10 * minute).unwrap();
         assert_eq!(
             db.claim_cold("sbx_told", Some("nod_w"), "c1", 0).unwrap(),
@@ -2530,8 +2376,6 @@ mod tests {
         let on = report(true);
         let off = report(false);
         let at = |now| fence_proof(None, Some(&on), 1_000, 30_000, now);
-        // Being down proves nothing, until the node's own fence time and
-        // the margin have passed.
         assert_eq!(at(1_000 + 89_999), None);
         assert_eq!(at(1_000 + 90_000).as_deref(), Some("self_fence"));
         assert_eq!(fence_proof(None, Some(&off), 0, 0, i64::MAX), None);

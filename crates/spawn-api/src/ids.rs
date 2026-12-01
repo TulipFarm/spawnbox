@@ -1,16 +1,12 @@
-//! Random IDs and API keys.
-
 use std::io::{self, Read};
 
 use sha2::{Digest, Sha256};
 
-/// Crockford base32, lowercase: no i, l, o or u.
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ID_BYTES: usize = 10;
 const KEY_BYTES: usize = 32;
 pub const ORG_KEY_PREFIX: &str = "sbx_org_";
 pub const TENANT_KEY_PREFIX: &str = "sbx_tn_";
-/// Keys made before tenants existed. They work as org keys.
 pub const OLD_KEY_PREFIX: &str = "sbk_";
 const KEY_PREFIXES: [&str; 3] = [ORG_KEY_PREFIX, TENANT_KEY_PREFIX, OLD_KEY_PREFIX];
 
@@ -37,37 +33,30 @@ pub fn base32(bytes: &[u8]) -> String {
     out
 }
 
-/// A new ID such as `sbx_3n8s...`: the prefix, `_` and 16 random characters.
 pub fn new_id(prefix: &str) -> io::Result<String> {
     Ok(format!("{prefix}_{}", base32(&random::<ID_BYTES>()?)))
 }
 
-/// A placeholder that stands for a secret inside one sandbox.
 pub fn placeholder() -> io::Result<String> {
     Ok(format!("sbx_ph_{}", base32(&random::<20>()?)))
 }
 
-/// True if `id` could have come from `new_id(prefix)`. Checked before an ID
-/// is used in a path or a database query.
 pub fn is_valid_id(prefix: &str, id: &str) -> bool {
     id.strip_prefix(prefix)
         .and_then(|rest| rest.strip_prefix('_'))
         .is_some_and(|rest| rest.len() == 16 && rest.bytes().all(|b| ALPHABET.contains(&b)))
 }
 
-/// The jailer, hostnames and network namespaces accept hyphens, not `_`.
 pub fn host_name(id: &str) -> String {
     id.replace('_', "-")
 }
 
 pub struct NewKey {
     pub id: String,
-    /// Shown once; never stored.
     pub secret: String,
     pub hash: Vec<u8>,
 }
 
-/// A new org key, or a tenant key if `tenant`.
 pub fn new_key(tenant: bool) -> io::Result<NewKey> {
     let prefix = if tenant {
         TENANT_KEY_PREFIX
@@ -82,12 +71,10 @@ pub fn new_key(tenant: bool) -> io::Result<NewKey> {
     })
 }
 
-/// Keys have 256 random bits, so a plain SHA-256 is enough to store them.
 pub fn hash_key(secret: &str) -> Vec<u8> {
     Sha256::digest(secret.as_bytes()).to_vec()
 }
 
-/// The key from an `Authorization: Bearer <key>` header value.
 pub fn bearer(header: &str) -> Option<&str> {
     let (scheme, token) = header.split_once(' ')?;
     let token = token.trim();

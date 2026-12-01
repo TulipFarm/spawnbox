@@ -1,38 +1,6 @@
 #!/usr/bin/env bash
-# Installs Spawnbox on one Linux host, from a release bundle (made by
-# .github/workflows/release.yml, with bin/ next to deploy/) or from a source
-# checkout, which it compiles first.
-#
-#   deploy/install.sh              install, or upgrade an existing install
-#   deploy/install.sh --uninstall  remove the service and binaries; keep
-#                                  settings and data
-#   deploy/install.sh --purge      also remove settings and data: the
-#                                  database, templates and secrets
-#
-# A first install also starts builds of the coding agent templates in
-# templates/ (Claude Code, Codex, Copilot CLI). Set
-# SPAWNBOX_AGENT_TEMPLATES=0 to skip them.
-#
-# Needs Ubuntu 22.04+ or Debian 12+ on x86_64, and root or sudo. With
-# /dev/kvm, sandboxes are Firecracker microVMs; without it, gVisor
-# containers. From source, run it as the user who owns the checkout: it
-# builds there with that user's Rust toolchain, then installs with sudo.
-#
-# Layout:
-#   /opt/spawnbox/                 spawn-api, the spawnbox CLI, Firecracker,
-#                                  gVisor, kernel, base disk, template
-#                                  files, this script
-#   /usr/local/bin/spawnbox        link to the CLI
-#   /etc/spawnbox/spawnbox.env     server flags (SPAWNBOX_ARGS); kept on upgrade
-#   /etc/spawnbox/backup.env       backup settings; kept on upgrade
-#   /etc/spawnbox/backup.passphrase  encrypts backups; copy it off the host
-#   /var/lib/spawnbox/             database, templates, secrets key, logs
-#   /var/backups/spawnbox/         daily encrypted backups (deploy/backup.sh)
-#   spawnbox.service               systemd unit
-#   spawnbox-backup.timer          runs the backup daily, except on workers
 set -euo pipefail
 
-# Boot scripts (cloud-init user data) run without HOME.
 HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
 export HOME
 
@@ -136,7 +104,6 @@ else
 
   say "building (the first build takes a while: it compiles a kernel)"
   cd "$repo"
-  # rust-toolchain.toml pins the toolchain; rustup installs it on first use.
   cargo build --release --locked -p spawn-api -p spawnbox-cli
   scripts/build-artifacts.sh "$artifacts"
   install -m 0755 target/release/spawn-api target/release/spawnbox "$artifacts/bin/"
@@ -163,7 +130,6 @@ if [[ -d "$repo/templates" ]]; then
   $sudo install -m 0644 "$repo"/templates/*.json "$prefix/templates/"
 fi
 $sudo install -m 0755 "$repo/deploy/backup.sh" "$prefix/backup.sh"
-# A release bundle names its tag; a source build has none.
 version=""
 if [[ -f "$repo/VERSION" ]]; then
   $sudo install -m 0644 "$repo/VERSION" "$prefix/VERSION"
@@ -271,7 +237,6 @@ fi
 say "starting spawnbox"
 $sudo systemctl daemon-reload
 $sudo systemctl enable --now spawnbox >/dev/null 2>&1
-# A worker's state is the primary's; only the primary is backed up.
 if [[ "$worker" == yes ]]; then
   $sudo systemctl disable --now spawnbox-backup.timer >/dev/null 2>&1 || true
 else
@@ -279,7 +244,6 @@ else
 fi
 
 if [[ "$worker" == yes ]]; then
-  # A fleet worker serves only the primary, so check that it stays up.
   sleep 10
   restarts="$(systemctl show -p NRestarts --value spawnbox)"
   if ! systemctl is-active --quiet spawnbox || [[ "${restarts:-0}" -gt 0 ]]; then
@@ -295,7 +259,6 @@ listen="${listen:-127.0.0.1:8080}"
 host="${listen%:*}"
 [[ "$host" == 0.0.0.0 || "$host" == "[::]" ]] && host=127.0.0.1
 url="http://$host:${listen##*:}"
-# The first start builds the base template, which takes a few seconds.
 for _ in $(seq 300); do
   curl -fs "$url/healthz" >/dev/null 2>&1 && break
   restarts="$(systemctl show -p NRestarts --value spawnbox)"
@@ -309,7 +272,6 @@ curl -fs "$url/healthz" >/dev/null || die "spawnbox did not answer on $url; see:
 
 agent_templates=no
 if [[ -n "$key" && "${SPAWNBOX_AGENT_TEMPLATES:-1}" != 0 && -d "$prefix/templates" ]]; then
-  # The server builds these in the background; sandboxes can start meanwhile.
   say "starting the coding agent template builds"
   for file in "$prefix"/templates/*.json; do
     name="$(basename "$file" .json)"

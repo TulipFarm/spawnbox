@@ -1,6 +1,3 @@
-//! Encrypts secret values and the egress CA key at rest with
-//! ChaCha20-Poly1305, under one key per install.
-
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -14,13 +11,11 @@ use crate::model::Service;
 
 const KEY_LEN: usize = 32;
 
-/// The label that seals the fleet CA's key in `fleet/ca.key`.
 pub const FLEET_CA_LABEL: &str = "spawnbox fleet ca key v1";
 
 pub struct SecretBox(LessSafeKey);
 
 impl SecretBox {
-    /// Reads the key file, or creates it, readable only by its owner.
     pub fn open_or_create(path: &Path) -> Result<Self> {
         let key = read_or_create_key(path, "back it up, or secrets cannot be recovered")?;
         Self::new(&key).with_context(|| format!("{} must hold {KEY_LEN} bytes", path.display()))
@@ -35,8 +30,6 @@ impl SecretBox {
         Ok(Self(LessSafeKey::new(key)))
     }
 
-    /// Nonce, then ciphertext and tag. `label` must match on `open`, so a
-    /// value cannot be moved to another name.
     pub fn seal(&self, label: &str, plain: &[u8]) -> io::Result<Vec<u8>> {
         let nonce = random::<NONCE_LEN>()?;
         let mut out = plain.to_vec();
@@ -66,10 +59,6 @@ impl SecretBox {
         Some(plain.to_vec())
     }
 
-    /// Seals a sandbox's env and the env of all its services as one blob,
-    /// bound to the tenant and sandbox. Being one blob, no value can be
-    /// moved to another variable, service or sandbox without failing the
-    /// tag.
     pub fn seal_sandbox_env(
         &self,
         tenant: &str,
@@ -90,8 +79,6 @@ impl SecretBox {
         serde_json::from_slice(&plain).ok()
     }
 
-    /// Reads the earlier format, which sealed the env map and the services
-    /// apart. An empty `services` means none.
     pub fn open_legacy(
         &self,
         tenant: &str,
@@ -113,8 +100,6 @@ impl SecretBox {
     }
 }
 
-/// What `SecretBox::seal_sandbox_env` protects: the sandbox's env and its
-/// services, whose env may hold secrets.
 #[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SandboxEnv {
     #[serde(default)]
@@ -124,8 +109,6 @@ pub struct SandboxEnv {
 }
 
 impl SandboxEnv {
-    /// Whether it holds values the caller set, which a template made from
-    /// the sandbox would expose.
     pub fn is_protected(&self) -> bool {
         !self.env.is_empty() || self.services.iter().any(|s| !s.env.is_empty())
     }
@@ -140,14 +123,10 @@ impl std::fmt::Debug for SandboxEnv {
     }
 }
 
-/// The format version is part of the label so that a later format cannot
-/// be read as this one.
 fn sandbox_env_label(tenant: &str, sandbox: &str) -> String {
     format!("env:v2:{tenant}:{sandbox}")
 }
 
-/// The bytes of a key file, created with `KEY_LEN` random bytes if it is
-/// missing. It must be readable only by its owner.
 pub fn read_or_create_key(path: &Path, advice: &str) -> Result<Vec<u8>> {
     let key = match std::fs::File::open(path) {
         Ok(mut file) => {

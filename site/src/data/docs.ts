@@ -1,7 +1,5 @@
-// The /docs pages. Each one is a "## " section of the repository README, so the docs never drift from it.
 export interface DocPage {
   slug: string;
-  /** The "## " heading in README.md. */
   heading: string;
   name: string;
   description: string;
@@ -82,11 +80,9 @@ export function slugify(text: string): string {
 interface Section {
   heading: string;
   body: string[];
-  /** README anchor → anchor on the section's own page. */
   anchors: Map<string, string>;
 }
 
-/** Splits the README at each "## " heading and rewrites its links for /docs. */
 export function docSections(readme: string): Map<string, string> {
   const lines = readme.split("\n");
   const sections: Section[] = [];
@@ -145,7 +141,6 @@ export function docSections(readme: string): Map<string, string> {
         return line;
       }
       if (inBodyFence) return line;
-      // The page title is the h1, so each heading moves up one level.
       const demoted = line.replace(/^#(#{2,6}) /, "$1 ");
       return demoted.replace(/\]\(([^)\s]+)\)/g, (_, t: string) => `](${link(t)})`);
     });

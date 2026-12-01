@@ -1,5 +1,3 @@
-//! Published ports: requests, preview host names and access tokens.
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -8,38 +6,29 @@ use crate::model::ApiError;
 
 pub const DEFAULT_TOKEN_TTL_S: u64 = 86_400;
 const MAX_TOKEN_TTL_S: u64 = 30 * 86_400;
-/// Query parameter that carries a token link.
 pub const TOKEN_PARAM: &str = "spawnbox_token";
-/// Cookie a token link is traded for.
 pub const COOKIE: &str = "spawnbox_preview";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
-    /// Anyone with the URL.
     Public,
-    /// A link with an expiring token, traded for a cookie on first visit.
     #[default]
     Token,
-    /// Needs the API key in `Authorization`.
     Private,
-    /// Only the forward listener reaches it; previews answer `404`.
     Gateway,
 }
 
-/// `POST /v1/sandboxes/{id}/ports`
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publish {
     pub port: u32,
     #[serde(default)]
     pub access: Access,
-    /// How long a token link works. Only for `token`.
     pub ttl_s: Option<u64>,
 }
 
 impl Publish {
-    /// Returns the port and, for `token`, the token's lifetime.
     pub fn check(&self) -> Result<(u16, Option<u64>), ApiError> {
         let port = u16::try_from(self.port)
             .ok()
@@ -61,12 +50,10 @@ impl Publish {
     }
 }
 
-/// The first DNS label of a preview host: `3000-sbx-8f2k...`.
 pub fn label(sandbox: &str, port: u16) -> String {
     format!("{port}-{}", ids::host_name(sandbox))
 }
 
-/// Reads the sandbox and port from a preview `Host` header.
 pub fn parse_host(host: &str) -> Option<(String, u16)> {
     let label = host.split('.').next()?;
     let (port, name) = label.split_once('-')?;
@@ -78,7 +65,6 @@ pub fn parse_host(host: &str) -> Option<(String, u16)> {
     ids::is_valid_id("sbx", &id).then_some((id, port))
 }
 
-/// Fills `{label}` in the preview URL template.
 pub fn url(template: &str, sandbox: &str, port: u16) -> String {
     template.replace("{label}", &label(sandbox, port))
 }
@@ -87,12 +73,10 @@ pub fn new_token() -> std::io::Result<String> {
     Ok(format!("spt_{}", ids::base32(&ids::random::<20>()?)))
 }
 
-/// Compares hashes, so the time taken says nothing about the token.
 pub fn token_matches(given: &str, expected: &str) -> bool {
     Sha256::digest(given.as_bytes()) == Sha256::digest(expected.as_bytes())
 }
 
-/// The value of `name` in a `Cookie` header.
 pub fn cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     header.split(';').find_map(|pair| {
         let (key, value) = pair.trim().split_once('=')?;
@@ -100,7 +84,6 @@ pub fn cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// A `Cookie` header without `name`, or `None` if nothing is left.
 pub fn without_cookie(header: &str, name: &str) -> Option<String> {
     let kept: Vec<&str> = header
         .split(';')
@@ -110,7 +93,6 @@ pub fn without_cookie(header: &str, name: &str) -> Option<String> {
     (!kept.is_empty()).then(|| kept.join("; "))
 }
 
-/// Splits `param` out of a query string. Returns its value and the rest.
 pub fn take_param(query: &str, param: &str) -> (Option<String>, String) {
     let mut value = None;
     let rest: Vec<&str> = query
@@ -128,8 +110,6 @@ pub fn take_param(query: &str, param: &str) -> (Option<String>, String) {
     (value, rest.join("&"))
 }
 
-/// A redirect target that stays on the preview host. Browsers read `//x`
-/// and `/\x` as a link to another site.
 pub fn same_host_path(path: &str) -> String {
     format!("/{}", path.trim_start_matches(['/', '\\']))
 }

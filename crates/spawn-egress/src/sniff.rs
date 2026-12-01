@@ -1,30 +1,21 @@
-//! Finds the host name in the first bytes a client sends: SNI for TLS, the
-//! `Host` header for HTTP.
-
 use http::uri::{Authority, Uri};
 use http::{HeaderMap, header::HOST};
 
 use crate::policy::normalize_host;
 
-/// The most the proxy reads before it decides.
 pub const MAX_SNIFF: usize = 16 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sniffed {
-    /// Need more bytes.
     Incomplete,
-    /// A TLS ClientHello, with its server name if it sent a valid one.
     Tls(Option<String>),
-    /// An HTTP request, with its `Host` if it sent a valid one.
     Http(Option<String>),
-    /// Neither.
     Other,
 }
 
 pub fn sniff(buf: &[u8]) -> Sniffed {
     match buf.first() {
         None => Sniffed::Incomplete,
-        // A TLS handshake record.
         Some(0x16) => tls(buf),
         Some(b) if b.is_ascii_uppercase() => http(buf),
         Some(_) => Sniffed::Other,
@@ -78,9 +69,6 @@ fn host_without_port(value: &str) -> Option<&str> {
     }
 }
 
-/// Whether every host name in a request (the URI and each `Host` header)
-/// is `host`. Inside an intercepted TLS connection a client could otherwise
-/// send an allowed name in SNI and route the request elsewhere with `Host`.
 pub fn request_host_is(uri: &Uri, headers: &HeaderMap, host: &str) -> bool {
     let named = |name: Option<&str>| name.and_then(normalize_host).as_deref() == Some(host);
     uri.authority().is_none_or(|a| named(Some(a.host())))
@@ -117,7 +105,6 @@ mod tests {
         let hello = client_hello("API.GitHub.com");
         assert_eq!(sniff(&hello), Sniffed::Tls(Some("api.github.com".into())));
         assert_eq!(sniff(&hello[..20]), Sniffed::Incomplete);
-        // rustls sends no SNI for an address.
         assert_eq!(sniff(&client_hello("1.1.1.1")), Sniffed::Tls(None));
     }
 

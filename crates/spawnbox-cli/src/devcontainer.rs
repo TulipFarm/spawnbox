@@ -1,9 +1,6 @@
-//! Turns an image-based `devcontainer.json` into a template.
-
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-/// Keys that need a container build, which Spawnbox does not do.
 const REFUSED: [&str; 5] = [
     "build",
     "dockerFile",
@@ -11,13 +8,11 @@ const REFUSED: [&str; 5] = [
     "dockerComposeFile",
     "features",
 ];
-/// Lifecycle commands that become setup steps, in the order they run.
 const SETUP: [&str; 3] = [
     "onCreateCommand",
     "updateContentCommand",
     "postCreateCommand",
 ];
-/// Keys that are used, or have no meaning here.
 const KNOWN: [&str; 6] = [
     "name",
     "image",
@@ -27,9 +22,6 @@ const KNOWN: [&str; 6] = [
     "customizations",
 ];
 
-/// The template for a devcontainer file's text. `name` defaults to the
-/// file's `name`, made a valid template name. Returns the template and
-/// the keys it ignored.
 pub fn to_template(text: &str, name: Option<&str>) -> Result<(Value, Vec<String>)> {
     let parsed: Value =
         serde_json::from_str(&strip_jsonc(text)).context("devcontainer.json is not valid JSON")?;
@@ -99,8 +91,6 @@ pub fn to_template(text: &str, name: Option<&str>) -> Result<(Value, Vec<String>
     Ok((template, ignored))
 }
 
-/// A lifecycle command's steps: a string is a shell command, an array is
-/// a program and its arguments, and an object holds named commands.
 fn steps(key: &str, command: &Value) -> Result<Vec<String>> {
     match command {
         Value::String(cmd) => Ok(vec![cmd.clone()]),
@@ -135,7 +125,6 @@ fn quote(word: &str) -> String {
     }
 }
 
-/// Lowercase, with runs of other characters made one `-`.
 fn template_name(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
@@ -154,8 +143,6 @@ fn template_name(name: &str) -> String {
         .to_owned()
 }
 
-/// JSON with comments and trailing commas, as devcontainer files allow,
-/// made plain JSON.
 fn strip_jsonc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();

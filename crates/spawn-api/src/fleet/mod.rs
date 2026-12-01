@@ -1,9 +1,3 @@
-//! Many hosts, one API. The primary is a normal server that also keeps the
-//! fleet: it lets workers join, takes their heartbeats, sends them its
-//! tenants, keys, templates and secrets, places new sandboxes, and forwards
-//! calls for a worker's sandboxes to that worker over mutual TLS. Edges
-//! join too, but run no sandboxes: they route clients' calls.
-
 pub mod autoscale;
 pub mod edge;
 pub mod forward;
@@ -27,22 +21,13 @@ use crate::server::App;
 use crate::tenancy::Tenant;
 
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
-/// Without a heartbeat for this long, a node gets no new sandboxes.
 pub const SUSPECT_AFTER_MS: i64 = 15_000;
-/// Without a heartbeat for this long, a node is down.
 pub const DOWN_AFTER_MS: i64 = 30_000;
-/// Ended sandboxes stay in heartbeats this long, so the primary learns how
-/// they ended.
 pub const REPORT_ENDED_MS: i64 = 10 * 60_000;
-/// A primary-only header: the request is for the preview proxy.
 pub const ROUTE_HEADER: &str = "x-spawnbox-route";
-/// Names the worker on its calls to the primary. Checked against its
-/// certificate.
 pub const NODE_HEADER: &str = "x-spawnbox-node";
 
-/// What this server is in a fleet.
 pub enum Role {
-    /// No fleet.
     Single,
     Primary(Arc<primary::Primary>),
     Worker(Arc<worker::Worker>),
@@ -50,18 +35,13 @@ pub enum Role {
 
 static SELF_NODE: OnceLock<String> = OnceLock::new();
 
-/// This worker's node ID, shown in its sandbox views. `None` on the
-/// primary or a single server.
 pub fn self_node() -> Option<&'static str> {
     SELF_NODE.get().map(String::as_str)
 }
 
-/// A template this host can start sandboxes from now.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadyTemplate {
-    /// Storage key: `name` or `tenant/name`.
     pub key: String,
-    /// SHA-256 of the spec its build was made from.
     pub spec_sha256: String,
     pub vcpus: u8,
     pub memory_mib: u32,
@@ -74,45 +54,33 @@ pub struct WarmCount {
     pub ready: usize,
 }
 
-/// What a host has room for.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Capacity {
     pub free_slots: usize,
-    /// `--max-sandboxes`. 0 from hosts older than this field.
     #[serde(default)]
     pub slots: usize,
     pub memory_available_mib: u64,
     #[serde(default)]
     pub memory_total_mib: u64,
-    /// Memory reserved by running sandboxes, and the most they may
-    /// reserve. 0 and 0 from hosts older than these fields.
     #[serde(default)]
     pub memory_reserved_mib: u64,
     #[serde(default)]
     pub memory_limit_mib: u64,
-    /// The host is short of memory and pausing idle sandboxes; it takes
-    /// no new ones.
     #[serde(default)]
     pub memory_pressure: bool,
     pub templates: Vec<ReadyTemplate>,
     pub warm: Vec<WarmCount>,
-    /// `Templates::fingerprint`. Sandboxes move only between hosts with
-    /// equal fingerprints and CPUs.
     #[serde(default)]
     pub fingerprint: String,
     #[serde(default)]
     pub cpu: String,
-    /// `firecracker` or `gvisor`.
     #[serde(default)]
     pub backend: String,
-    /// The host takes the first start of a new persistent sandbox. False
-    /// from older hosts.
     #[serde(default)]
     pub first_starts: bool,
 }
 
 impl Capacity {
-    /// Memory that sandboxes may still reserve. No limit from older hosts.
     pub fn memory_unreserved_mib(&self) -> u64 {
         if self.memory_pressure {
             return 0;
@@ -124,8 +92,6 @@ impl Capacity {
             .saturating_sub(self.memory_reserved_mib)
     }
 
-    /// Memory a new sandbox can have: free memory, and memory that is not
-    /// reserved, whichever is less.
     pub fn memory_room_mib(&self) -> u64 {
         self.memory_available_mib.min(self.memory_unreserved_mib())
     }
@@ -145,22 +111,16 @@ impl Capacity {
 
 #[derive(Serialize, Deserialize)]
 pub struct Heartbeat {
-    /// The worker's internal listener now.
     pub url: String,
     pub boot: String,
     pub seq: i64,
     pub config_version: u64,
     pub capacity: Capacity,
-    /// Every sandbox that has not ended, and those that ended lately.
     pub sandboxes: Vec<db::Sandbox>,
-    /// The worker stops its persistent sandboxes once it has not reached
-    /// the primary for `fence_after_s`.
     #[serde(default)]
     pub self_fence: bool,
     #[serde(default)]
     pub fence_after_s: u64,
-    /// The worker's software version. Empty from versions that did not
-    /// send it.
     #[serde(default)]
     pub version: String,
 }
@@ -168,31 +128,21 @@ pub struct Heartbeat {
 #[derive(Serialize, Deserialize)]
 pub struct HeartbeatReply {
     pub config_version: u64,
-    /// The newest of this worker's events the primary has.
     pub events_after: i64,
-    /// Sandboxes the worker still has that moved to another host. The
-    /// worker removes them without events.
     #[serde(default)]
     pub release: Vec<String>,
-    /// Copies of persistent sandboxes that are not the current
-    /// generation. The worker destroys them.
     #[serde(default)]
     pub stale: Vec<String>,
 }
 
-/// The primary asks a worker to start a cold persistent sandbox at
-/// `generation`, which the primary claimed for it.
 #[derive(Serialize, Deserialize)]
 pub struct ColdStart {
     pub sandbox: db::Sandbox,
-    /// Its `env` is empty: the worker seals `env` with its own key.
     pub start: db::StartRecord,
     pub env: crate::secretbox::SandboxEnv,
     pub generation: i64,
 }
 
-/// The egress CA every host of a fleet uses, so their template
-/// fingerprints match and sandboxes can move between them.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EgressCa {
     pub cert_pem: String,
@@ -203,10 +153,7 @@ pub struct EgressCa {
 pub struct JoinRequest {
     pub token: String,
     pub csr_pem: String,
-    /// The worker's internal listener, `https://host:port`. Empty for an
-    /// edge, which has none.
     pub url: String,
-    /// `worker` or `edge`.
     #[serde(default = "worker_kind")]
     pub kind: String,
 }
@@ -224,14 +171,12 @@ pub struct JoinReply {
 
 #[derive(Serialize, Deserialize)]
 pub struct ConfigRequest {
-    /// Secrets the worker keeps. The primary sends their current values.
     pub held: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct KeyCopy {
     pub key: db::Key,
-    /// Hex SHA-256 of the secret key.
     pub hash: String,
 }
 
@@ -239,8 +184,6 @@ pub struct KeyCopy {
 pub struct TemplateCopy {
     pub key: String,
     pub spec: String,
-    /// Sandboxes made from it in the last week. Joining hosts get the most
-    /// used templates first.
     #[serde(default)]
     pub uses: u64,
 }
@@ -250,30 +193,19 @@ pub struct Config {
     pub version: u64,
     pub tenants: Vec<Tenant>,
     pub keys: Vec<KeyCopy>,
-    /// Every template but `base`, which each host makes itself.
     pub templates: Vec<TemplateCopy>,
-    /// Current values of the held secrets that still exist and that the
-    /// worker's sandboxes and templates may use.
     pub secrets: Vec<SecretCopy>,
-    /// Held secrets that the primary has deleted. The worker removes only
-    /// these, never a secret just left out of `secrets`.
     #[serde(default)]
     pub gone: Vec<String>,
-    /// Hex key that signs browser session tokens.
     #[serde(default)]
     pub session_key: Option<String>,
-    /// Edges that may send API and preview calls to workers.
     #[serde(default)]
     pub edges: Vec<String>,
 }
 
-/// An edge's routing table.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Routes {
-    /// Workers that are not down: node ID and URL.
     pub nodes: Vec<(String, String)>,
-    /// Sandbox and node ID of each sandbox a worker runs. Moving sandboxes
-    /// are left out, so their calls go to the primary.
     pub sandboxes: Vec<(String, String)>,
 }
 
@@ -284,7 +216,6 @@ pub struct SecretPush {
 
 #[derive(Serialize, Deserialize)]
 pub struct EventBatch {
-    /// With the worker's IDs.
     pub events: Vec<Event>,
 }
 
@@ -303,8 +234,6 @@ pub struct SyncReply {
     pub config_version: u64,
 }
 
-/// Hash of the parts of a template spec (JSON) that a build is made from,
-/// so hosts agree on a build when only `min_warm` differs.
 pub fn build_hash(spec: &str) -> String {
     match serde_json::from_str::<crate::model::TemplateSpec>(spec)
         .and_then(|s| serde_json::to_string(&s.for_build()))
@@ -332,7 +261,6 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// What this host has room for now.
 pub fn local_capacity(app: &App) -> Capacity {
     let templates = app
         .templates
@@ -376,12 +304,10 @@ pub fn local_capacity(app: &App) -> Capacity {
     }
 }
 
-/// `MemAvailable` from `/proc/meminfo`.
 pub fn memory_available_mib() -> Option<u64> {
     meminfo_mib("MemAvailable:")
 }
 
-/// `MemTotal` from `/proc/meminfo`.
 pub fn memory_total_mib() -> Option<u64> {
     meminfo_mib("MemTotal:")
 }
@@ -393,7 +319,6 @@ fn meminfo_mib(field: &str) -> Option<u64> {
     Some(kib / 1024)
 }
 
-/// Checks an advertised node URL: `https://host:port`, nothing more.
 pub fn check_node_url(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("https://")
@@ -409,16 +334,12 @@ pub fn check_node_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The primary's fleet URLs: the leader's and its standbys'. Standbys do
-/// not listen, so calls go to the URL that answered last and move to the
-/// next when it cannot be reached.
 pub struct Primaries {
     urls: Vec<String>,
     current: std::sync::atomic::AtomicUsize,
 }
 
 impl Primaries {
-    /// One URL, or several separated by commas.
     pub fn parse(text: &str) -> Result<Self, String> {
         let urls: Vec<String> = text.split(',').map(|u| u.trim().to_owned()).collect();
         for url in &urls {
@@ -430,13 +351,11 @@ impl Primaries {
         })
     }
 
-    /// The URL that answered last.
     pub fn current(&self) -> &str {
         let i = self.current.load(std::sync::atomic::Ordering::Relaxed);
         &self.urls[i % self.urls.len()]
     }
 
-    /// Moves on from `url`, which could not be reached.
     pub fn unreachable(&self, url: &str) {
         if let Some(i) = self.urls.iter().position(|u| u == url) {
             let next = (i + 1) % self.urls.len();
@@ -449,7 +368,6 @@ impl Primaries {
         }
     }
 
-    /// Tries each URL once, from the current one, until one is reached.
     pub async fn call<T: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         tls: &Arc<rustls::ClientConfig>,

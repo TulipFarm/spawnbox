@@ -1,6 +1,3 @@
-//! Templates and their builds: the background build worker, the build each
-//! template currently uses, and the VM slots that builds and sandboxes share.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -31,39 +28,22 @@ use crate::store::{self, BuildStore, PagesIn};
 use crate::tenancy::{scoped, split};
 
 const LOG_FILE: &str = "build.log";
-/// A Firecracker build's memory file.
 const MEMORY: &str = "vm.mem";
 const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
-/// Store objects nothing has used for this long are deleted.
 const STORE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
-/// In `MAINTAIN_EVERY` ticks.
 const COLLECT_EVERY: u64 = 24 * 60;
-/// Builds used this recently stay in the local cache even past its limit.
 const CACHE_GRACE_MS: i64 = 10 * 60 * 1000;
-/// How long a worker keeps a snapshot template that the primary's list
-/// does not have yet.
 const FRESH_SNAPSHOT: Duration = Duration::from_secs(60);
-/// A build claim not written again for this long belongs to a host that
-/// stopped, and another host builds it instead.
 const CLAIM_STALE: Duration = Duration::from_secs(180);
 const CLAIM_REFRESH: Duration = Duration::from_secs(30);
 const CLAIM_POLL: Duration = Duration::from_secs(5);
 static CLAIMS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
-/// How long a cold start waits for its build to be made again before the
-/// call fails with `rebuilding`; the build goes on.
 pub const REBUILD_WAIT: Duration = Duration::from_secs(60);
-/// A failed build for persistent sandboxes is not tried again for this
-/// long; calls fail with `build_failed` meanwhile.
 pub const REBUILD_RETRY: Duration = Duration::from_secs(5 * 60);
-/// A kept build stays this long after its last use even if no start
-/// record names it, so a build made again for a cold start that gave up
-/// waiting is there when the call is repeated.
 const ROOT_GRACE_MS: i64 = 10 * 60 * 1000;
 
-/// This host's claim on building a store key. It is written again while
-/// held, and deleted when dropped.
 struct ClaimGuard {
     store: Arc<BuildStore>,
     key: String,
@@ -104,8 +84,6 @@ impl Drop for ClaimGuard {
     }
 }
 
-/// Jail and network indexes, shared by sandboxes and builds and reused
-/// oldest first.
 pub struct Slots {
     total: u32,
     free: Mutex<VecDeque<u32>>,
@@ -129,7 +107,6 @@ impl Slots {
         self.total
     }
 
-    /// Slots free now.
     pub fn free_count(&self) -> usize {
         self.free().len()
     }
@@ -138,7 +115,6 @@ impl Slots {
         self.free().pop_front()
     }
 
-    /// Waits until a slot is free.
     pub async fn take(&self) -> u32 {
         loop {
             if let Some(index) = self.try_take() {
@@ -148,46 +124,31 @@ impl Slots {
         }
     }
 
-    /// Call only once the slot's jail and network are gone.
     pub fn release(&self, index: u32) {
         self.free().push_back(index);
         self.released.notify_one();
     }
 }
 
-/// A ready build that new sandboxes can start from. Once retired, its files
-/// are removed when the last create using it finishes, unless a start
-/// record names it. Running sandboxes
-/// keep their own links and copies, so they are not affected.
 pub struct ReadyBuild {
     pub id: String,
     seq: i64,
-    /// Made for persistent sandboxes only, never a template's current build.
     root: bool,
     pub build: Build,
     pub spec: TemplateSpec,
     dir: PathBuf,
     retired: AtomicBool,
-    /// Asked before its files are removed.
     db: Db,
-    /// Its key in the build store, if it can be kept there.
     store_key: Option<String>,
-    /// False while its files are only in the build store. Held while they
-    /// are fetched or removed.
     local: tokio::sync::Mutex<bool>,
     uploaded: AtomicBool,
     uploading: AtomicBool,
     last_used: AtomicI64,
-    /// Set while its memory file is loaded from the build store, with
-    /// sandboxes already running from it.
     lazy: Mutex<Option<Arc<LazyMem>>>,
 }
 
-/// How a create can start a sandbox from a build.
 pub enum Startable {
-    /// From its local files. `fetched` if they were fetched just now.
     Local { fetched: bool },
-    /// With its memory read from the build store as the guest uses it.
     Lazy(Arc<LazyMem>),
 }
 
@@ -238,8 +199,6 @@ impl Drop for ReadyBuild {
         if !self.retired.load(Ordering::SeqCst) {
             return;
         }
-        // Its files stay while a start record names it, also when the
-        // server stops and lets go of the builds it kept.
         match self.db.is_build_root(&self.id) {
             Ok(false) => remove_dir(&self.dir),
             Ok(true) => {}
@@ -248,12 +207,9 @@ impl Drop for ReadyBuild {
     }
 }
 
-/// Paths to the inputs of every build.
 pub struct Inputs {
-    /// Empty for gVisor, which runs no guest kernel.
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
-    /// The Firecracker or runsc binary.
     pub runtime: PathBuf,
 }
 
@@ -264,44 +220,27 @@ pub struct Templates {
     network: Arc<Network>,
     secrets: Arc<Secrets>,
     inputs: Inputs,
-    /// `<data-dir>/builds`, one directory per build.
     dir: PathBuf,
     fingerprint: String,
     defaults: Resources,
     builds: Semaphore,
-    /// The newest ready build of each template.
     current: Mutex<HashMap<String, Arc<ReadyBuild>>>,
-    /// Retired builds that persistent sandboxes start from, by ID. Their
-    /// files stay until no start record names them.
     kept: Mutex<HashMap<String, Arc<ReadyBuild>>>,
     closing: AtomicBool,
     store: Option<Arc<BuildStore>>,
-    /// Disk the builds directory may use before idle builds that are in
-    /// the store are removed locally. 0 means no limit.
     cache_bytes: u64,
     cpu: String,
-    /// Snapshot templates saved here, and when.
     fresh: Mutex<HashMap<String, Instant>>,
-    /// Builds being made again for persistent sandboxes, by `rebuild_key`.
-    /// Each holds its last failure.
     rebuilds: Mutex<HashMap<String, RebuildGate>>,
-    /// False on fleet workers, which do not know every start record, so
-    /// they never delete from the build store.
     collects: bool,
 }
 
-/// Held while a template spec is built again for cold starts; holds when
-/// and why the last such build failed.
 type RebuildGate = Arc<tokio::sync::Mutex<Option<(Instant, String)>>>;
 
-/// Why a persistent sandbox's build was made again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RebuildReason {
-    /// Neither this host nor the build store has it.
     Missing,
-    /// It was made with another kernel, base disk or runtime.
     Outdated,
-    /// Its guest is more than two minor versions from this host's.
     GuestTooOld,
 }
 
@@ -314,8 +253,6 @@ impl RebuildReason {
         }
     }
 
-    /// Why `build`, if known, cannot start a sandbox on a host with
-    /// `fingerprint`.
     fn of(build: Option<&db::Build>, fingerprint: &str) -> Self {
         match build {
             Some(b) if guest_too_old(b) => Self::GuestTooOld,
@@ -325,15 +262,11 @@ impl RebuildReason {
     }
 }
 
-/// The build a cold persistent sandbox starts from.
 pub struct Root {
     pub ready: Arc<ReadyBuild>,
-    /// Set when it was made again, or another build of the same spec was
-    /// taken, because the recorded one could not be used.
     pub rebuilt: Option<RebuildReason>,
 }
 
-/// True if `build`'s guest is known and this host does not accept it.
 pub fn guest_too_old(build: &db::Build) -> bool {
     build
         .guest
@@ -342,8 +275,6 @@ pub fn guest_too_old(build: &db::Build) -> bool {
         .is_some_and(|guest| !spawn_proto::is_compatible(&spawn_proto::PROTOCOL_VERSION, &guest))
 }
 
-/// Builds of the same template, spec and host inputs share one key, so
-/// cold starts that need the same build wait for one build.
 fn rebuild_key(template: &str, spec: &TemplateSpec, fingerprint: &str) -> String {
     let spec = serde_json::to_string(&spec.for_build()).unwrap_or_default();
     let mut hash = Sha256::new();
@@ -362,8 +293,6 @@ fn build_failed(why: &str) -> ApiError {
 }
 
 impl Templates {
-    /// Loads saved builds, makes sure `base` is ready, and starts queued
-    /// builds in the background.
     #[expect(clippy::too_many_arguments, reason = "called once, at startup")]
     pub async fn start(
         db: Db,
@@ -392,8 +321,6 @@ impl Templates {
             };
             let mut extra = BUILD_FORMAT.to_vec();
             extra.extend_from_slice(network.ca_pem.as_bytes());
-            // Snapshots keep their drives' IO engine. Sync adds nothing, so
-            // builds made before the setting existed stay current.
             if node.backend() == Backend::Firecracker && node.host.io_engine == IoEngine::Async {
                 extra.extend_from_slice(b"\0io-engine-async");
             }
@@ -433,7 +360,6 @@ impl Templates {
             });
         }
         for build in this.db.builds_in(&[build_state::QUEUED])? {
-            // Made again when a cold start needs it.
             if build.root {
                 this.db
                     .set_build_state(&build.id, build_state::REMOVED, now_ms(), None)?;
@@ -448,8 +374,6 @@ impl Templates {
         Ok(this)
     }
 
-    /// Uploads builds the store misses, trims the local cache, and now and
-    /// then deletes old objects from the store.
     async fn maintain(self: Arc<Self>) {
         let mut ticks = 0u64;
         while !self.closing.load(Ordering::SeqCst) {
@@ -459,8 +383,6 @@ impl Templates {
             if let Err(error) = tokio::task::spawn_blocking(move || this.trim()).await {
                 eprintln!("warning: trim build cache: {error}");
             }
-            // The first pass waits a while, so a restart loop does not
-            // delete anything.
             if ticks % COLLECT_EVERY == 10 {
                 self.collect().await;
             }
@@ -469,9 +391,6 @@ impl Templates {
         }
     }
 
-    /// Before `trim` removes anything, makes sure the store still has the
-    /// builds marked uploaded. The store can lose them, for example when it
-    /// is wiped or its bucket changes; those builds are uploaded again.
     async fn check_uploaded(&self) {
         let Some(store) = &self.store else { return };
         if self.cache_bytes == 0 {
@@ -508,7 +427,6 @@ impl Templates {
         }
     }
 
-    /// Uploads current builds that are not in the store yet.
     async fn upload_pending(&self) {
         let Some(store) = &self.store else { return };
         let pending: Vec<_> = self
@@ -524,7 +442,6 @@ impl Templates {
             if self.closing.load(Ordering::SeqCst) || ready.uploading.swap(true, Ordering::SeqCst) {
                 continue;
             }
-            // Holding `ready` keeps `trim` from removing its files meanwhile.
             let local = *ready.local.lock().await;
             if local {
                 self.upload(store, key, &ready).await;
@@ -541,8 +458,6 @@ impl Templates {
             .filter_map(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
-        // Firecracker memory goes as pages, so other hosts can load it
-        // lazily.
         let pages = names.iter().position(|n| n == MEMORY).map(|at| {
             let hot = std::fs::read(ready.dir.join(HOT_FILE))
                 .ok()
@@ -570,9 +485,6 @@ impl Templates {
         }
     }
 
-    /// Removes the files of idle builds, least recently used first, until
-    /// the builds directory fits in `cache_bytes`. Only builds the store has
-    /// are removed; they are fetched again when used.
     fn trim(&self) {
         if self.cache_bytes == 0 {
             return;
@@ -596,10 +508,6 @@ impl Templates {
             let Ok(mut local) = ready.local.try_lock() else {
                 continue;
             };
-            // Checked under the lock: `ensure_local` sets `last_used` before
-            // it locks, so a create that already passed it is seen here. Held
-            // by `current` and `idle` only means no create or warm pool uses
-            // it; a create that takes it from now on waits and fetches it.
             if !*local
                 || Arc::strong_count(&ready) > 2
                 || ready.last_used.load(Ordering::SeqCst) > recent
@@ -622,8 +530,6 @@ impl Templates {
         }
     }
 
-    /// Deletes store objects that no build here uses and that no host has
-    /// written for `STORE_MAX_AGE`.
     async fn collect(&self) {
         let Some(store) = &self.store else { return };
         let mut keep: HashSet<String> = self
@@ -632,15 +538,12 @@ impl Templates {
             .filter_map(|b| b.store_key.clone())
             .collect();
         keep.extend(self.kept().values().filter_map(|b| b.store_key.clone()));
-        // A worker does not know every start record, so it only keeps its
-        // own builds recent and leaves deleting to primaries.
         if !self.collects {
             if let Err(error) = store.refresh(&keep).await {
                 eprintln!("build store: clean up: {error:#}");
             }
             return;
         }
-        // Builds that persistent sandboxes start from, loaded here or not.
         let roots = self.db.build_roots().and_then(|roots| {
             roots
                 .iter()
@@ -663,15 +566,11 @@ impl Templates {
         }
     }
 
-    /// Makes sure the build's files are on this host, fetching them from
-    /// the build store if needed. If that fails, the template is built
-    /// again. `true` if the files were fetched now.
     pub async fn ensure_local(self: &Arc<Self>, ready: &Arc<ReadyBuild>) -> Result<bool, ApiError> {
         ready.last_used.store(now_ms(), Ordering::SeqCst);
         let mut local = loop {
             let local = ready.local.lock().await;
             match ready.lazy() {
-                // Its memory is being loaded: wait for that instead.
                 Some(lazy) => {
                     drop(local);
                     lazy.wait_done().await;
@@ -724,10 +623,6 @@ impl Templates {
         ApiError::new(Code::Conflict, message)
     }
 
-    /// Like `ensure_local`, but on Firecracker a build that is only in the
-    /// store can start before its memory file is here: its other files are
-    /// fetched, and its memory is loaded in the background, the parts a
-    /// sandbox touches first.
     pub async fn ensure_startable(
         self: &Arc<Self>,
         ready: &Arc<ReadyBuild>,
@@ -758,7 +653,6 @@ impl Templates {
                 .build
                 .link_inputs(&self.inputs.kernel, &self.inputs.rootfs)?;
             let Some(paged) = paged else {
-                // An older build, with its memory as a whole file.
                 ready.build.check_files(&[])?;
                 return Ok(Some(None));
             };
@@ -806,7 +700,6 @@ impl Templates {
         Ok(Startable::Lazy(lazy))
     }
 
-    /// Downloads build `key` into `dir`. `None` if the store does not have it.
     async fn fetch(
         &self,
         store: &BuildStore,
@@ -829,8 +722,6 @@ impl Templates {
         Ok(Some(files))
     }
 
-    /// Replaces a current build whose files are lost with a new build. A
-    /// snapshot cannot be built, so it is only retired.
     fn rebuild(self: &Arc<Self>, ready: &ReadyBuild) {
         let mut current = self.current();
         let Some(template) = current
@@ -875,29 +766,22 @@ impl Templates {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Takes a replaced or removed build out of use. New sandboxes and warm
-    /// pools stop using it; its files stay while a start record names it.
     fn retire(&self, old: Arc<ReadyBuild>) {
         old.retired.store(true, Ordering::SeqCst);
         match self.db.build_roots() {
             Ok(roots) if !roots.contains(&old.id) => {}
-            // Kept when unsure; `prune_roots` lets it go later.
             _ => {
                 self.kept().insert(old.id.clone(), old);
             }
         }
     }
 
-    /// Keeps `ready`'s files if it was retired while a persistent sandbox
-    /// was made from it.
     pub fn hold(&self, ready: &Arc<ReadyBuild>) {
         if ready.retired.load(Ordering::SeqCst) {
             self.kept().insert(ready.id.clone(), Arc::clone(ready));
         }
     }
 
-    /// Lets go of kept builds that no start record names any more and
-    /// that were not used for `ROOT_GRACE_MS`.
     pub fn prune_roots(&self) {
         let roots = match self.db.build_roots() {
             Ok(roots) => roots,
@@ -926,9 +810,6 @@ impl Templates {
         }
     }
 
-    /// The build a persistent sandbox starts from: the current build of
-    /// its template, a kept one, or one whose files are still here or in
-    /// the build store.
     pub fn root(&self, id: &str) -> Result<Arc<ReadyBuild>, ApiError> {
         if let Some(ready) = self.current().values().find(|b| b.id == id) {
             return Ok(Arc::clone(ready));
@@ -954,10 +835,6 @@ impl Templates {
         Ok(ready)
     }
 
-    /// The build cold sandbox `start` starts from: its recorded build if
-    /// this host can use it, else another ready build of the same template
-    /// and spec, else a new build of that spec. Waits up to `wait` for a
-    /// new build, then fails with `rebuilding` while the build goes on.
     pub async fn start_root(
         self: &Arc<Self>,
         start: &db::StartRecord,
@@ -1013,8 +890,6 @@ impl Templates {
         })
     }
 
-    /// Why the last build for rebuild key `key` failed, if that was within
-    /// `REBUILD_RETRY` and no build for it runs now.
     fn recent_failure(&self, key: &str) -> Option<String> {
         let gate = self
             .rebuilds
@@ -1029,11 +904,8 @@ impl Templates {
             .map(|(_, why)| why.clone())
     }
 
-    /// Build `id` if a sandbox can start from it here: its files are here,
-    /// or in the build store.
     async fn usable(&self, id: &str) -> Option<Arc<ReadyBuild>> {
         let ready = self.root(id).ok()?;
-        // Held while its files are fetched or removed: the store has them.
         let local = ready.local.try_lock().map_or(true, |local| *local);
         if local {
             return Some(ready);
@@ -1044,8 +916,6 @@ impl Templates {
         store.has(key).await.unwrap_or(false).then_some(ready)
     }
 
-    /// A ready build of `template` from the same parts as `spec` that a
-    /// sandbox can start from here, newest first.
     async fn same_root(
         &self,
         template: &str,
@@ -1066,9 +936,6 @@ impl Templates {
         Ok(None)
     }
 
-    /// Makes `spec` again as a build of `template` for persistent
-    /// sandboxes, unless another call just did. A failure is remembered
-    /// for `REBUILD_RETRY`.
     async fn rebuild_root(
         self: Arc<Self>,
         template: String,
@@ -1138,8 +1005,6 @@ impl Templates {
         Ok(ready)
     }
 
-    /// Picks up ready builds from the last run, drops ones that no longer
-    /// match this host's inputs, and removes directories nothing refers to.
     fn load(&self) -> Result<()> {
         let requeued = self.db.requeue_unfinished_builds()?;
         if requeued > 0 {
@@ -1149,7 +1014,6 @@ impl Templates {
         let mut keep = Vec::new();
         let roots = self.db.build_roots()?;
         for build in self.db.builds_in(&[build_state::READY])? {
-            // Opened when a cold start needs it.
             if build.root {
                 if !roots.contains(&build.id) {
                     self.db
@@ -1167,7 +1031,6 @@ impl Templates {
             };
             match ready {
                 Ok(ready) => {
-                    // Newer builds come later and replace older ones.
                     if let Some(old) = self.current().insert(build.template.clone(), ready) {
                         self.db
                             .set_build_state(&old.id, build_state::REMOVED, now, None)?;
@@ -1184,7 +1047,6 @@ impl Templates {
                 }
             }
         }
-        // Outdated templates are built again with their current spec.
         for template in keep {
             if template.name == BASE_TEMPLATE || self.current().contains_key(&template.name) {
                 continue;
@@ -1207,8 +1069,6 @@ impl Templates {
                 self.new_build(&template.name, &template.spec)?;
             }
         }
-        // A build can fail for a passing reason, such as a network error,
-        // so each start tries a failed template once more.
         for template in self.db.list_templates()? {
             if template.name == BASE_TEMPLATE || self.current().contains_key(&template.name) {
                 continue;
@@ -1230,7 +1090,6 @@ impl Templates {
         self.remove_unused_dirs()
     }
 
-    /// The ready build in `build`'s directory, if all its files are there.
     fn open(&self, build: &db::Build, spec: TemplateSpec) -> Option<Arc<ReadyBuild>> {
         let dir = self.dir.join(&build.id);
         let limits = limits(&spec.resources);
@@ -1264,7 +1123,6 @@ impl Templates {
         Ok(())
     }
 
-    /// Builds `base` now unless a ready build matches the server's flags.
     async fn ensure_base(self: &Arc<Self>) -> Result<()> {
         let spec = TemplateSpec::base(self.defaults);
         let ready = self
@@ -1276,7 +1134,6 @@ impl Templates {
         }
         let json = serde_json::to_string(&spec)?;
         self.db.put_template(BASE_TEMPLATE, &json, now_ms())?;
-        // An interrupted build of the same spec is picked up, not repeated.
         let build = match self.db.latest_build(BASE_TEMPLATE)? {
             Some(b) if b.state == build_state::QUEUED && self.wanted(&b)? => b,
             _ => self.new_build(BASE_TEMPLATE, &json)?,
@@ -1303,13 +1160,11 @@ impl Templates {
             .insert_build(&id, template, spec, &self.fingerprint, now_ms())?)
     }
 
-    /// Runs a queued build in the background.
     fn queue(self: &Arc<Self>, id: String) {
         let this = Arc::clone(self);
         tokio::spawn(async move { this.run(id).await });
     }
 
-    /// Runs a build if it is still queued and wanted, and records the result.
     async fn run(self: Arc<Self>, id: String) {
         let claim = self.wait_turn(&id).await;
         let Ok(permit) = self.builds.acquire().await else {
@@ -1330,8 +1185,6 @@ impl Templates {
         if self.closing.load(Ordering::SeqCst) {
             return;
         }
-        // Don't leave the build looking busy forever. A published build is
-        // already in `current` and keeps its files.
         let published =
             self.current().values().any(|b| b.id == id) || self.kept().contains_key(&id);
         if !published {
@@ -1342,9 +1195,6 @@ impl Templates {
         }
     }
 
-    /// With a build store, waits while another host builds the same thing,
-    /// so it is built once and fetched here. The claim, if this host is to
-    /// build it, is held until the build is in the store.
     async fn wait_turn(&self, id: &str) -> Option<ClaimGuard> {
         let store = self.store.as_ref()?;
         let mut waited = false;
@@ -1388,13 +1238,11 @@ impl Templates {
         }
     }
 
-    /// The spec, egress policies and store key of `build`.
     fn inputs_of(
         &self,
         build: &db::Build,
     ) -> Result<(TemplateSpec, Vec<spawn_egress::Policy>, String)> {
         let spec: TemplateSpec = serde_json::from_str(&build.spec)?;
-        // A tenant's builds follow its egress policy.
         let policies: Vec<_> = match split(&build.template).0 {
             Some(tenant) => self.db.get_tenant(tenant)?.and_then(|t| t.egress),
             None => None,
@@ -1405,8 +1253,6 @@ impl Templates {
         Ok((spec, policies, key))
     }
 
-    /// True when the builds directory is full and new builds in the store
-    /// should stay there until they are used.
     async fn cache_full(&self) -> bool {
         if self.cache_bytes == 0 {
             return false;
@@ -1483,7 +1329,6 @@ impl Templates {
             bail!("the snapshot was saved on another host and the build store does not have it");
         }
         let index = self.slots.take().await;
-        // The template may have changed or gone while this waited for a slot.
         let wanted = match self.wanted(&build) {
             Ok(wanted) => wanted,
             Err(error) => {
@@ -1520,7 +1365,6 @@ impl Templates {
                 self.unpack(&build, &spec, &policies, &recipe, &slot, &mut log)
                     .await?;
             }
-            // Setup steps get no secrets.
             self.network
                 .register(index, &format!("build {id}"), None, policies, Vec::new());
             self.node
@@ -1541,7 +1385,6 @@ impl Templates {
         self.network.unregister(index);
         self.slots.release(index);
         if self.closing.load(Ordering::SeqCst) {
-            // Queued again on the next start.
             return Ok(());
         }
         let now = now_ms();
@@ -1556,7 +1399,6 @@ impl Templates {
                     build.template
                 );
                 self.publish(&build, spec, files, dir, true)?;
-                // Other hosts wait for this upload, so it is done now.
                 if let (Some(store), Some(_)) = (&self.store, claim) {
                     let ready = self.current().values().find(|b| b.id == id).cloned();
                     let ready = ready.or_else(|| self.kept().get(id).cloned());
@@ -1572,7 +1414,6 @@ impl Templates {
                 let message = format!("{error:#}");
                 let _ = writeln!(log, "== failed: {message}");
                 eprintln!("build {id} of {:?} failed: {message}", build.template);
-                // Keep the log; drop the large files.
                 for path in Build::at(&dir, self.node.backend(), recipe.limits, true).files() {
                     let _ = std::fs::remove_file(path);
                 }
@@ -1583,8 +1424,6 @@ impl Templates {
         Ok(())
     }
 
-    /// Pulls the build's base image. Only the pull gets the registry
-    /// secrets. Unregisters the network before it returns.
     async fn unpack(
         &self,
         build: &db::Build,
@@ -1632,8 +1471,6 @@ impl Templates {
         Ok(())
     }
 
-    /// Moves a queued build to `building` and records the inputs it is
-    /// built from. False when it should not run any more.
     fn begin(&self, build: &db::Build, store_key: &str) -> Result<bool> {
         if self.closing.load(Ordering::SeqCst) {
             return Ok(false);
@@ -1648,7 +1485,6 @@ impl Templates {
             .start_build(&build.id, &self.fingerprint, store_key, now_ms())?)
     }
 
-    /// True while `build` matches its template's current spec.
     fn wanted(&self, build: &db::Build) -> Result<bool> {
         if build.root {
             return Ok(true);
@@ -1661,8 +1497,6 @@ impl Templates {
         Ok(current.for_build() == built.for_build())
     }
 
-    /// Makes a finished build its template's current build, unless the
-    /// template changed or a newer build is already current.
     fn publish(
         &self,
         build: &db::Build,
@@ -1707,7 +1541,6 @@ impl Templates {
         Ok(())
     }
 
-    /// The storage key of the template a new sandbox in `ns` asks for.
     pub fn key(&self, ns: Option<&str>, template: &str) -> Result<String, ApiError> {
         self.resolve(ns, template)
             .map_err(|error| match error.code {
@@ -1718,7 +1551,6 @@ impl Templates {
             })
     }
 
-    /// The storage key and build a new sandbox in `ns` starts from.
     pub fn ready(
         &self,
         ns: Option<&str>,
@@ -1734,7 +1566,6 @@ impl Templates {
         ))
     }
 
-    /// Saves a template in `ns` and queues a build of it.
     pub fn put(
         self: &Arc<Self>,
         ns: Option<&str>,
@@ -1744,8 +1575,6 @@ impl Templates {
         self.secrets.specs(ns, &spec.registry_secrets)?;
         let key = scoped(ns, &spec.name);
         let json = serde_json::to_string(&spec).map_err(ApiError::internal)?;
-        // Saving the same template again builds it again; a change of
-        // `min_warm` alone does not.
         let only_min_warm = self
             .db
             .get_template(&key)?
@@ -1781,8 +1610,6 @@ impl Templates {
         self.view(template)
     }
 
-    /// With a namespace: its own templates and the org-wide ones. Without:
-    /// every template of every tenant.
     pub fn list(&self, ns: Option<&str>) -> Result<Vec<TemplateView>, ApiError> {
         self.db
             .list_templates()?
@@ -1792,7 +1619,6 @@ impl Templates {
             .collect()
     }
 
-    /// The namespace's own template, else the org-wide one.
     fn resolve(&self, ns: Option<&str>, name: &str) -> Result<String, ApiError> {
         if !is_template_name(name) {
             return Err(template_not_found(name));
@@ -1826,8 +1652,6 @@ impl Templates {
         })
     }
 
-    /// Running sandboxes of the template keep running. Org-wide templates
-    /// are read-only to tenants.
     pub fn delete(&self, ns: Option<&str>, name: &str) -> Result<(), ApiError> {
         if name == BASE_TEMPLATE {
             return Err(ApiError::invalid(format!(
@@ -1863,13 +1687,10 @@ impl Templates {
         Ok(build_view(&build, Some(log.unwrap_or_default())))
     }
 
-    /// Hash of the kernel, base rootfs, Firecracker or runsc, and egress
-    /// CA. Hosts with equal fingerprints can run each other's snapshots.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
-    /// This host's CPU model. Snapshots need an equal one.
     pub fn cpu(&self) -> &str {
         &self.cpu
     }
@@ -1878,12 +1699,10 @@ impl Templates {
         self.node.backend()
     }
 
-    /// The base rootfs every sandbox disk starts from.
     pub fn base_rootfs(&self) -> &std::path::Path {
         &self.inputs.rootfs
     }
 
-    /// Each template with a ready build: its key, build ID and limits.
     pub fn ready_builds(&self) -> Vec<(String, String, Limits)> {
         self.current()
             .iter()
@@ -1891,9 +1710,6 @@ impl Templates {
             .collect()
     }
 
-    /// Fleet hosts: makes template `key` the primary's `spec` (its exact
-    /// JSON), and builds it if that changed it. A snapshot made on another
-    /// host is only fetched, so without a build store it gets no build.
     pub fn sync(self: &Arc<Self>, key: &str, spec: &str) -> Result<(), ApiError> {
         if key == BASE_TEMPLATE {
             return Ok(());
@@ -1914,9 +1730,6 @@ impl Templates {
         Ok(())
     }
 
-    /// The latest build of `key` if it is queued, building or ready from
-    /// the same parts as `spec`, so a change of `min_warm` alone needs no
-    /// new build.
     fn same_build(&self, key: &str, spec: &TemplateSpec) -> Result<Option<db::Build>, ApiError> {
         let Some(build) = self.db.latest_build(key)? else {
             return Ok(None);
@@ -1932,8 +1745,6 @@ impl Templates {
         Ok(same.then_some(build))
     }
 
-    /// Ready builds of templates that ask for warm VMs: the template key,
-    /// its build and `min_warm`.
     pub fn min_warm(&self) -> Vec<(String, Arc<ReadyBuild>, usize)> {
         let Ok(templates) = self.db.list_templates() else {
             return Vec::new();
@@ -1950,7 +1761,6 @@ impl Templates {
             .collect()
     }
 
-    /// Fleet workers: removes every template but `base` not in `keep`.
     pub fn remove_others(&self, keep: &HashSet<String>) -> Result<(), ApiError> {
         let fresh: HashSet<String> = {
             let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
@@ -1971,8 +1781,6 @@ impl Templates {
         Ok(())
     }
 
-    /// The build store key of a build of `spec`. A snapshot's key does not
-    /// depend on egress policies: its files are not built.
     fn store_key(&self, spec: &TemplateSpec, policies: &[spawn_egress::Policy]) -> Result<String> {
         let policies = if spec.snapshot.is_some() {
             &[]
@@ -1987,8 +1795,6 @@ impl Templates {
         ))
     }
 
-    /// Saves snapshot template `key` and starts its build. Write the files
-    /// into the returned directory, then call `finish_snapshot`.
     pub fn begin_snapshot(
         &self,
         key: &str,
@@ -2011,8 +1817,6 @@ impl Templates {
         Ok((build, dir))
     }
 
-    /// Makes a snapshot build current, and with a build store, uploads it
-    /// so that other hosts can fetch it. On error the template is removed.
     pub async fn finish_snapshot(
         &self,
         build: &db::Build,
@@ -2062,7 +1866,6 @@ impl Templates {
         Ok(())
     }
 
-    /// Removes template `key` after its snapshot failed.
     fn forget(&self, key: &str) {
         let mut current = self.current();
         if let Err(error) = self.db.delete_template(key, now_ms()) {
@@ -2077,7 +1880,6 @@ impl Templates {
             .remove(key);
     }
 
-    /// Running builds are queued again on the next start.
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.builds.close();
@@ -2111,7 +1913,6 @@ fn limits(resources: &Resources) -> Limits {
     }
 }
 
-/// Frees a failed build's disk space but keeps its log.
 fn remove_all_but_log(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -2131,8 +1932,6 @@ fn remove_all_but_log(dir: &Path) {
     }
 }
 
-/// Disk the files of each build directory under `dir` use. Links to the
-/// shared inputs are not counted.
 fn disk_usage(dir: &Path) -> u64 {
     let Ok(builds) = std::fs::read_dir(dir) else {
         return 0;
@@ -2156,11 +1955,8 @@ fn remove_dir(dir: &Path) {
     }
 }
 
-/// Changes when spawn-node builds snapshots differently, as when VMs got
-/// their volume disks or new kernel options, so older builds are rebuilt.
 const BUILD_FORMAT: &[u8] = b"build-format-4\0";
 
-/// SHA-256 over the files every build is made from, and `extra`.
 fn fingerprint(files: &[PathBuf], extra: &[u8]) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 1024 * 1024];
@@ -2173,7 +1969,6 @@ fn fingerprint(files: &[PathBuf], extra: &[u8]) -> Result<String> {
             }
             hasher.update(&buf[..n]);
         }
-        // Separates the files, so moving bytes between them changes the hash.
         hasher.update([0xff; 8]);
     }
     hasher.update(extra);
@@ -2184,7 +1979,6 @@ fn fingerprint(files: &[PathBuf], extra: &[u8]) -> Result<String> {
         .collect())
 }
 
-/// The last `LOG_TAIL_BYTES` of a log.
 fn tail(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -2194,7 +1988,6 @@ fn tail(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// A build log that stops growing at `MAX_LOG_BYTES`.
 struct CappedLog {
     file: File,
     written: u64,
@@ -2220,7 +2013,6 @@ impl Write for CappedLog {
                 self.file.write_all(b"\n[log truncated]\n")?;
             }
         }
-        // The rest is dropped, not an error: the build goes on.
         Ok(bytes.len())
     }
 
@@ -2289,8 +2081,6 @@ mod tests {
         assert_ne!(rebuild_key("py", &setup, "f"), key);
     }
 
-    /// Templates over `db` and builds in `dir`, with no VMs: builds are
-    /// published by hand.
     async fn templates(db: Db, dir: &Path) -> Arc<Templates> {
         let (cert, key) = spawn_egress::tls::generate_ca().unwrap();
         let ca = Arc::new(spawn_egress::Ca::load(&cert, &key).unwrap());
@@ -2352,8 +2142,6 @@ mod tests {
         })
     }
 
-    /// Saves `spec` as its template and publishes a build of it with a
-    /// file in its directory.
     fn publish_build(templates: &Templates, spec: &TemplateSpec) -> String {
         let json = serde_json::to_string(spec).unwrap();
         templates
@@ -2446,7 +2234,6 @@ mod tests {
         templates.prune_roots();
         assert!(templates.dir.join(&first).join("vm.mem").exists());
         assert_eq!(templates.root(&first).unwrap().id, first);
-        // As when the server stops: its kept builds are dropped.
         let builds = templates.dir.clone();
         drop(templates);
         assert!(builds.join(&first).join("vm.mem").exists());

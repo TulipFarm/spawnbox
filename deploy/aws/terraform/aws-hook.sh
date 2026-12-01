@@ -1,28 +1,10 @@
 #!/bin/sh
-# Autoscaling hook for a Spawnbox primary on AWS. Install it on the primary
-# as /etc/spawnbox/aws-hook.sh, and give the primary these flags:
-#
-#   --autoscale-hook /etc/spawnbox/aws-hook.sh --autoscale-max-workers 10
-#
-# It reads /etc/spawnbox/aws-hook.env (the hook_env output of the Terraform
-# in this directory) and needs the AWS CLI and the primary_instance_profile.
-#
-# The primary may send the same request again (same ID and same join token)
-# if this hook fails or a new primary takes over. So each request starts at
-# most one machine: the request ID is the EC2 client token, and the subnet
-# and user data depend only on the request.
-#
-# Optional settings in aws-hook.env for new workers:
-#   SPAWNBOX_WORKER_ARGS   more flags for the worker, e.g. "--max-sandboxes 64"
-#   SPAWNBOX_WORKER_SETUP  a script on the primary that each worker runs as
-#                          root at boot, before Spawnbox is installed
 set -eu
 
 # shellcheck source=/dev/null
 . "${SPAWNBOX_AWS_HOOK_ENV:-/etc/spawnbox/aws-hook.env}"
 export AWS_REGION
 
-# Instances of this fleet that are not terminated, matching more filters.
 find_workers() {
   aws ec2 describe-instances \
     --filters "Name=tag:spawnbox-fleet,Values=$SPAWNBOX_FLEET" \
@@ -31,8 +13,6 @@ find_workers() {
 }
 
 scale_up() {
-  # The same request always picks the same subnet: EC2 refuses a client
-  # token sent again with other values.
   # shellcheck disable=SC2086 # subnet IDs separated by spaces
   set -- $SPAWNBOX_SUBNETS
   n=$(printf %s "$SPAWNBOX_REQUEST_ID" | cksum | cut -d' ' -f1)

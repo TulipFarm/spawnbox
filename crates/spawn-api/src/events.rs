@@ -1,31 +1,20 @@
-//! Events: what happened to which sandbox, caused by which call and agent
-//! step. The types, filters and step tracking here are plain data; the
-//! writer, live feed and OTLP export are in `hub`.
-
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
 use crate::model::{ApiError, rfc3339_ms};
 
-/// Longest `X-Spawnbox-Step` value.
 pub const MAX_STEP: usize = 256;
-/// `actor` of what the server does by itself: expiry, idle pause, recovery.
 pub const SYSTEM: &str = "system";
 
-/// The W3C trace context of the call that caused an event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trace {
-    /// 32 lowercase hex digits.
     pub trace_id: String,
-    /// 16 lowercase hex digits: the caller's span.
     pub span_id: String,
     pub sampled: bool,
 }
 
 impl Trace {
-    /// Parses a `traceparent` header. Anything invalid is ignored, as the
-    /// W3C spec asks.
     pub fn parse(header: &str) -> Option<Self> {
         let mut parts = header.trim().split('-');
         let (version, trace_id, span_id, flags) =
@@ -36,7 +25,6 @@ impl Trace {
         let zero = |s: &str| s.bytes().all(|b| b == b'0');
         let valid = hex(version, 2)
             && version != "ff"
-            // Version 00 has exactly four fields; later ones may add more.
             && (version != "00" || parts.next().is_none())
             && hex(trace_id, 32)
             && !zero(trace_id)
@@ -51,7 +39,6 @@ impl Trace {
     }
 }
 
-/// Who and what caused an event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Origin {
     pub actor: Option<String>,
@@ -67,7 +54,6 @@ impl Origin {
         }
     }
 
-    /// The origin of an API call by key `actor` with these header values.
     pub fn of_call(
         actor: &str,
         step: Option<&str>,
@@ -95,10 +81,8 @@ impl Origin {
     }
 }
 
-/// An event before it is stored.
 #[derive(Clone, Debug)]
 pub struct NewEvent {
-    /// Unix ms.
     pub ts: i64,
     pub kind: &'static str,
     pub tenant: Option<String>,
@@ -131,10 +115,8 @@ impl NewEvent {
     }
 }
 
-/// A stored event.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Event {
-    /// Grows with every event. The cursor for lists and feeds.
     pub id: i64,
     pub ts: i64,
     pub tenant: Option<String>,
@@ -176,22 +158,17 @@ impl Event {
     }
 }
 
-/// Which events a query or feed returns. Every set field must match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     pub tenant: Option<String>,
     pub sandbox: Option<String>,
     pub step_id: Option<String>,
-    /// Exact types, or groups as `exec.` (from `exec.*`). Empty: all.
     pub types: Vec<String>,
-    /// Unix ms, inclusive.
     pub since: Option<i64>,
-    /// Unix ms, exclusive.
     pub until: Option<i64>,
 }
 
 impl Filter {
-    /// Parses a comma list of types and `group.*` patterns.
     pub fn parse_types(text: &str) -> Result<Vec<String>, ApiError> {
         let mut types = Vec::new();
         for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -235,7 +212,6 @@ impl Filter {
     }
 }
 
-/// The last `max` bytes of a stream.
 #[derive(Debug, Default)]
 pub struct Tail {
     max: usize,
@@ -268,7 +244,6 @@ impl Tail {
         }
     }
 
-    /// The kept bytes as text. A character cut at the start is dropped.
     pub fn text(&self) -> String {
         let cut = if self.total > self.buffer.len() as u64 {
             self.buffer
@@ -283,8 +258,6 @@ impl Tail {
     }
 }
 
-/// The execs and terminals running in each sandbox and their steps, so
-/// network events can be tagged with a step when that is unambiguous.
 #[derive(Debug, Default)]
 pub struct Active {
     next: u64,
@@ -299,7 +272,6 @@ struct Entry {
 }
 
 impl Active {
-    /// Returns a token for `end`.
     pub fn begin(&mut self, sandbox: &str, origin: &Origin) -> u64 {
         self.next += 1;
         self.running
@@ -322,8 +294,6 @@ impl Active {
         }
     }
 
-    /// The step and trace every running exec and terminal in `sandbox`
-    /// shares. `None` if nothing runs, or they differ, or one has none.
     pub fn current(&self, sandbox: &str) -> Origin {
         let Some(list) = self.running.get(sandbox) else {
             return Origin::default();

@@ -1,9 +1,3 @@
-//! Tenants, API key kinds and scopes, and per-tenant quotas.
-//!
-//! Templates and secrets are stored under a key: the bare name for
-//! org-wide ones and `<tenant>/<name>` for a tenant's own. Names and tenant
-//! IDs cannot contain `/`, so keys never collide.
-
 use serde::{Deserialize, Deserializer, Serialize};
 use spawn_egress::Policy;
 
@@ -29,8 +23,6 @@ pub enum Scope {
     AuditRead,
     #[serde(rename = "usage:read")]
     UsageRead,
-    /// Send requests to sandbox ports through the forward listener. Grants
-    /// no other API call.
     #[serde(rename = "sandboxes:forward")]
     SandboxesForward,
 }
@@ -60,7 +52,6 @@ impl Scope {
         }
     }
 
-    /// Every scope a key of this kind may hold.
     pub fn allowed(tenant_key: bool) -> Vec<Self> {
         Self::ALL
             .into_iter()
@@ -69,8 +60,6 @@ impl Scope {
     }
 }
 
-/// Who made a request: the API key's ID and tenant (`None` for org keys)
-/// and its scopes.
 #[derive(Clone, Debug)]
 pub struct Caller {
     pub key: String,
@@ -79,8 +68,6 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// The caller behind a stored key. Keys without a scope list hold all
-    /// their kind allows.
     pub fn from_key(key: &crate::db::Key) -> Result<Self, ApiError> {
         let scopes = match &key.scopes {
             Some(json) => serde_json::from_str(json)
@@ -105,14 +92,10 @@ impl Caller {
         }
     }
 
-    /// Whether this caller may see resources of `tenant`.
     pub fn sees(&self, tenant: &str) -> bool {
         self.tenant.as_deref().is_none_or(|own| own == tenant)
     }
 
-    /// The tenant a call works in: a tenant key's own, or what an org key
-    /// asked for with `?tenant=` (`None` is org-wide). A tenant key that
-    /// names another tenant gets `404`.
     pub fn namespace(&self, requested: Option<&str>) -> Result<Option<String>, ApiError> {
         match (&self.tenant, requested) {
             (Some(own), None) => Ok(Some(own.clone())),
@@ -127,7 +110,6 @@ pub fn tenant_not_found() -> ApiError {
     ApiError::new(Code::NotFound, "tenant not found")
 }
 
-/// The scope a request needs.
 pub fn required_scope(method: &str, path: &str) -> Scope {
     let read = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
     let under = |prefix: &str| {
@@ -135,7 +117,6 @@ pub fn required_scope(method: &str, path: &str) -> Scope {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
     if path.starts_with("/v1/sandboxes/") && path.ends_with(":migrate") {
-        // Moving sandboxes between hosts is the operator's job.
         Scope::TenantsAdmin
     } else if under("/v1/events")
         || (path.starts_with("/v1/sandboxes/") && path.ends_with("/events"))
@@ -160,8 +141,6 @@ pub fn required_scope(method: &str, path: &str) -> Scope {
     }
 }
 
-/// The sandbox ID in `/v1/sandboxes/{id}`, `/v1/sandboxes/{id}:verb` and
-/// paths below them.
 pub fn sandbox_in_path(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/v1/sandboxes/")?;
     let segment = rest.split('/').next()?;
@@ -169,7 +148,6 @@ pub fn sandbox_in_path(path: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-/// `a-z`, digits and `-`, starting with a letter.
 pub fn is_tenant_id(id: &str) -> bool {
     (1..=MAX_TENANT_ID).contains(&id.len())
         && id.starts_with(|c: char| c.is_ascii_lowercase())
@@ -178,7 +156,6 @@ pub fn is_tenant_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The storage key of a template or secret.
 pub fn scoped(tenant: Option<&str>, name: &str) -> String {
     match tenant {
         Some(tenant) => format!("{tenant}/{name}"),
@@ -186,7 +163,6 @@ pub fn scoped(tenant: Option<&str>, name: &str) -> String {
     }
 }
 
-/// A storage key's tenant (`None` for org-wide) and name.
 pub fn split(key: &str) -> (Option<&str>, &str) {
     match key.split_once('/') {
         Some((tenant, name)) => (Some(tenant), name),
@@ -194,7 +170,6 @@ pub fn split(key: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// Limits for one tenant. `None` means no limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Quotas {
@@ -203,14 +178,9 @@ pub struct Quotas {
     pub running_memory_mib: Option<u64>,
     pub max_session_s: Option<u64>,
     pub max_paused_retention_s: Option<u64>,
-    /// Egress bytes in a UTC month.
     pub monthly_egress_bytes: Option<u64>,
-    /// Bytes stored for paused sandboxes, in GiB.
     pub snapshot_storage_gib: Option<u64>,
-    /// Total size of volumes, in GiB.
     pub volume_storage_gib: Option<u64>,
-    /// Persistent sandboxes in any state but deleted. 0, so none, unless
-    /// set.
     pub persistent_sandboxes: Option<u64>,
 }
 
@@ -231,7 +201,6 @@ impl Default for Quotas {
 }
 
 impl Quotas {
-    /// What a new tenant gets for fields it leaves out.
     pub const DEFAULTS: Self = Self {
         running_sandboxes: Some(20),
         running_vcpus: Some(40),
@@ -244,7 +213,6 @@ impl Quotas {
         persistent_sandboxes: Some(0),
     };
 
-    /// Whether a sandbox of this shape may start next to `used`.
     pub fn admit(&self, used: Usage, vcpus: u64, memory_mib: u64) -> Result<(), ApiError> {
         for (name, limit, in_use, asked) in [
             (
@@ -278,7 +246,6 @@ impl Quotas {
         Ok(())
     }
 
-    /// Whether a sandbox may start after `used` egress bytes this month.
     pub fn admit_egress(&self, used: u64) -> Result<(), ApiError> {
         match self.monthly_egress_bytes {
             Some(limit) if used >= limit => Err(ApiError::new(
@@ -291,8 +258,6 @@ impl Quotas {
         }
     }
 
-    /// Whether a sandbox needing `asked` bytes may pause next to paused
-    /// sandboxes storing `stored` bytes.
     pub fn admit_snapshot(&self, stored: u64, asked: u64) -> Result<(), ApiError> {
         match self.snapshot_storage_gib {
             Some(limit) if stored.saturating_add(asked) > limit.saturating_mul(1 << 30) => {
@@ -307,8 +272,6 @@ impl Quotas {
         }
     }
 
-    /// Whether a volume of `asked` GiB may be added to volumes of `stored`
-    /// GiB.
     pub fn admit_volume(&self, stored: u64, asked: u64) -> Result<(), ApiError> {
         match self.volume_storage_gib {
             Some(limit) if stored.saturating_add(asked) > limit => Err(ApiError::new(
@@ -321,7 +284,6 @@ impl Quotas {
         }
     }
 
-    /// Whether one more persistent sandbox may be made next to `in_use`.
     pub fn admit_persistent(&self, in_use: u64) -> Result<(), ApiError> {
         match self.persistent_sandboxes {
             Some(limit) if in_use.saturating_add(1) > limit => Err(ApiError::new(
@@ -334,20 +296,17 @@ impl Quotas {
         }
     }
 
-    /// The longest `timeout_s` a sandbox may ask for.
     pub fn max_timeout_s(&self, server_max_s: u64) -> u64 {
         self.max_session_s
             .map_or(server_max_s, |s| s.min(server_max_s))
     }
 
-    /// How long a paused sandbox is kept.
     pub fn paused_retention_s(&self, server_s: u64) -> u64 {
         self.max_paused_retention_s
             .map_or(server_s, |s| s.min(server_s))
     }
 }
 
-/// What a tenant's running sandboxes hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Usage {
     pub running_sandboxes: u64,
@@ -369,15 +328,12 @@ impl Usage {
     }
 }
 
-/// Tells a missing field (`None`) from an explicit `null` (`Some(None)`).
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(d).map(Some)
 }
 
-/// Quota changes: a missing field keeps its value, `null` removes the
-/// limit.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaInput {
@@ -430,7 +386,6 @@ impl QuotaInput {
     }
 }
 
-/// `POST /v1/tenants` and `PATCH /v1/tenants/{id}`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantInput {
@@ -438,20 +393,16 @@ pub struct TenantInput {
     #[serde(default, deserialize_with = "present")]
     pub name: Option<Option<String>>,
     pub quotas: Option<QuotaInput>,
-    /// Applies on top of the server's and each sandbox's policy.
     #[serde(default, deserialize_with = "present")]
     pub egress: Option<Option<Policy>>,
     pub isolation: Option<Isolation>,
 }
 
-/// Which hosts may run a tenant's sandboxes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Isolation {
-    /// Firecracker or gVisor hosts.
     #[default]
     Any,
-    /// Only Firecracker hosts, for untrusted code that needs a VM boundary.
     MicrovmOnly,
 }
 
@@ -463,7 +414,6 @@ impl Isolation {
         }
     }
 
-    /// Unknown values read as the stricter `microvm-only`.
     pub fn parse(value: &str) -> Self {
         if value == "any" {
             Self::Any
@@ -472,14 +422,11 @@ impl Isolation {
         }
     }
 
-    /// Whether a host with this backend (`Backend::name`) may run the
-    /// tenant's sandboxes.
     pub fn allows(self, backend: &str) -> bool {
         self == Self::Any || backend != "gvisor"
     }
 }
 
-/// A tenant as stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
     pub id: String,
@@ -493,7 +440,6 @@ pub struct Tenant {
 }
 
 impl TenantInput {
-    /// A new tenant. Left-out quotas take `Quotas::DEFAULTS`.
     pub fn create(self, now: i64) -> Result<Tenant, ApiError> {
         let id = self
             .id
@@ -516,7 +462,6 @@ impl TenantInput {
         self.update(&blank, now)
     }
 
-    /// `current` with these changes.
     pub fn update(self, current: &Tenant, now: i64) -> Result<Tenant, ApiError> {
         if self.id.as_ref().is_some_and(|id| *id != current.id) {
             return Err(ApiError::invalid("a tenant's id cannot change"));
@@ -553,7 +498,6 @@ impl TenantInput {
     }
 }
 
-/// `POST /v1/keys`
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyInput {
@@ -563,7 +507,6 @@ pub struct KeyInput {
 }
 
 impl KeyInput {
-    /// Checks the scopes against the key's kind and sorts them.
     pub fn check(&mut self) -> Result<(), ApiError> {
         if let Some(name) = &self.name
             && (name.len() > MAX_DISPLAY_NAME || name.chars().any(char::is_control))
@@ -594,7 +537,6 @@ mod tests {
     fn microvm_only_tenants_avoid_gvisor_hosts() {
         let strict = Isolation::parse("microvm-only");
         assert!(strict.allows("firecracker"));
-        // Workers from before gVisor report no backend.
         assert!(strict.allows(""));
         assert!(!strict.allows("gvisor"));
         assert!(Isolation::Any.allows("gvisor"));
@@ -785,7 +727,6 @@ mod tests {
             "{}",
             err.message
         );
-        // Stored quotas from before the field was added allow none.
         let old: Quotas = serde_json::from_str(r#"{"running_sandboxes":5}"#).unwrap();
         assert_eq!(old.persistent_sandboxes, Some(0));
         let input: QuotaInput = serde_json::from_str(r#"{"persistent_sandboxes":2}"#).unwrap();

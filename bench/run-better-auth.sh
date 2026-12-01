@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Runs the Better-Auth task one replicate at a time, so only one sandbox is ever running.
-# usage: run-better-auth.sh <run-id> [replicates]   (default 12; run it inside tmux)
 set -uo pipefail
 
 run=${1:?usage: run-better-auth.sh <run-id> [replicates]}

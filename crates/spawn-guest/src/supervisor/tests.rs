@@ -58,7 +58,6 @@ async fn running(sup: &Supervisor, name: &str) -> u32 {
     status(sup, name).map(|s| s.pid).unwrap_or_default()
 }
 
-/// The next event of `kind` for `name`.
 async fn next(rx: &mut broadcast::Receiver<ServiceEvent>, name: &str, kind: &str) -> ServiceEvent {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -96,7 +95,6 @@ async fn start_reconciles_by_name_and_never_makes_a_second_copy() {
     assert_eq!(names, ["a", "c"]);
     assert_ne!(running(&sup, "a").await, pid_a);
     running(&sup, "c").await;
-    // Stopped processes are gone, with their groups.
     for pid in [pid_a, pid_b] {
         let gone = nix::sys::signal::kill(Pid::from_raw(pid as i32), None).is_err();
         assert!(gone, "process {pid} still runs");
@@ -145,7 +143,6 @@ async fn always_restarts_with_doubling_backoff() {
     assert_eq!(restarted.reason, "exit");
     assert_eq!(restarted.count, 4);
     let gaps: Vec<Duration> = starts.windows(2).map(|w| w[1] - w[0]).collect();
-    // 50 ms, 100 ms, then 200 ms.
     assert!(gaps[0] < Duration::from_millis(150), "{gaps:?}");
     assert!(gaps[2] >= Duration::from_millis(190), "{gaps:?}");
     let now = status(&sup, "crash").unwrap();
@@ -176,7 +173,6 @@ async fn on_failure_stops_after_a_clean_exit() {
     assert_eq!(done.restarts, 0);
     assert_eq!(done.last_exit.and_then(|e| e.code), Some(0));
 
-    // A restart starts it again.
     sup.restart("done").await.unwrap();
     let restarted = next(&mut rx, "done", "restarted").await;
     assert_eq!(restarted.reason, "request");
@@ -215,7 +211,6 @@ async fn restart_stops_with_sigterm_then_sigkill() {
     assert_eq!(error.code(), tonic::Code::NotFound);
 }
 
-/// An HTTP server on a free port that answers 200 while `ok` is set.
 fn http_server(ok: Arc<AtomicBool>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -281,7 +276,6 @@ async fn failed_health_checks_restart_the_service() {
 async fn a_service_is_starting_until_its_first_check_passes() {
     let sup = supervisor();
     let (_, mut rx, _) = sup.watch(None);
-    // Nothing listens here once the listener is dropped.
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -296,7 +290,6 @@ async fn a_service_is_starting_until_its_first_check_passes() {
     running(&sup, "slow").await;
     assert_eq!(status(&sup, "slow").unwrap().state, STARTING);
     assert_eq!(status(&sup, "plain").unwrap().state, HEALTHY);
-    // It gets `interval_s * failures` to pass one, then is restarted.
     let unhealthy = next(&mut rx, "slow", "unhealthy").await;
     assert_eq!(unhealthy.count, 3);
     assert_eq!(next(&mut rx, "slow", "restarted").await.reason, "unhealthy");
@@ -346,14 +339,11 @@ async fn watchers_catch_up_from_a_sequence_number() {
     assert_eq!(last, past[0].seq);
     let (past, _, _) = sup.watch(None);
     assert!(past.is_empty());
-    // A number from before a reboot of the guest starts from now.
     let (past, _, last) = sup.watch(Some(1_000));
     assert!(past.is_empty());
     assert_eq!(last, seq + 1);
 }
 
-/// Runs `inner` alone in a new test process, where the reaper can reap
-/// every child as PID 1 does.
 fn alone(inner: &str) {
     let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([
@@ -399,10 +389,8 @@ async fn cannot_start_with_the_real_reaper() {
         },
         Reaper::pid1(),
     );
-    // Keeps the reaper waiting for a child, as in a VM.
     let mut keeper = spec("keeper", "sleep 1000");
     keeper.user.clone_from(&me);
-    // Set uid and gid make std fork and exec, which fails on the cwd.
     let broken = |name: &str| ServiceSpec {
         user: "nobody".into(),
         cwd: "/no/such/dir".into(),

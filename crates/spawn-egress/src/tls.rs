@@ -1,5 +1,3 @@
-//! The egress CA and the certificates it signs for intercepted hosts.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +15,6 @@ use time::OffsetDateTime;
 const CA_NAME: &str = "Spawnbox egress CA";
 const CA_YEARS: i64 = 10;
 const LEAF_DAYS: i64 = 30;
-/// Leaf certificates are made again well before they expire.
 const LEAF_REUSE: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAX_CACHED: usize = 4096;
 
@@ -25,7 +22,6 @@ pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// A new CA: certificate PEM and private key PEM.
 pub fn generate_ca() -> Result<(String, String)> {
     let key = KeyPair::generate()?;
     let mut params = CertificateParams::new(Vec::<String>::new())?;
@@ -67,8 +63,6 @@ impl Ca {
         &self.cert_pem
     }
 
-    /// A TLS server config that presents a certificate for `host`. Offers
-    /// only HTTP/1.1, so the proxy can read and change requests.
     pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
         let mut leaves = self.leaves.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((made, config)) = leaves.get(host)
@@ -113,8 +107,6 @@ mod tests {
     use rustls::pki_types::ServerName;
     use std::io::{Read, Write};
 
-    /// A client that trusts only the CA completes a handshake with a leaf
-    /// for the right name, and fails for another name.
     #[test]
     fn leaf_certificates_chain_to_the_ca() {
         let (cert, key) = generate_ca().unwrap();

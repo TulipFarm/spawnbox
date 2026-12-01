@@ -1,5 +1,3 @@
-//! Secret values and how they are added to intercepted HTTPS requests.
-
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -15,13 +13,10 @@ pub const VALUE_MARKER: &str = "{value}";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// Sets `header` to `format`, with `{value}` replaced by the value.
     HttpHeader,
-    /// Sets `Authorization: Basic base64(username:value)`.
     GitHttps,
 }
 
-/// A secret as the proxy uses it. The value never leaves the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Secret {
     pub name: String,
@@ -59,18 +54,14 @@ impl Secret {
     }
 }
 
-/// A header name a secret may set.
 pub fn is_header_name(name: &str) -> bool {
     HeaderName::from_bytes(name.as_bytes()).is_ok()
 }
 
-/// Characters a secret value or format may hold: visible ASCII and space,
-/// so it is always a valid header value.
 pub fn is_header_text(text: &str) -> bool {
     text.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
-/// Secrets by name, shared with the API, which changes them.
 #[derive(Clone, Default)]
 pub struct SecretStore(Arc<RwLock<HashMap<String, Arc<Secret>>>>);
 
@@ -96,18 +87,12 @@ impl SecretStore {
     }
 }
 
-/// A secret attached to one sandbox, with the placeholder the sandbox sees.
 #[derive(Clone, Debug)]
 pub struct Attached {
     pub name: String,
     pub placeholder: String,
 }
 
-/// Adds each secret to `headers`. The placeholder is replaced with the value
-/// only in the secret's own header, also inside `Basic` credentials: a
-/// server may echo other headers, such as `Host`, back to the sandbox. A
-/// secret whose header is missing sets it. Returns the names and versions
-/// used.
 pub fn inject(headers: &mut HeaderMap, secrets: &[(Arc<Secret>, &str)]) -> Vec<(String, u32)> {
     let mut used = Vec::new();
     for (secret, placeholder) in secrets {

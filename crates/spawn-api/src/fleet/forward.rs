@@ -1,6 +1,3 @@
-//! Calls between fleet hosts: one HTTP/1.1 request per mutual-TLS
-//! connection. No connection is kept, so a removed node is cut off at once.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +13,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Largest JSON reply a fleet call reads.
 const MAX_REPLY: usize = 64 * 1024 * 1024;
-/// Fleet configs name the peer to check; this is only sent as SNI.
 const SNI: &str = "spawnbox-fleet";
 const HOP_BY_HOP: [&str; 6] = [
     "keep-alive",
@@ -31,11 +26,8 @@ const HOP_BY_HOP: [&str; 6] = [
 
 #[derive(Debug)]
 pub enum Failure {
-    /// The request did not reach the node, so another one may be tried.
     Unreachable(anyhow::Error),
-    /// The request may have reached the node.
     Broken(anyhow::Error),
-    /// The node answered with an API error.
     Refused {
         status: StatusCode,
         error: crate::model::ApiError,
@@ -50,8 +42,6 @@ impl Failure {
         }
     }
 
-    /// For callers that do not tell refusals apart: a refusal is then
-    /// taken as a call that may have done something.
     pub fn broken(self) -> Self {
         match self {
             refused @ Self::Refused { .. } => Self::Broken(refused.error()),
@@ -60,7 +50,6 @@ impl Failure {
     }
 }
 
-/// The API error in a reply that is not 2xx, if its body is one.
 pub fn refusal(bytes: &[u8]) -> Option<crate::model::ApiError> {
     #[derive(serde::Deserialize)]
     struct Body {
@@ -96,8 +85,6 @@ fn strip_hop_by_hop(headers: &mut HeaderMap, upgrade: bool) {
     }
 }
 
-/// Sends `req` to the host at `url`; `tls` checks who it is. WebSocket
-/// upgrades are joined both ways.
 pub async fn send(
     tls: Arc<ClientConfig>,
     url: &str,
@@ -106,13 +93,11 @@ pub async fn send(
     connect(tls, url).await?.send(req).await
 }
 
-/// A connection to a host that no request was sent on yet.
 pub struct Connection {
     sender: hyper::client::conn::http1::SendRequest<Body>,
     url: String,
 }
 
-/// Connects to the host at `url`; `tls` checks who it is.
 pub async fn connect(tls: Arc<ClientConfig>, url: &str) -> Result<Connection, Failure> {
     let addr = authority(url).map_err(Failure::Unreachable)?;
     let unreachable = |e: anyhow::Error| Failure::Unreachable(e.context(format!("reach {url}")));
@@ -141,7 +126,6 @@ pub async fn connect(tls: Arc<ClientConfig>, url: &str) -> Result<Connection, Fa
 }
 
 impl Connection {
-    /// Sends `req`. WebSocket upgrades are joined both ways.
     pub async fn send(self, mut req: Request<Body>) -> Result<Response<Body>, Failure> {
         let Self { mut sender, url } = self;
         let upgrade = is_upgrade(req.headers()).then(|| hyper::upgrade::on(&mut req));
@@ -169,8 +153,6 @@ impl Connection {
     }
 }
 
-/// POSTs `body` as JSON to `url` + `path` and reads a JSON reply. A reply
-/// that is not 2xx is an error with its body.
 pub async fn call<T: Serialize, R: DeserializeOwned>(
     tls: Arc<ClientConfig>,
     url: &str,

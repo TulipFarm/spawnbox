@@ -1,45 +1,4 @@
 #!/usr/bin/env bash
-# Backs up, or restores, the state a Spawnbox server needs to start again
-# with every tenant, key, template, sandbox record and secret it had:
-#
-#   the database   SQLite (spawnbox.db, copied with sqlite3 VACUUM INTO) or
-#                  Postgres (pg_dump of the --database-url database)
-#   secrets.key    the key that seals secrets, sandbox env and CA keys
-#   key files      session.key, the egress CA and the fleet CA
-#
-# Each backup is one tar archive encrypted with gpg (AES-256) under a
-# passphrase, so the database dump and secrets.key are never stored in
-# plain. Keep a copy of the passphrase away from the backups: without it
-# the backups cannot be read.
-#
-#   backup.sh                         make a backup and drop old ones
-#   backup.sh --restore FILE|URL|latest [--force] [--ignore-lease]
-#                                     restore one. Every server that uses the
-#                                     data must be stopped: with Postgres,
-#                                     every primary sharing the database,
-#                                     standbys too. --force replaces existing
-#                                     data, keeping old files as *.pre-restore
-#                                     and dropping the Postgres schema first.
-#                                     --ignore-lease restores even while the
-#                                     Postgres leader lease is held
-#   backup.sh --list                  list backups at the target
-#
-# Settings, read from /etc/spawnbox/backup.env (SPAWNBOX_BACKUP_CONFIG)
-# when it exists, or the environment:
-#   SPAWNBOX_BACKUP_TARGET           a directory, or s3://bucket/prefix (needs
-#                                    the aws CLI); default /var/backups/spawnbox
-#   SPAWNBOX_BACKUP_KEEP             backups to keep at the target; default 14
-#   SPAWNBOX_BACKUP_PASSPHRASE_FILE  default /etc/spawnbox/backup.passphrase
-#   SPAWNBOX_BACKUP_METRICS_FILE     if set, a node exporter textfile to write
-#                                    spawnbox_backup_last_success_timestamp_seconds to
-# The server's flags come from SPAWNBOX_ARGS in /etc/spawnbox/spawnbox.env
-# (SPAWNBOX_ENV_FILE): --data-dir, --database-url, --database-ca-file and
-# --secrets-key-file. SPAWNBOX_DATA_DIR and SPAWNBOX_DATABASE_URL override
-# them. SPAWNBOX_API_BIN is the spawn-api binary used to check a restore.
-#
-# Not backed up: template builds (made again from their specs on demand),
-# paused sandboxes' memory and disk files (persistent sandboxes start cold
-# instead), and volumes (snapshot their disk instead).
 set -euo pipefail
 umask 077
 
@@ -64,7 +23,6 @@ passphrase="${SPAWNBOX_BACKUP_PASSPHRASE_FILE:-/etc/spawnbox/backup.passphrase}"
 api_bin="${SPAWNBOX_API_BIN:-/opt/spawnbox/bin/spawn-api}"
 [[ "$keep" =~ ^[1-9][0-9]*$ ]] || die "SPAWNBOX_BACKUP_KEEP must be a positive number"
 
-# The value of server flag $1 in SPAWNBOX_ARGS, if set.
 flag() {
   local words i
   read -ra words <<<"$SPAWNBOX_ARGS"
@@ -82,7 +40,6 @@ database_url="${SPAWNBOX_DATABASE_URL:-$(flag --database-url)}"
 database_ca="$(flag --database-ca-file)"
 key_file="$(flag --secrets-key-file)"
 key_file="${key_file:-$data/secrets.key}"
-# Files under the data directory, besides the database, that a restore needs.
 files=(session.key egress-ca.crt egress-ca.key fleet/ca.crt fleet/ca.key)
 
 if [[ -n "$database_url" ]]; then
@@ -121,7 +78,6 @@ start_work() {
 
 is_s3() { [[ "$1" == s3://* ]]; }
 
-# Backup names, oldest first.
 list() {
   if is_s3 "$target"; then
     need aws
@@ -143,8 +99,6 @@ backup() {
   else
     need sqlite3
     [[ -f "$data/spawnbox.db" ]] || die "no database at $data/spawnbox.db"
-    # VACUUM INTO copies one read snapshot, so writes by the running server
-    # do not make it start again, as .backup does.
     sqlite3 -cmd '.timeout 60000' "$data/spawnbox.db" \
       "VACUUM INTO '${stage//\'/\'\'}/spawnbox.db'" || die "sqlite3 VACUUM INTO failed"
   fi
@@ -196,7 +150,6 @@ backup() {
   fi
 }
 
-# Whether the database to restore into holds any table.
 postgres_has_tables() {
   local n
   n="$(psql --dbname="$database_url" -tAc \
@@ -205,9 +158,6 @@ postgres_has_tables() {
   [[ "$n" != 0 ]]
 }
 
-# Fails while a primary holds the Postgres leader lease, unless told to
-# ignore it. A standby that is still running takes the lease within a
-# second of it expiring, so a lease that stays expired means none run.
 check_lease() {
   local ignore="$1" has lease
   has="$(psql --dbname="$database_url" -tAc "SELECT to_regclass('leader') IS NOT NULL")" ||
@@ -254,7 +204,6 @@ restore() {
   [[ "$have_mode" == "$mode" ]] ||
     die "the backup is of a $have_mode database, but this server is set up for $mode (check --database-url)"
 
-  # Check everything before changing anything.
   local replace=()
   if [[ "$mode" == postgres ]]; then
     need pg_restore psql
@@ -286,10 +235,6 @@ restore() {
     fi
   done
   if [[ "$mode" == postgres ]]; then
-    # The SQL is written out in full first, so a failed pg_restore cannot
-    # leave psql to commit half of it. With --force, the schema is dropped
-    # and made again in the same transaction, so tables that a later
-    # version added do not survive next to an older schema_version.
     local schema sql="$work/restore.sql"
     : >"$sql"
     if [[ "$force" == yes ]]; then
@@ -298,7 +243,6 @@ restore() {
       [[ -n "$schema" ]] || die "the database has no current schema"
       printf 'DROP SCHEMA %s CASCADE;\nCREATE SCHEMA %s;\n' "$schema" "$schema" >"$sql"
     fi
-    # The schema itself is made above, or already exists.
     pg_restore -l "$r/database.dump" >"$work/restore.list" || die "cannot read the database dump"
     sed -i '/ SCHEMA - /d' "$work/restore.list"
     pg_restore --no-owner --no-privileges --exit-on-error -L "$work/restore.list" \
@@ -313,7 +257,6 @@ restore() {
     mkdir -p "$(dirname "$to")"
     install -m 600 "$from" "$to"
   done
-  # Fleet identities signed by an old CA are made again from the restored one.
   if [[ "${#replace[@]}" -gt 0 && -d "$data/fleet/primary" ]]; then
     rm -rf "$data/fleet/primary"
   fi

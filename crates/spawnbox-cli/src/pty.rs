@@ -1,5 +1,3 @@
-//! `spawnbox sh`: a terminal in the sandbox over the PTY WebSocket.
-
 use std::io::IsTerminal;
 use std::sync::Arc;
 
@@ -20,7 +18,6 @@ pub struct Options<'a> {
     pub cmd: Option<&'a str>,
 }
 
-/// Restores the terminal even when the session fails.
 struct RawMode;
 
 impl RawMode {
@@ -36,7 +33,6 @@ impl Drop for RawMode {
     }
 }
 
-/// Runs the session and returns the shell's exit code.
 pub async fn run(api: &Api, id: &str, options: &Options<'_>) -> Result<i32> {
     let tty = std::io::stdin().is_terminal();
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
@@ -135,7 +131,6 @@ pub async fn run(api: &Api, id: &str, options: &Options<'_>) -> Result<i32> {
     }
 }
 
-/// `exit_code`, or 128 + the signal number, like a shell.
 pub fn exit_code(exit: &Value) -> i32 {
     if let Some(code) = exit["exit_code"].as_i64() {
         return i32::try_from(code).unwrap_or(1);

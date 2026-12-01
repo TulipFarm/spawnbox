@@ -1,5 +1,3 @@
-//! Sandboxes: create, exec, pause, resume, delete and expiry.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -45,30 +43,20 @@ pub mod services;
 
 pub use fork::MAX_FORK;
 
-/// A VM that runs.
 struct Live {
     vm: Vm,
     channel: Channel,
     index: u32,
     expires_at: i64,
-    /// Whether volumes are mounted, so the guest must flush before the VM
-    /// stops.
     volumes: bool,
 }
 
 enum VmState {
     Running(Box<Live>),
-    /// Saved to `<paused dir>/<id>`. `remaining_ms` is what was left of
-    /// its timeout.
-    Paused {
-        paused_at: i64,
-        remaining_ms: i64,
-    },
-    /// Being paused. Only seen without the sandbox's lock held.
+    Paused { paused_at: i64, remaining_ms: i64 },
     Changing,
 }
 
-/// A create request's checked parts.
 struct Checked {
     egress: Policy,
     volumes: Vec<db::VolumeRef>,
@@ -78,7 +66,6 @@ struct Checked {
     own_env: SandboxEnv,
 }
 
-/// Why `tenant`'s new sandbox was not added.
 fn refused(tenant: &Tenant, refused: db::Refused) -> ApiError {
     match refused {
         db::Refused::Volume(name) => ApiError::new(
@@ -93,7 +80,6 @@ fn refused(tenant: &Tenant, refused: db::Refused) -> ApiError {
     }
 }
 
-/// A sandbox that runs or is paused.
 struct Record {
     tenant: String,
     vm: VmState,
@@ -104,33 +90,19 @@ struct Record {
     volumes: Vec<db::VolumeRef>,
     limits: Limits,
     idle_pause_s: u64,
-    /// How long it is kept once paused, from its tenant's quota.
     retention_ms: i64,
-    /// Calls that use the VM right now. Idle pause waits for zero.
     busy: u32,
     last_active: Instant,
-    /// Held while the VM changes: pause, resume, delete.
     lock: Arc<tokio::sync::Mutex<()>>,
-    /// Usage is counted up to here (Unix ms).
     metered_at: i64,
-    /// Bytes stored on the host when last measured: the VM's disk layer
-    /// while it runs, its snapshot while it is paused.
     disk_bytes: u64,
-    /// Set while it is copied to another host: since when, and whether it
-    /// ran before.
     moving: Option<(Instant, bool)>,
-    /// Counts the VMs a persistent sandbox has had. Updates for an older
-    /// VM are ignored.
     generation: i64,
     persistent: bool,
-    /// Programs the guest keeps running, as created.
     services: Vec<Service>,
-    /// Created with env values of its own, in it or its services, which
-    /// must not be copied into a template.
     protected: bool,
 }
 
-/// A cold sandbox's new VM, before it is recorded.
 struct Booted {
     restored: Restored,
     index: u32,
@@ -139,21 +111,15 @@ struct Booted {
     mounted: bool,
     services: Vec<Service>,
     protected: bool,
-    /// The guest's last service event before they started.
     seq: u64,
 }
 
-/// A move that takes longer than this was abandoned.
 const MOVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// How long a cold start may take before its claim is given up.
 pub const COLD_START_CLAIM: Duration = Duration::from_secs(120);
 
-/// A cold start with less time than this left does not boot.
 const MIN_BOOT: Duration = Duration::from_secs(10);
 
-/// How long a cold start that began `spent` ago may boot, so that all of
-/// it fits in `COLD_START_CLAIM`. `None` if too little is left.
 fn boot_budget(spent: Duration) -> Option<Duration> {
     COLD_START_CLAIM
         .checked_sub(spent)
@@ -166,7 +132,6 @@ impl Record {
             .is_some_and(|(since, _)| since.elapsed() < MOVE_TIMEOUT)
     }
 
-    /// What it holds in its current state.
     fn rate(&self) -> Rate {
         match self.vm {
             VmState::Paused { .. } => Rate {
@@ -182,45 +147,29 @@ impl Record {
     }
 }
 
-/// Why a sandbox is paused.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PauseReason {
     Api,
-    /// Only if it is still idle.
     Idle,
-    /// To move it to another host. Not held to the snapshot quota.
     Migrate,
-    /// Host memory is short. Only if no call is running; not held to the
-    /// snapshot quota.
     Pressure,
-    /// The server stops. Persistent sandboxes only.
     Shutdown,
 }
 
-/// A paused sandbox ready to be copied to another host.
 pub struct Export {
     pub sandbox: db::Sandbox,
-    /// What resuming needs, as JSON.
     pub saved: String,
     pub was_running: bool,
-    /// Its snapshot files.
     pub dir: PathBuf,
-    /// Its volumes' files, by slot.
     pub volumes: Vec<PathBuf>,
 }
 
-/// A port reachable through preview URLs.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Published {
     pub access: Access,
-    /// For `token` access: the token and when it stops working (Unix ms).
     pub token: Option<(String, i64)>,
 }
 
-/// What a paused sandbox needs to resume, also after a server restart.
-/// Stored with `env` and `services` sealed together in `sealed`; sent to
-/// another host of the fleet with them in plain, over mutual TLS, to be
-/// sealed under that host's key.
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
     #[serde(default)]
@@ -228,27 +177,20 @@ struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<String>,
     ports: BTreeMap<u16, Published>,
-    /// Secret name and placeholder.
     secrets: Vec<(String, String)>,
     vcpus: u8,
     memory_mib: u32,
     remaining_ms: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     services: Vec<Service>,
-    /// As `Record::protected`. Unset by earlier versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protected: Option<bool>,
 }
 
 struct Inner {
     records: HashMap<String, Record>,
-    /// Sandboxes being created or resumed, by ID. Counted against quotas
-    /// until they run.
     starting: HashMap<String, Starting>,
-    /// Sandboxes being paused, by ID: their tenant and the snapshot bytes
-    /// they may store. Counted against the snapshot quota until paused.
     pausing: HashMap<String, (String, u64)>,
-    /// Held while a cold sandbox starts, so that calls wait for one start.
     waking: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
@@ -268,7 +210,6 @@ impl Inner {
         usage
     }
 
-    /// Memory that running and starting VMs on this host may use.
     fn reserved_mib(&self) -> u64 {
         let running = self
             .records
@@ -283,7 +224,6 @@ impl Inner {
         running.chain(starting).map(u64::from).sum()
     }
 
-    /// Bytes stored for `tenant`'s paused sandboxes.
     fn snapshot_bytes(&self, tenant: &str) -> u64 {
         let paused = self
             .records
@@ -299,12 +239,9 @@ impl Inner {
     }
 }
 
-/// A sandbox admitted under its tenant's quotas. Counted while it starts;
-/// drop it once the sandbox runs or failed.
 struct Starting {
     tenant: String,
     limits: Limits,
-    /// `false` for a sandbox that starts on a worker.
     here: bool,
 }
 
@@ -319,11 +256,8 @@ impl Drop for Admission {
     }
 }
 
-/// Quota held for a sandbox that starts on a worker.
 pub struct Reservation(#[expect(dead_code, reason = "held for its drop")] Admission);
 
-/// A VM in use. While one exists, the sandbox is not paused for being
-/// idle. Bound to the VM of `generation`.
 pub struct Busy {
     inner: Arc<Mutex<Inner>>,
     id: String,
@@ -348,8 +282,6 @@ impl Drop for Busy {
     }
 }
 
-/// A sandbox being paused, counted against its tenant's snapshot quota
-/// until it is paused or failed.
 struct Pausing {
     inner: Arc<Mutex<Inner>>,
     id: String,
@@ -361,7 +293,6 @@ impl Drop for Pausing {
     }
 }
 
-/// A running sandbox's guest connection, for one call.
 pub struct Opened {
     pub tenant: String,
     pub channel: Channel,
@@ -369,9 +300,6 @@ pub struct Opened {
     pub busy: Busy,
 }
 
-/// A VM restored from a build with its vCPUs paused, waiting in a warm
-/// pool. Its jail and network are named after `id`, the sandbox it
-/// becomes.
 pub struct WarmVm {
     id: String,
     vm: Vm,
@@ -392,25 +320,15 @@ fn net_name(mode: &NetMode) -> &'static str {
 
 pub struct Settings {
     pub max_timeout_s: u64,
-    /// For sandboxes created without `idle_pause_s`.
     pub idle_pause_s: u64,
     pub paused_retention_s: u64,
     pub paused_dir: PathBuf,
-    /// Memory all warm VMs may have together. 0 turns warm pools off.
     pub warm_memory_mib: u64,
-    /// Warm VMs kept for `base` with the server's network policy.
     pub warm_min: usize,
-    /// Free slots warm pools leave for template builds.
     pub warm_reserve: usize,
-    /// Memory that running sandboxes may reserve together. A create, fork
-    /// or resume past it gets `no_capacity`.
     pub memory_limit_mib: u64,
-    /// `--memory-pressure-pct`. 0 turns pausing for memory off.
     pub memory_pressure_pct: u8,
-    /// How long shutdown waits for running persistent sandboxes to pause.
     pub shutdown_pause_s: u64,
-    /// Whether a call may start a cold sandbox here. A worker starts one
-    /// only when the primary asks.
     pub cold_starts: bool,
 }
 
@@ -432,11 +350,7 @@ pub struct Shared {
     warm: Warm,
     pressure: pressure::State,
     closing: AtomicBool,
-    /// Set while this host may not run persistent sandboxes: it lost the
-    /// primary or the leader lease.
     fenced: AtomicBool,
-    /// Woken when a sandbox's state changed in a way the primary must learn
-    /// before its next heartbeat, such as a paused sandbox becoming cold.
     pub report_now: tokio::sync::Notify,
 }
 
@@ -452,7 +366,6 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What sandboxes are built from and report to.
 pub struct Parts {
     pub node: Arc<Node>,
     pub db: Db,
@@ -507,20 +420,16 @@ impl Sandboxes {
         lock(&self.inner)
     }
 
-    /// Records an event about sandbox `id`.
     pub fn event(&self, kind: &'static str, origin: &Origin, tenant: &str, id: &str, attrs: Value) {
         self.hub.record(kind, origin, Some(tenant), Some(id), attrs);
     }
 
-    /// Counts `record`'s usage up to `now`. Call before its state changes
-    /// and when it is removed.
     fn settle(&self, id: &str, record: &mut Record, now: i64) {
         self.meter
             .charge(&record.tenant, id, record.metered_at, now, record.rate());
         record.metered_at = record.metered_at.max(now);
     }
 
-    /// Counts every sandbox's usage up to now and writes what is collected.
     pub fn flush_usage(&self) -> crate::db::Result<()> {
         {
             let now = now_ms();
@@ -532,8 +441,6 @@ impl Sandboxes {
         self.meter.flush()
     }
 
-    /// Measures disks, writes usage, and refuses new egress of tenants
-    /// over their monthly egress quota. Call every few seconds.
     pub fn meter(&self) {
         let targets: Vec<(String, Option<PathBuf>, bool)> = self
             .inner()
@@ -545,7 +452,6 @@ impl Sandboxes {
                 VmState::Changing => None,
             })
             .collect();
-        // Measured without the lock; dropped if the state changed since.
         let measured: Vec<(String, u64, bool)> = targets
             .into_iter()
             .map(|(id, path, running)| (id, path.as_deref().map_or(0, stored_bytes), running))
@@ -571,8 +477,6 @@ impl Sandboxes {
         self.block_over_egress();
     }
 
-    /// Refuses new egress of tenants over their monthly egress quota, and
-    /// allows it again for the rest.
     pub fn block_over_egress(&self) {
         let tenants = match self.db.list_tenants() {
             Ok(tenants) => tenants,
@@ -596,12 +500,10 @@ impl Sandboxes {
         self.network.proxy.block_tenants(blocked);
     }
 
-    /// `tenant`'s egress bytes this UTC month.
     pub fn month_egress(&self, tenant: &str) -> crate::db::Result<u64> {
         self.meter.month_egress(tenant, now_ms())
     }
 
-    /// Bytes stored for `tenant`'s paused sandboxes.
     pub fn snapshot_bytes(&self, tenant: &str) -> u64 {
         self.inner().snapshot_bytes(tenant)
     }
@@ -610,21 +512,16 @@ impl Sandboxes {
         self.settings.paused_dir.join(id)
     }
 
-    /// A new directory name for a sandbox copied from another host. Ones
-    /// left by a crash are removed at start.
     pub fn staging_dir(&self) -> anyhow::Result<PathBuf> {
         let name = format!(".incoming-{}", ids::base32(&ids::random::<10>()?));
         Ok(self.settings.paused_dir.join(name))
     }
 
-    /// Call once the slot's VM is gone.
     fn release(&self, index: u32) {
         self.network.unregister(index);
         self.slots.release(index);
     }
 
-    /// A free slot. Stops a warm VM of a pool other than `keep` if no slot
-    /// is free.
     async fn take_slot(&self, keep: Option<&WarmKey>) -> Result<u32, ApiError> {
         if let Some(index) = self.slots.try_take() {
             return Ok(index);
@@ -644,7 +541,6 @@ impl Sandboxes {
         self.release(index);
     }
 
-    /// Resumes a warm VM's vCPUs. Stops it on error.
     async fn wake(&self, warm: WarmVm) -> anyhow::Result<Restored> {
         let WarmVm { vm, channel, .. } = warm;
         let started = Instant::now();
@@ -665,8 +561,6 @@ impl Sandboxes {
         })
     }
 
-    /// Restores warm VMs that pools miss and stops ones they no longer
-    /// need. Call every second; it returns at once.
     pub fn refill_warm(&self) {
         if !self.warm.enabled() || self.closing.load(Ordering::SeqCst) {
             return;
@@ -689,7 +583,6 @@ impl Sandboxes {
             });
         }
         for (template, build, min) in self.templates.min_warm() {
-            // A tenant's template warms with its tenant's egress policy.
             let tenant_policy = match crate::tenancy::split(&template).0 {
                 Some(tenant) => self
                     .db
@@ -745,7 +638,6 @@ impl Sandboxes {
         }
     }
 
-    /// Restores one warm VM. `None` if no slot is free.
     async fn make_warm(
         &self,
         key: &WarmKey,
@@ -785,7 +677,6 @@ impl Sandboxes {
         Ok(Some(warm))
     }
 
-    /// Warm memory in use, the budget, and each pool.
     pub fn warm_pools(&self) -> (u64, u64, Vec<PoolView>) {
         let (used, pools) = self.warm.view(net_name);
         (used, self.warm.budget_mib(), pools)
@@ -819,9 +710,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Counts a sandbox of `limits` against `tenant`'s quotas, and against
-    /// this host's memory if it starts `here`. Fails with `quota_exceeded`
-    /// or `no_capacity`.
     fn admit(
         &self,
         tenant: &str,
@@ -854,8 +742,6 @@ impl Sandboxes {
         })
     }
 
-    /// Counts a sandbox that starts on a worker against `tenant`'s quotas
-    /// until the returned value drops.
     pub fn reserve(
         &self,
         tenant: &str,
@@ -868,26 +754,19 @@ impl Sandboxes {
         Ok(Reservation(self.admit(tenant, quotas, &id, limits, false)?))
     }
 
-    /// Sandboxes this host can start now: free slots, and warm VMs, which
-    /// give up their slots when needed.
     pub fn free_slots(&self) -> usize {
         let warm: usize = self.warm_pools().2.iter().map(|p| p.ready).sum();
         self.slots.free_count().saturating_add(warm)
     }
 
-    /// Memory reserved by sandboxes on this host, and the most they may
-    /// reserve.
     pub fn memory_reserved(&self) -> (u64, u64) {
         (self.inner().reserved_mib(), self.settings.memory_limit_mib)
     }
 
-    /// `--max-sandboxes`.
     pub fn total_slots(&self) -> usize {
         self.slots.total() as usize
     }
 
-    /// The warm pool network (`open`, `restricted` or `closed`) a sandbox
-    /// of `tenant` with `egress` gets.
     pub fn network_mode(&self, tenant: &Tenant, egress: Option<&Policy>) -> &'static str {
         let policies: Vec<Policy> = tenant
             .egress
@@ -898,8 +777,6 @@ impl Sandboxes {
         net_name(&self.network.mode(&policies))
     }
 
-    /// What `tenant`'s running and starting sandboxes hold now, on this
-    /// host and on workers.
     pub fn usage(&self, tenant: &str) -> Usage {
         let mut usage = self.inner().usage(tenant);
         if let Ok(mirrors) = self.db.mirror_usage(tenant) {
@@ -908,7 +785,6 @@ impl Sandboxes {
         usage
     }
 
-    /// `saved` as stored, with its env sealed to the sandbox.
     fn stored(&self, id: &str, tenant: &str, saved: Saved) -> Result<String, ApiError> {
         seal_saved(self.secrets.sbox(), tenant, id, saved)
     }
@@ -918,7 +794,6 @@ impl Sandboxes {
         i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX)
     }
 
-    /// Creates a sandbox for `tenant`.
     pub async fn create(
         &self,
         tenant: Tenant,
@@ -969,7 +844,6 @@ impl Sandboxes {
         } = self.check_create(&tenant, &mut req)?;
         let protected = own_env.is_protected();
         let template = req.template.as_deref().unwrap_or(BASE_TEMPLATE);
-        // Held until the VM is restored, so the build's files stay in place.
         let (_, ready) = self.templates.ready(Some(&tenant.id), template)?;
         let asked = Instant::now();
         let (fetched, lazy) = match self.templates.ensure_startable(&ready).await? {
@@ -1003,7 +877,6 @@ impl Sandboxes {
         }
         let claiming = Instant::now();
         let attaches: Vec<_> = mounts.iter().map(|(attach, _)| attach.clone()).collect();
-        // A warm gVisor sandbox has started, and volumes are bound at start.
         let warm = if mounts.is_empty() || self.volumes.backend() == Backend::Firecracker {
             self.warm
                 .claim(&key, template, &ready, memory, Instant::now())
@@ -1137,7 +1010,6 @@ impl Sandboxes {
                         }
                         (restored, true)
                     }
-                    // A warm VM that died while waiting: start this one cold.
                     Err(error) => {
                         eprintln!(
                             "create {}: warm VM failed ({error:#}); restoring",
@@ -1292,7 +1164,6 @@ impl Sandboxes {
         );
         let started = match self.db.start_running(&sandbox.id, 1) {
             Ok(true) => Ok(()),
-            // Only a delete moves it on while it starts.
             Ok(false) => Err(ApiError::new(
                 Code::Conflict,
                 "sandbox was deleted while it started",
@@ -1323,7 +1194,6 @@ impl Sandboxes {
         if let Some(lost) = lost {
             let (this, id, origin) = (self.clone(), sandbox.id.clone(), origin.clone());
             tokio::spawn(async move {
-                // An error means the VM stopped first, as it should.
                 if let Ok(why) = lost.await {
                     let reason = "memory pages could not be fetched";
                     this.lose(&id, 1, &origin, &why, reason).await;
@@ -1333,7 +1203,6 @@ impl Sandboxes {
         Ok((sandbox, timings))
     }
 
-    /// Checks create request `req` of `tenant` and takes its egress policy.
     fn check_create(&self, tenant: &Tenant, req: &mut CreateSandbox) -> Result<Checked, ApiError> {
         let egress = req.egress.take().unwrap_or_else(Policy::allow_all);
         let volumes = self.volumes.resolve(&tenant.id, &req.volumes)?;
@@ -1371,8 +1240,6 @@ impl Sandboxes {
         })
     }
 
-    /// Adds persistent sandbox `sandbox` and its start record, within the
-    /// tenant's quota.
     fn insert_persistent(
         &self,
         tenant: &Tenant,
@@ -1385,11 +1252,6 @@ impl Sandboxes {
             .map_err(|r| refused(tenant, r))
     }
 
-    /// Admits persistent sandbox `req` without starting it: it is written
-    /// cold at generation 0 with its start record, so its first start, on
-    /// any host, claims generation 1. `spec` is the JSON of its template's
-    /// spec, and `build` a build of it, which a host without that build
-    /// makes again from `spec`.
     pub fn admit_first_start(
         &self,
         tenant: &Tenant,
@@ -1440,7 +1302,6 @@ impl Sandboxes {
         Ok((sandbox, start))
     }
 
-    /// What a persistent sandbox starts from again once it is cold.
     fn start_record(
         &self,
         sandbox: &db::Sandbox,
@@ -1473,8 +1334,6 @@ impl Sandboxes {
         })
     }
 
-    /// Fails running sandboxes whose VM process ended on its own, as when
-    /// the guest crashed. Call every second.
     pub fn reap_exited(&self) {
         if self.closing.load(Ordering::SeqCst) {
             return;
@@ -1500,12 +1359,8 @@ impl Sandboxes {
         }
     }
 
-    /// Fails a sandbox whose VM stopped without being asked to: its pager
-    /// could not fetch memory, or the VM exited. A persistent one becomes
-    /// cold. Does nothing once a VM newer than `generation` runs it.
     async fn lose(&self, id: &str, generation: i64, origin: &Origin, why: &str, reason: &str) {
         eprintln!("{id}: {why}; it was stopped");
-        // A pause or move may hold it for a while; it fails without memory.
         for _ in 0..600 {
             let taken = {
                 let mut inner = self.inner();
@@ -1557,7 +1412,6 @@ impl Sandboxes {
         self.db.get_sandbox(id)?.ok_or_else(ApiError::not_found)
     }
 
-    /// One tenant's sandboxes, or every tenant's.
     pub fn list(
         &self,
         tenant: Option<&str>,
@@ -1582,8 +1436,6 @@ impl Sandboxes {
         }
     }
 
-    /// Makes cold sandbox `id` start from `ready` from now on, in place of
-    /// the build its start record names, which could not be used here.
     fn adopt_root(
         &self,
         id: &str,
@@ -1599,7 +1451,6 @@ impl Sandboxes {
             .db
             .set_start_build(id, &start.build, &ready.id, now_ms())?
         {
-            // Another start of it adopted the same build first.
             let now = self.db.get_start_record(id)?;
             if now.is_some_and(|now| now.build == ready.id) {
                 start.build = ready.id.clone();
@@ -1647,8 +1498,6 @@ impl Sandboxes {
         );
     }
 
-    /// Works from any state except `starting`, unless the sandbox is
-    /// persistent: then a start in progress fails.
     pub async fn delete(&self, id: &str, origin: &Origin) -> Result<(), ApiError> {
         let sandbox = self.get(id)?;
         if let Some(lock) = self.record_lock(id) {
@@ -1699,9 +1548,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Stops or forgets the VM and records `final_state`. Hold the
-    /// sandbox's lock. Returns its tenant, or `None` if it was not running
-    /// or paused.
     async fn remove(&self, id: &str, final_state: &str) -> Option<String> {
         let mut record = self.inner().records.remove(id)?;
         self.settle(id, &mut record, now_ms());
@@ -1716,7 +1562,6 @@ impl Sandboxes {
         Some(record.tenant)
     }
 
-    /// Records that the VM of `generation` ended: `final_state`, or cold.
     fn record_end(&self, id: &str, generation: i64, final_state: &str) {
         let recorded = if final_state == state::COLD {
             self.db.set_cold(id, generation).map(drop)
@@ -1741,7 +1586,6 @@ impl Sandboxes {
         }
         drop(channel);
         vm.stop().await;
-        // Only reuse the index once its jail and network are gone.
         self.release(index);
         if final_state == state::COLD {
             remove_dir(&self.paused_dir(id));
@@ -1749,9 +1593,6 @@ impl Sandboxes {
         self.record_end(id, generation, final_state);
     }
 
-    /// The guest connection and environment for one call. Resumes a paused
-    /// sandbox, or starts a cold one, first. Keep `busy` until the call is
-    /// done.
     pub async fn open(&self, id: &str, origin: &Origin) -> Result<Opened, ApiError> {
         loop {
             let found = {
@@ -1781,8 +1622,6 @@ impl Sandboxes {
                 self.wake_cold(id, origin).await?;
                 continue;
             };
-            // In its own task: a client that disconnects must not stop a
-            // resume halfway.
             let this = self.clone();
             let id = id.to_owned();
             let origin = origin.clone();
@@ -1795,8 +1634,6 @@ impl Sandboxes {
         }
     }
 
-    /// The lock of a sandbox that runs or is paused. Starts it first if it
-    /// is cold.
     async fn waking_lock(
         &self,
         id: &str,
@@ -1809,8 +1646,6 @@ impl Sandboxes {
         self.record_lock(id).ok_or_else(|| self.not_running(id))
     }
 
-    /// Starts cold sandbox `id`, or waits for the start in progress. Fails
-    /// like a call to a sandbox that does not run if it is not cold.
     async fn wake_cold(&self, id: &str, origin: &Origin) -> Result<(), ApiError> {
         let sandbox = self.get(id)?;
         let cold = sandbox.state == state::COLD || sandbox.state == state::STARTING;
@@ -1829,15 +1664,10 @@ impl Sandboxes {
         self.start_cold_gated(id, origin, None).await
     }
 
-    /// Held while cold sandbox `id` is being started, here or elsewhere.
     pub fn waking_gate(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(self.inner().waking.entry(id.to_owned()).or_default())
     }
 
-    /// Starts cold sandbox `id` here, or waits for the start in progress.
-    /// `fleet` is when the primary's call for it began: it then does not
-    /// wait for a build, and all of it ends within `COLD_START_CLAIM` of
-    /// then, inside the primary's claim.
     pub async fn start_cold_gated(
         &self,
         id: &str,
@@ -1845,8 +1675,6 @@ impl Sandboxes {
         fleet: Option<Instant>,
     ) -> Result<(), ApiError> {
         let gate = self.waking_gate(id);
-        // In its own task: a client that disconnects must not stop a start
-        // halfway.
         let this = self.clone();
         let (id, origin) = (id.to_owned(), origin.clone());
         tokio::spawn(async move {
@@ -1870,8 +1698,6 @@ impl Sandboxes {
         .map_err(|error| ApiError::internal(format!("task failed: {error}")))?
     }
 
-    /// Boots a new VM for cold sandbox `id` from its start record. Hold its
-    /// waking lock.
     async fn start_cold(
         &self,
         id: &str,
@@ -1945,7 +1771,6 @@ impl Sandboxes {
             Ok(booted) => booted,
             Err(error) => {
                 eprintln!("cold start {id}: {}", error.message);
-                // A VM cut off by the timeout was killed when dropped.
                 if let Some(index) = slot {
                     self.node.remove_failed(&ids::host_name(id), index).await;
                     self.release(index);
@@ -1984,7 +1809,6 @@ impl Sandboxes {
         };
         let disk_bytes = disk_bytes(&live.vm);
         let lock: Arc<tokio::sync::Mutex<()>> = Arc::default();
-        // Held until the claim is ended, so a delete waits for it.
         let changing = Arc::clone(&lock).lock_owned().await;
         self.inner().records.insert(
             id.to_owned(),
@@ -2011,8 +1835,6 @@ impl Sandboxes {
                 protected,
             },
         );
-        // `fence_all` sets the flag before it lists records, so it either
-        // finds this one or the check below sees the flag.
         let finished = if self.closing.load(Ordering::SeqCst) {
             Err(Self::shutting_down())
         } else if let Err(error) = self.check_fenced() {
@@ -2092,9 +1914,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Restores `start`'s build as its sandbox, with new secret
-    /// placeholders. Sets `slot` once it takes one. Warm VMs are not used:
-    /// their jail and network are named after other IDs.
     async fn boot_cold(
         &self,
         start: &db::StartRecord,
@@ -2191,7 +2010,6 @@ impl Sandboxes {
         })
     }
 
-    /// Pauses a running sandbox. Does nothing if it is paused.
     pub async fn pause(&self, id: &str, origin: &Origin) -> Result<db::Sandbox, ApiError> {
         let lock = self.record_lock(id).ok_or_else(|| self.not_running(id))?;
         {
@@ -2201,8 +2019,6 @@ impl Sandboxes {
         self.get(id)
     }
 
-    /// Resumes a paused sandbox, or starts a cold one. Does nothing if it
-    /// runs.
     pub async fn resume(&self, id: &str, origin: &Origin) -> Result<db::Sandbox, ApiError> {
         loop {
             let lock = self.waking_lock(id, origin).await?;
@@ -2210,15 +2026,12 @@ impl Sandboxes {
                 let _changing = lock.lock().await;
                 self.resume_locked(id, origin, "api").await?;
             }
-            // A paused sandbox that became cold instead is started.
             if self.record_lock(id).is_some() {
                 return self.get(id);
             }
         }
     }
 
-    /// Hold the sandbox's lock. For `Idle`, does nothing once a call has
-    /// started.
     async fn pause_locked(
         &self,
         id: &str,
@@ -2242,15 +2055,12 @@ impl Sandboxes {
             let mut inner = self.inner();
             let stored = inner.snapshot_bytes(&tenant);
             let record = inner.records.get_mut(id).ok_or_else(not_running)?;
-            // Checked in the same critical section that takes the VM, so
-            // `open` cannot start a call in between.
             if only_if_idle && !is_idle(record) {
                 return Ok(());
             }
             if why == PauseReason::Pressure && record.busy > 0 {
                 return Ok(());
             }
-            // Its memory snapshot is at most its memory size.
             let asked = u64::from(record.limits.memory_mib) * (1 << 20) + record.disk_bytes;
             if let VmState::Running(_) = record.vm
                 && why != PauseReason::Migrate
@@ -2263,11 +2073,9 @@ impl Sandboxes {
                 }
                 if !record.persistent {
                     eprintln!("{id} is idle but stays running: {}", error.message);
-                    // Try again after another idle period.
                     record.last_active = Instant::now();
                     return Ok(());
                 }
-                // A persistent sandbox does not run on unsaved; it stops.
                 eprintln!("{id} is idle but cannot be saved: {}", error.message);
                 let mut record = inner.records.remove(id).ok_or_else(not_running)?;
                 self.settle(id, &mut record, now_ms());
@@ -2304,7 +2112,6 @@ impl Sandboxes {
         let begin = Instant::now();
         let dir = self.paused_dir(id);
         remove_dir(&dir);
-        // Written now, the data survives a delete while paused.
         if live.volumes {
             flush(&live.channel).await;
         }
@@ -2318,7 +2125,6 @@ impl Sandboxes {
                     .get(id)
                     .map_or((0, false), |r| (r.generation, r.persistent));
                 if persistent {
-                    // Its VM is stopped rather than left running unsaved.
                     if let Some(mut record) = self.inner().records.remove(id) {
                         self.settle(id, &mut record, now_ms());
                     }
@@ -2338,7 +2144,6 @@ impl Sandboxes {
                     );
                 } else if let Some(record) = self.inner().records.get_mut(id) {
                     record.vm = VmState::Running(live);
-                    // Wait another idle period before trying again.
                     record.last_active = Instant::now();
                 }
                 return Err(ApiError::internal(format!(
@@ -2408,8 +2213,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// True if paused persistent sandbox `id` runs a guest that this host
-    /// no longer accepts.
     fn guest_too_old(&self, id: &str) -> bool {
         self.db
             .get_start_record(id)
@@ -2419,8 +2222,6 @@ impl Sandboxes {
             .is_some_and(|build| crate::templates::guest_too_old(&build))
     }
 
-    /// Drops paused persistent sandbox `id`'s snapshot; the next call
-    /// starts it from its start record. Hold its lock.
     fn paused_to_cold(
         &self,
         id: &str,
@@ -2439,9 +2240,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Hold the sandbox's lock. `reason` is `api`, `wake` when a call to a
-    /// paused sandbox resumes it, or `migrate` on a move's target, where a
-    /// failure leaves the row to the caller and records no event.
     async fn resume_locked(
         &self,
         id: &str,
@@ -2483,12 +2281,9 @@ impl Sandboxes {
         if persistent {
             self.check_fenced()?;
         }
-        // Started again from its start record instead, with a build this
-        // host accepts.
         if persistent && reason != "migrate" && self.guest_too_old(id) {
             return self.paused_to_cold(id, generation, origin, &tenant, "guest_too_old");
         }
-        // Read again: quotas and egress may have changed while it slept.
         let row = self.db.get_tenant(&tenant)?;
         let quotas = row.as_ref().map(|t| t.quotas).unwrap_or_default();
         quotas.admit_egress(self.meter.month_egress(&tenant, now_ms())?)?;
@@ -2500,8 +2295,6 @@ impl Sandboxes {
             .collect();
         let begin = Instant::now();
         let index = self.take_slot(None).await?;
-        // If the server dies while the VM runs, the next start must not
-        // resume the old snapshot: it treats running sandboxes as lost.
         if let Err(error) = self.db.set_state(id, generation, state::RUNNING, now_ms()) {
             self.slots.release(index);
             return Err(error.into());
@@ -2577,8 +2370,6 @@ impl Sandboxes {
                 )));
             }
         };
-        // As in `start_cold`: a fence that began during the restore either
-        // killed this VM's cgroup or is seen here.
         if persistent && let Err(error) = self.check_fenced() {
             restored.vm.stop().await;
             self.node.remove_failed(&name, index).await;
@@ -2637,7 +2428,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Pauses running sandboxes that were idle for their `idle_pause_s`.
     pub fn pause_idle(&self) {
         if self.closing.load(Ordering::SeqCst) {
             return;
@@ -2664,7 +2454,6 @@ impl Sandboxes {
         }
     }
 
-    /// Publishes a port, or replaces its access and token.
     pub fn publish(
         &self,
         id: &str,
@@ -2732,18 +2521,14 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// The generation of the VM this host runs or holds paused for `id`.
     pub fn generation(&self, id: &str) -> Option<i64> {
         self.inner().records.get(id).map(|record| record.generation)
     }
 
-    /// The access of a published port, for the preview proxy.
     pub fn published(&self, id: &str, port: u16) -> Option<Published> {
         self.inner().records.get(id)?.ports.get(&port).cloned()
     }
 
-    /// Changes a running or paused sandbox. A paused one is saved again,
-    /// and a persistent one's start record gets its ports.
     fn with_record<T>(&self, id: &str, f: impl FnOnce(&mut Record) -> T) -> Result<T, ApiError> {
         let (result, saved, ports) = {
             let mut inner = self.inner();
@@ -2773,8 +2558,6 @@ impl Sandboxes {
         Ok(result)
     }
 
-    /// Starts a command. Dropping the stream kills it. The log stores
-    /// `exec.finished` once dropped; show it what the stream sends.
     pub async fn exec(
         &self,
         id: &str,
@@ -2829,8 +2612,6 @@ impl Sandboxes {
         Ok((events, busy, log))
     }
 
-    /// Deletes running sandboxes past their `expires_at` and paused ones
-    /// past their retention. Persistent sandboxes do not expire.
     pub fn expire(&self) {
         let now = now_ms();
         let due: Vec<(String, Arc<tokio::sync::Mutex<()>>, &'static str)> = self
@@ -2872,8 +2653,6 @@ impl Sandboxes {
         }
     }
 
-    /// Loads paused sandboxes saved by an earlier run, and removes snapshot
-    /// files nothing owns. Call once at start.
     pub fn load_paused(&self) -> anyhow::Result<usize> {
         let mut loaded = HashSet::new();
         let mut kept = HashSet::new();
@@ -2891,8 +2670,6 @@ impl Sandboxes {
             let saved = match found {
                 Paused::Resumable(saved) => saved,
                 Paused::Unreadable => {
-                    // Probably the wrong secrets key: a start with the right
-                    // one must still find the sandbox as it was.
                     eprintln!("{}: cannot read its env; leaving it paused", sandbox.id);
                     kept.insert(sandbox.id);
                     continue;
@@ -2983,8 +2760,6 @@ impl Sandboxes {
         })
     }
 
-    /// Pauses a sandbox if it runs and marks it as moving, so nothing
-    /// resumes, pauses or deletes it until `forget` or `abort_move`.
     pub async fn export(&self, id: &str) -> Result<Export, ApiError> {
         let lock = self.record_lock(id).ok_or_else(|| self.not_running(id))?;
         let _changing = lock.lock().await;
@@ -3033,9 +2808,6 @@ impl Sandboxes {
         })
     }
 
-    /// Makes a sandbox copied from another host one of this host's, from
-    /// the snapshot files in `staged`. Resumes it if `run`. On failure,
-    /// leaves nothing behind.
     pub async fn adopt(
         &self,
         sandbox: db::Sandbox,
@@ -3103,8 +2875,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Drops a sandbox that now runs on `node`, without events: its VM,
-    /// its files, the volumes that went with it, and its claim on the row.
     pub async fn forget(&self, id: &str, node: &str) -> Result<(), ApiError> {
         if let Some(lock) = self.record_lock(id) {
             let _changing = lock.lock().await;
@@ -3129,8 +2899,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Whether this host is fenced: then starts and resumes of persistent
-    /// sandboxes fail.
     pub fn set_fenced(&self, fenced: bool) {
         self.fenced.store(fenced, Ordering::SeqCst);
     }
@@ -3139,14 +2907,9 @@ impl Sandboxes {
         self.fenced.load(Ordering::SeqCst)
     }
 
-    /// Destroys this host's copy of persistent sandbox `id`: kills every
-    /// process of its VM, checks that none is left and drops its record
-    /// and snapshot. Returns its record's tenant and generation, if it had
-    /// one, and whether the VM is known to be gone.
     async fn destroy_copy(&self, id: &str) -> (Option<(String, i64)>, bool) {
         let gone = self.node.kill(&ids::host_name(id)).await;
         let lock = self.record_lock(id);
-        // A pause or start in progress fails without its VM.
         let _changing = match &lock {
             Some(lock) => tokio::time::timeout(Duration::from_secs(2), lock.lock())
                 .await
@@ -3174,10 +2937,6 @@ impl Sandboxes {
         (held, gone)
     }
 
-    /// Stops every persistent sandbox here and makes it cold, because
-    /// this host may no longer run them: `reason` is `self_fenced` or
-    /// `lease_lost`. Starts and resumes of them fail until `set_fenced`
-    /// turns this off. Returns how many were stopped.
     pub async fn fence_all(&self, reason: &str) -> usize {
         self.set_fenced(true);
         let ids: Vec<String> = self
@@ -3217,8 +2976,6 @@ impl Sandboxes {
         stopped
     }
 
-    /// Destroys this host's copy of persistent sandbox `id`, which the
-    /// primary runs at a newer generation or not at all.
     pub async fn drop_stale(&self, id: &str) -> Result<(), ApiError> {
         let sandbox = self.db.get_sandbox(id)?;
         let (held, gone) = self.destroy_copy(id).await;
@@ -3242,14 +2999,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Stops persistent sandbox `id` of `generation` here and makes it cold,
-    /// so another host can start it: a drain. Its volumes are flushed
-    /// first; its memory and files outside volumes are lost, as in any cold
-    /// start. Returns whether it was running. A sandbox already cold here is
-    /// not an error, so the primary can ask again after a lost reply.
-    ///
-    /// The work runs in its own task: the record is gone before the VM is,
-    /// so a caller that stops waiting must not stop it halfway.
     pub async fn evict(
         &self,
         id: &str,
@@ -3271,8 +3020,6 @@ impl Sandboxes {
             return match leftover(self.db.get_sandbox(id)?.as_ref(), generation) {
                 Leftover::Cold => Ok(false),
                 Leftover::Gone => Err(self.not_running(id)),
-                // An earlier evict ended between dropping the record and
-                // making the row cold: finish it.
                 Leftover::Orphan { was_running } => {
                     let tenant = self
                         .db
@@ -3335,8 +3082,6 @@ impl Sandboxes {
         Ok(was_running)
     }
 
-    /// Kills what is left of `id` and makes it cold. If its cgroup cannot
-    /// be emptied, the row stays as it was, so the next evict tries again.
     async fn finish_evict(
         &self,
         id: &str,
@@ -3365,8 +3110,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Ends a move that failed: the sandbox stays here, and runs again if
-    /// it ran before.
     pub async fn abort_move(&self, id: &str) -> Result<(), ApiError> {
         let lock = self.record_lock(id).ok_or_else(|| self.not_running(id))?;
         let _changing = lock.lock().await;
@@ -3382,10 +3125,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// Stops every running VM; paused sandboxes stay paused. Running
-    /// persistent sandboxes are paused first, for up to
-    /// `shutdown_pause_s`; ones not paused by then become cold. New creates
-    /// and resumes fail from now on.
     pub async fn stop_all(&self) {
         self.closing.store(true, Ordering::SeqCst);
         for vm in self.warm.close() {
@@ -3434,7 +3173,6 @@ impl Sandboxes {
                     self.stop(&id, generation, *live, state::COLD).await;
                     self.cold_event(&Origin::system(), &tenant, &id, "shutdown");
                 }
-                // A pause cut short: its VM is gone with it.
                 Some(Record {
                     vm: VmState::Changing,
                     tenant,
@@ -3493,13 +3231,10 @@ fn saved(record: &Record, remaining_ms: i64) -> Saved {
     }
 }
 
-/// Bytes the sandbox's writable disk takes.
 fn disk_bytes(vm: &Vm) -> u64 {
     vm.disk().as_deref().map_or(0, stored_bytes)
 }
 
-/// Bytes a file, or a directory's files, take on disk. Sparse holes do not
-/// count. Missing is 0. Follows links: gVisor's layer is a `/proc` fd link.
 fn stored_bytes(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = std::fs::metadata(path) else {
@@ -3517,7 +3252,6 @@ fn stored_bytes(path: &Path) -> u64 {
     }
 }
 
-/// `saved` as stored, with its env and its services sealed to the sandbox.
 fn seal_saved(
     sbox: &SecretBox,
     tenant: &str,
@@ -3535,8 +3269,6 @@ fn seal_saved(
     Ok(to_json(&saved))
 }
 
-/// Reads a stored `Saved`. Ones stored by earlier versions are brought to
-/// this format at start, by `reseal`.
 fn open_saved(sbox: &SecretBox, tenant: &str, id: &str, json: &str) -> Option<Saved> {
     let mut saved: Saved = serde_json::from_str(json).ok()?;
     let sealed = B64.decode(saved.sealed.take()?).ok()?;
@@ -3548,13 +3280,10 @@ fn open_saved(sbox: &SecretBox, tenant: &str, id: &str, json: &str) -> Option<Sa
 
 enum Paused {
     Resumable(Saved),
-    /// Its saved state or snapshot files are gone.
     Lost,
-    /// Its saved state is there but cannot be opened with this key.
     Unreadable,
 }
 
-/// What a start can do with a sandbox an earlier run paused.
 fn find_paused(
     sbox: &SecretBox,
     tenant: &str,
@@ -3583,8 +3312,6 @@ fn remove_unowned_dirs(paused_dir: &Path, keep: &HashSet<String>) {
     }
 }
 
-/// A `Saved` sent by another host, in plain, and as this host stores it:
-/// sealed under its own key.
 fn rewrap(
     sbox: &SecretBox,
     tenant: &str,
@@ -3600,8 +3327,6 @@ fn rewrap(
     Ok((saved, stored))
 }
 
-/// For a `Saved` from an earlier version: whether any env value may be the
-/// caller's own. Template env counts too, as it cannot be told apart.
 fn guess_protected(saved: &Saved) -> bool {
     saved.services.iter().any(|s| !s.env.is_empty())
         || saved.env.iter().any(|(name, value)| {
@@ -3626,8 +3351,6 @@ fn remove_dir(dir: &std::path::Path) {
     }
 }
 
-/// Asks the guest to write cached volume data to disk. A VM that is killed
-/// loses what it has not written.
 async fn flush(channel: &Channel) {
     match tokio::time::timeout(Duration::from_secs(10), guest::exec(channel, "sync")).await {
         Ok(Ok(_)) => {}
@@ -3647,15 +3370,10 @@ fn round(ms: f64) -> f64 {
     (ms * 10.0).round() / 10.0
 }
 
-/// What a drain finds for a sandbox that has no record here.
 #[derive(Debug, PartialEq, Eq)]
 enum Leftover {
-    /// Already cold at that generation: an earlier evict finished.
     Cold,
-    /// Still running or paused at that generation, so an earlier evict
-    /// stopped after dropping the record.
     Orphan { was_running: bool },
-    /// Anything else: not this host's to evict.
     Gone,
 }
 
@@ -3672,7 +3390,6 @@ fn leftover(row: Option<&db::Sandbox>, generation: i64) -> Leftover {
     }
 }
 
-/// Runs `work` in its own task, so it ends even if the caller is dropped.
 async fn detached<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -3719,8 +3436,6 @@ mod tests {
 
     #[test]
     fn an_evict_that_stopped_halfway_is_finished_by_the_next() {
-        // The record is gone but the row was not made cold: a cancelled
-        // evict, or one whose cgroup kill failed. Asking again finishes it.
         assert_eq!(
             leftover(Some(&row(state::RUNNING, 4, true)), 4),
             Leftover::Orphan { was_running: true }
@@ -3733,8 +3448,6 @@ mod tests {
             leftover(Some(&row(state::COLD, 4, true)), 4),
             Leftover::Cold
         );
-        // Another generation, an ephemeral sandbox, a start in progress or
-        // no row at all are not this evict's to touch.
         assert_eq!(
             leftover(Some(&row(state::RUNNING, 5, true)), 4),
             Leftover::Gone
@@ -3814,7 +3527,6 @@ mod tests {
         assert_eq!(opened.protected, Some(true));
         assert!(open_saved(&sbox, "t", "sbx_b", &stored).is_none());
         assert!(open_saved(&sbox, "u", "sbx_a", &stored).is_none());
-        // Only the sealed form is read from storage.
         assert!(open_saved(&sbox, "t", "sbx_a", &to_json(&saved)).is_none());
     }
 
@@ -3878,7 +3590,6 @@ mod tests {
         assert!(!kept.contains(CANARY));
         assert!(open_saved(&destination, "t", "sbx_a", &kept).is_some());
         assert!(open_saved(&source, "t", "sbx_a", &kept).is_none());
-        // A sealed state is of no use to another host.
         assert!(rewrap(&destination, "t", "sbx_a", &stored).is_err());
     }
 
@@ -3929,7 +3640,6 @@ mod tests {
             last_cold_start_at: None,
             first_start: false,
         };
-        // Create: the start record.
         let own = SandboxEnv {
             env: sample().env,
             services: sample().services,
@@ -3954,13 +3664,11 @@ mod tests {
         db.insert_persistent(&row("sbx_a"), &start, None)
             .unwrap()
             .unwrap();
-        // Pause, then cold and started again: a new generation pauses.
         let saved = seal_saved(&sbox, "t", "sbx_a", sample()).unwrap();
         db.set_paused("sbx_a", 1, 2, &saved).unwrap();
         db.set_cold("sbx_a", 1).unwrap();
         let opened = db.get_start_record("sbx_a").unwrap().unwrap();
         assert_eq!(sbox.open_sandbox_env("t", "sbx_a", &opened.env), Some(own));
-        // A fork pauses under its own ID.
         db.insert_sandbox(&db::Sandbox {
             persistent: false,
             ..row("sbx_b")

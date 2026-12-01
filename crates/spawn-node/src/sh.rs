@@ -4,7 +4,6 @@ use anyhow::{Context, Result, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-/// Runs a host tool and returns its stdout. Fails with its stderr.
 pub async fn run(program: &str, args: &[&str]) -> Result<String> {
     run_with_input(program, args, None).await
 }

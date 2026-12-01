@@ -1,15 +1,11 @@
 #!/usr/bin/env bash
-# Builds the Spawnbox guest kernel (an uncompressed vmlinux for Firecracker).
-# Needs Linux with: build-essential bc bison flex libelf-dev libssl-dev.
 set -euo pipefail
 
 KERNEL_VERSION="6.18.60"
 KERNEL_SHA256="3c2f44ef6acc021a7ad444d9a2e6ec1ef488ff09368793d0004a6080f69d621e"
-# Firecracker's tested guest config for this kernel line, pinned by release tag.
 BASE_CONFIG_URL="https://raw.githubusercontent.com/firecracker-microvm/firecracker/v1.17.0/resources/guest_configs/microvm-kernel-ci-x86_64-6.18.config"
 BASE_CONFIG_SHA256="ba22401a0c7292a4c024ebcd10a562d4a1f1bfd2faed671406d3b159c0cf5215"
 
-# Options Spawnbox relies on. The build fails if any is missing.
 REQUIRED=(
   VIRTIO_NET VIRTIO_BLK VIRTIO_VSOCKETS EXT4_FS TMPFS DEVTMPFS OVERLAY_FS
   CGROUPS MEMCG CGROUP_PIDS NAMESPACES USER_NS NET_NS PID_NS
