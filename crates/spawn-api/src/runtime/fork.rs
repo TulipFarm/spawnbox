@@ -420,9 +420,10 @@ impl Sandboxes {
                     .await
                     .map_err(|e| anyhow::anyhow!("{}", e.message))?
             };
+            let attaches: Vec<_> = mounts.iter().map(|(attach, _)| attach.clone()).collect();
             let restored = self
                 .node
-                .restore(build, &name, index, mode, &mounts)
+                .restore(build, &name, index, mode, &attaches)
                 .await?;
             let fixups = async {
                 restored.vm.set_rates(send, receive).await?;
