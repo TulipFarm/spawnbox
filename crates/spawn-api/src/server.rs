@@ -1867,6 +1867,7 @@ async fn git_clone(
         user: req.user,
         timeout_s: req.timeout_s,
         stdin: None,
+        no_new_privs: false,
     };
     let (events, busy, log) = app.sandboxes.exec(&id, exec, &origin).await?;
     let result = collect(events, log).await?;

@@ -27,7 +27,7 @@ struct Source {
     env: BTreeMap<String, String>,
     egress: Policy,
     secrets: Vec<Attached>,
-    volumes: Vec<db::AttachedVolume>,
+    volumes: Vec<db::VolumeRef>,
     limits: Limits,
     idle_pause_s: u64,
     expires_at: i64,
