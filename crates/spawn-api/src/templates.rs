@@ -1910,6 +1910,12 @@ fn limits(resources: &Resources) -> Limits {
             .and_then(|v| u8::try_from(v).ok())
             .unwrap_or(1),
         memory_mib: resources.memory_mib.unwrap_or(256),
+        disk_io: spawn_node::io::DiskIoLimits {
+            read_mbps: resources.disk_read_mbps,
+            write_mbps: resources.disk_write_mbps,
+            read_iops: resources.disk_read_iops,
+            write_iops: resources.disk_write_iops,
+        },
     }
 }
 

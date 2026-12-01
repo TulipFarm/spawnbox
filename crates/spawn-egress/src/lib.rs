@@ -1,3 +1,4 @@
+pub mod intercept;
 pub mod policy;
 pub mod secrets;
 pub mod sniff;

@@ -6,6 +6,7 @@
 __pycache__/
 /docs/*
 !/docs/adr/
+!/docs/*.md
 .terraform/
 .terraform.lock.hcl
 *.tfstate

@@ -32,6 +32,11 @@ service Files {
   rpc Write(stream WriteChunk) returns (FileInfo);
   rpc List(PathRequest) returns (ListResponse);
   rpc Remove(RemoveRequest) returns (RemoveResponse);
+  // Streams a zstd-compressed tar archive of a file or directory.
+  rpc ReadArchive(PathRequest) returns (stream ArchiveChunk);
+  // Unpacks a zstd-compressed tar archive into the destination directory
+  // once `commit` arrives.
+  rpc WriteArchive(stream ArchiveWriteChunk) returns (ArchiveSummary);
 }
 
 // Interactive terminals.
@@ -215,6 +220,24 @@ message RemoveRequest {
 }
 
 message RemoveResponse {}
+
+message ArchiveChunk {
+  bytes data = 1;
+}
+
+message ArchiveWriteChunk {
+  oneof chunk {
+    WriteHeader header = 1;
+    bytes data = 2;
+    bool commit = 3;
+  }
+}
+
+message ArchiveSummary {
+  string path = 1;
+  uint64 entries = 2;
+  uint64 bytes = 3;
+}
 
 message SealRequest {}
 

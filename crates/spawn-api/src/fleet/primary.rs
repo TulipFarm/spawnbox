@@ -1159,6 +1159,7 @@ async fn first_start(
                 let limits = Limits {
                     vcpus: c.vcpus,
                     memory_mib: c.memory_mib,
+                    disk_io: Default::default(),
                 };
                 (node.clone(), limits, c.backend.clone())
             })

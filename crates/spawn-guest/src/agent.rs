@@ -13,12 +13,13 @@ use spawn_proto::guest::v1::services_client::ServicesClient;
 use spawn_proto::guest::v1::services_server::{Services, ServicesServer};
 use spawn_proto::guest::v1::volumes_server::{Volumes, VolumesServer};
 use spawn_proto::guest::v1::{
-    ApplyRequest, ApplyResponse, ExecEvent, ExecRequest, FileInfo, HelloRequest, HelloResponse,
-    ListResponse, MountRequest, MountResponse, PathRequest, PortInput, PortOutput, PtyInput,
-    PtyOutput, ReadChunk, RemoveRequest, RemoveResponse, SealRequest, SealResponse, ServiceEvent,
-    ServiceLogChunk, ServiceLogsRequest, ServiceRestartRequest, ServiceRestartResponse,
-    ServicesListRequest, ServicesListResponse, ServicesStartRequest, ServicesStartResponse,
-    ServicesWatchRequest, UnpackEvent, UnpackRequest, WriteChunk, port_input, pty_input,
+    ApplyRequest, ApplyResponse, ArchiveChunk, ArchiveSummary, ArchiveWriteChunk, ExecEvent,
+    ExecRequest, FileInfo, HelloRequest, HelloResponse, ListResponse, MountRequest, MountResponse,
+    PathRequest, PortInput, PortOutput, PtyInput, PtyOutput, ReadChunk, RemoveRequest,
+    RemoveResponse, SealRequest, SealResponse, ServiceEvent, ServiceLogChunk, ServiceLogsRequest,
+    ServiceRestartRequest, ServiceRestartResponse, ServicesListRequest, ServicesListResponse,
+    ServicesStartRequest, ServicesStartResponse, ServicesWatchRequest, UnpackEvent, UnpackRequest,
+    WriteChunk, port_input, pty_input,
 };
 use spawn_proto::{GUEST_TCP_PORT, GUEST_VSOCK_PORT, PROTOCOL_VERSION};
 use tokio::net::TcpListener;
@@ -29,7 +30,7 @@ use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{exec, files, identity, ports, pty, unpack, volumes};
+use crate::{archive, exec, files, identity, ports, pty, unpack, volumes};
 
 pub fn run() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -149,10 +150,12 @@ impl Process for Agent {
 }
 
 type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadChunk, Status>> + Send>>;
+type ArchiveStream = Pin<Box<dyn Stream<Item = Result<ArchiveChunk, Status>> + Send>>;
 
 #[tonic::async_trait]
 impl Files for Agent {
     type ReadStream = ReadStream;
+    type ReadArchiveStream = ArchiveStream;
 
     async fn stat(&self, req: Request<PathRequest>) -> Result<Response<FileInfo>, Status> {
         let req = req.into_inner();
@@ -186,6 +189,27 @@ impl Files for Agent {
         let req = req.into_inner();
         files::remove(&req.path, &req.user, req.recursive).await?;
         Ok(Response::new(RemoveResponse {}))
+    }
+
+    async fn read_archive(
+        &self,
+        req: Request<PathRequest>,
+    ) -> Result<Response<ArchiveStream>, Status> {
+        let req = req.into_inner();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            archive::grpc::read(&req.path, &req.user, tx).await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn write_archive(
+        &self,
+        req: Request<Streaming<ArchiveWriteChunk>>,
+    ) -> Result<Response<ArchiveSummary>, Status> {
+        archive::grpc::write(req.into_inner())
+            .await
+            .map(Response::new)
     }
 }
 

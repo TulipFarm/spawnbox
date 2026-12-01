@@ -1,0 +1,28 @@
+{
+  "name": "browser-computer-use",
+  "base": "node:26-bookworm-slim",
+  "setup": [
+    "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb x11vnc novnc websockify fluxbox xdotool scrot dbus-x11 fonts-liberation && rm -rf /var/lib/apt/lists/*",
+    "npm install -g --no-fund --no-audit playwright@1.52.0",
+    "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright playwright install --with-deps chromium && chmod -R a+rX /opt/ms-playwright && rm -rf /var/lib/apt/lists/*",
+    "printf '#!/bin/sh\\nset -eu\\nXvfb :99 -screen 0 ${SCREEN_WIDTH:-1280}x${SCREEN_HEIGHT:-800}x24 &\\nsleep 1\\nfluxbox &\\nx11vnc -display :99 -nopw -forever -shared -rfbport 5900 &\\nwebsockify --web=/usr/share/novnc 6080 localhost:5900 &\\nexec sleep infinity\\n' > /usr/local/bin/start-desktop && chmod +x /usr/local/bin/start-desktop"
+  ],
+  "warmup": [
+    "playwright --version",
+    "command -v Xvfb x11vnc websockify xdotool scrot"
+  ],
+  "env": {
+    "DISPLAY": ":99",
+    "NODE_PATH": "/usr/local/lib/node_modules",
+    "PLAYWRIGHT_BROWSERS_PATH": "/opt/ms-playwright",
+    "SCREEN_WIDTH": "1280",
+    "SCREEN_HEIGHT": "800"
+  },
+  "resources": {
+    "vcpus": 2,
+    "memory_mib": 4096,
+    "disk_gib": 20,
+    "disk_read_mbps": 250,
+    "disk_write_mbps": 150
+  }
+}
