@@ -1,5 +1,5 @@
 {
-  "name": "@spawnbox/sdk",
+  "name": "@tulipfarm/spawnbox",
   "version": "0.1.0",
   "description": "Official TypeScript SDK for the self-hosted Spawnbox microVM sandbox runtime",
   "license": "Apache-2.0",
