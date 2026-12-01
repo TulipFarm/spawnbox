@@ -2650,10 +2650,11 @@ async fn read_archive(
         .await
         .map_err(guest_error)?
         .into_inner();
-    let first = match stream.message().await.map_err(guest_error)? {
-        Some(ArchiveChunk { data }) => Some(Bytes::from(data)),
-        None => None,
-    };
+    let first = stream
+        .message()
+        .await
+        .map_err(guest_error)?
+        .map(|ArchiveChunk { data }| Bytes::from(data));
     let head = futures_util::stream::iter(first.into_iter().map(Ok::<Bytes, io::Error>));
     let tail = stream.map(move |item| match (&busy, item) {
         (_, Ok(ArchiveChunk { data })) => Ok(Bytes::from(data)),
