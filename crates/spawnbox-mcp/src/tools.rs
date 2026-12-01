@@ -16,8 +16,13 @@ pub fn definitions() -> Value {
                 "properties": {
                     "template": { "type": "string", "description": "Template name to boot from." },
                     "timeout_s": { "type": "integer", "description": "Optional sandbox timeout in seconds." },
+                    "idle_pause_s": { "type": "integer", "description": "Idle seconds before auto-pausing." },
+                    "persistent": { "type": "boolean", "description": "Keep sandbox across restarts and idle pauses." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "labels": { "type": "object", "additionalProperties": { "type": "string" } },
                     "secrets": { "type": "array", "items": { "type": "string" } },
+                    "volumes": { "type": "array", "items": { "type": "object" } },
+                    "services": { "type": "array", "items": { "type": "object" } },
                     "egress": { "type": "object" }
                 },
                 "required": ["template"]
@@ -60,7 +65,10 @@ pub fn definitions() -> Value {
                     "cmd": { "type": "string", "description": "Shell command string to execute inside the sandbox." },
                     "cwd": { "type": "string" },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "timeout_s": { "type": "integer" }
+                    "user": { "type": "string" },
+                    "stdin": { "type": "string" },
+                    "timeout_s": { "type": "integer" },
+                    "no_new_privs": { "type": "boolean", "description": "Block privilege escalation (sudo/setuid) for this command." }
                 },
                 "required": ["sandbox_id", "cmd"]
             }
@@ -176,9 +184,162 @@ pub fn definitions() -> Value {
             }
         },
         {
+            "name": "sandbox_port_list",
+            "description": "List published preview ports for a sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" }
+                },
+                "required": ["sandbox_id"]
+            }
+        },
+        {
+            "name": "sandbox_port_unpublish",
+            "description": "Unpublish a preview port on a sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "port": { "type": "integer" }
+                },
+                "required": ["sandbox_id", "port"]
+            }
+        },
+        {
+            "name": "sandbox_file_delete",
+            "description": "Delete a file or directory inside a sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "recursive": { "type": "boolean" }
+                },
+                "required": ["sandbox_id", "path"]
+            }
+        },
+        {
+            "name": "sandbox_snapshot",
+            "description": "Snapshot a running sandbox into a reusable template.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "name": { "type": "string", "description": "New template name." }
+                },
+                "required": ["sandbox_id", "name"]
+            }
+        },
+        {
+            "name": "sandbox_services_list",
+            "description": "List managed services running inside a sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" }
+                },
+                "required": ["sandbox_id"]
+            }
+        },
+        {
+            "name": "sandbox_service_restart",
+            "description": "Restart a managed service inside a sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "name": { "type": "string" }
+                },
+                "required": ["sandbox_id", "name"]
+            }
+        },
+        {
+            "name": "sandbox_service_logs",
+            "description": "Fetch recent stdout/stderr logs for a managed service inside a sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "name": { "type": "string" }
+                },
+                "required": ["sandbox_id", "name"]
+            }
+        },
+        {
+            "name": "sandbox_git_clone",
+            "description": "Clone a git repository inside a sandbox using attached git secrets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "url": { "type": "string" },
+                    "path": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "depth": { "type": "integer" }
+                },
+                "required": ["sandbox_id", "url"]
+            }
+        },
+        {
+            "name": "volume_create",
+            "description": "Create a persistent named volume.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "size_gib": { "type": "integer" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "volume_list",
+            "description": "List persistent volumes.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "volume_delete",
+            "description": "Delete a persistent volume by name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
             "name": "template_list",
             "description": "List available sandbox templates.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "template_get",
+            "description": "Get details and build status for a template.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "template_create",
+            "description": "Create or update a sandbox template and queue its build.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "base": { "type": "string" },
+                    "setup": { "type": "array", "items": { "type": "string" } },
+                    "warmup": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "resources": { "type": "object" }
+                },
+                "required": ["name"]
+            }
         }
     ])
 }
@@ -336,8 +497,145 @@ pub async fn dispatch(client: &SpawnboxClient, name: &str, args: Value) -> Resul
                 .await?
                 .ok_or_else(|| anyhow!("sandbox {id} not found"))
         }
+        "sandbox_port_list" => {
+            let id = req_str(&args, "sandbox_id")?;
+            client
+                .get_json(&format!("/sandboxes/{}/ports", encode_segment(id)), None)
+                .await?
+                .ok_or_else(|| anyhow!("sandbox {id} not found"))
+        }
+        "sandbox_port_unpublish" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("missing required integer argument: port"))?;
+            let removed = client
+                .delete(
+                    &format!("/sandboxes/{}/ports/{port}", encode_segment(id)),
+                    None,
+                )
+                .await?;
+            Ok(json!({ "sandbox_id": id, "port": port, "unpublished": removed }))
+        }
+        "sandbox_file_delete" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let path = req_str(&args, "path")?;
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut query = encode_path_query(path);
+            if recursive {
+                query.push_str("&recursive=true");
+            }
+            let url = format!("/sandboxes/{}/files?{query}", encode_segment(id));
+            let deleted = client.delete(&url, None).await?;
+            Ok(json!({ "path": path, "deleted": deleted }))
+        }
+        "sandbox_snapshot" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let name = req_str(&args, "name")?;
+            client
+                .post_json(
+                    &format!("/sandboxes/{}:snapshot", encode_segment(id)),
+                    &json!({ "name": name }),
+                    None,
+                )
+                .await?
+                .ok_or_else(|| anyhow!("sandbox {id} not found"))
+        }
+        "sandbox_services_list" => {
+            let id = req_str(&args, "sandbox_id")?;
+            client
+                .get_json(&format!("/sandboxes/{}/services", encode_segment(id)), None)
+                .await?
+                .ok_or_else(|| anyhow!("sandbox {id} not found"))
+        }
+        "sandbox_service_restart" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let name = req_str(&args, "name")?;
+            let resp = client
+                .call(
+                    Method::POST,
+                    &format!(
+                        "/sandboxes/{}/services/{}:restart",
+                        encode_segment(id),
+                        encode_segment(name)
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            if resp.is_none() {
+                bail!("sandbox {id} or service {name} not found");
+            }
+            Ok(json!({ "sandbox_id": id, "service": name, "restarted": true }))
+        }
+        "sandbox_service_logs" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let name = req_str(&args, "name")?;
+            let resp = client
+                .call(
+                    Method::GET,
+                    &format!(
+                        "/sandboxes/{}/services/{}/logs",
+                        encode_segment(id),
+                        encode_segment(name)
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+                .await?
+                .ok_or_else(|| anyhow!("sandbox {id} or service {name} not found"))?;
+            let logs = resp.text().await?;
+            Ok(json!({ "sandbox_id": id, "service": name, "logs": logs }))
+        }
+        "sandbox_git_clone" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let mut body = args.clone();
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("sandbox_id");
+            }
+            client
+                .post_json(
+                    &format!("/sandboxes/{}/git:clone", encode_segment(id)),
+                    &body,
+                    None,
+                )
+                .await?
+                .ok_or_else(|| anyhow!("sandbox {id} not found"))
+        }
+        "volume_create" => client
+            .post_json("/volumes", &args, None)
+            .await?
+            .ok_or_else(|| anyhow!("volumes endpoint not found")),
+        "volume_list" => client
+            .get_json("/volumes", None)
+            .await?
+            .ok_or_else(|| anyhow!("volumes endpoint not found")),
+        "volume_delete" => {
+            let name = req_str(&args, "name")?;
+            let deleted = client
+                .delete(&format!("/volumes/{}", encode_segment(name)), None)
+                .await?;
+            Ok(json!({ "name": name, "deleted": deleted }))
+        }
         "template_list" => client
             .get_json("/templates", None)
+            .await?
+            .ok_or_else(|| anyhow!("templates endpoint not found")),
+        "template_get" => {
+            let name = req_str(&args, "name")?;
+            client
+                .get_json(&format!("/templates/{}", encode_segment(name)), None)
+                .await?
+                .ok_or_else(|| anyhow!("template {name} not found"))
+        }
+        "template_create" => client
+            .post_json("/templates", &args, None)
             .await?
             .ok_or_else(|| anyhow!("templates endpoint not found")),
         other => bail!("unknown tool: {other}"),

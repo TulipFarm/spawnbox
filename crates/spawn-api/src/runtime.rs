@@ -2614,6 +2614,7 @@ impl Sandboxes {
             timeout_ms: timeout_s * 1000,
             user: req.user.unwrap_or_default(),
             stdin: req.stdin.map(String::into_bytes).unwrap_or_default(),
+            no_new_privs: req.no_new_privs,
         };
         let starting = Instant::now();
         let events = guest::exec_stream(&channel, request)

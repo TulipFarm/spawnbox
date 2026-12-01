@@ -63,6 +63,18 @@ pub fn start(req: ExecRequest) -> Result<(Child, Instant), Status> {
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    if req.no_new_privs {
+        // SAFETY: runs in the forked child before exec and only calls async-signal-safe prctl.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| Status::failed_precondition(format!("cannot start command: {e}")))?;

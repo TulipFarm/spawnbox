@@ -483,6 +483,8 @@ pub struct Exec {
     pub user: Option<String>,
     pub timeout_s: Option<u32>,
     pub stdin: Option<String>,
+    #[serde(default)]
+    pub no_new_privs: bool,
 }
 
 impl Exec {
@@ -641,6 +643,8 @@ pub struct SecretSpec {
     pub format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inject_missing: bool,
 }
 
 impl SecretSpec {
@@ -722,6 +726,7 @@ impl SecretSpec {
             format: self.format.clone().unwrap_or_default(),
             username: self.username.clone().unwrap_or_default(),
             version: u32::try_from(version).unwrap_or(u32::MAX),
+            inject_missing: self.inject_missing,
         }
     }
 }
@@ -747,19 +752,23 @@ pub struct SecretInput {
     pub header: Option<String>,
     pub format: Option<String>,
     pub username: Option<String>,
+    pub inject_missing: Option<bool>,
 }
 
 impl SecretInput {
     pub fn create(self) -> Result<(SecretSpec, String), ApiError> {
         let missing = |field: &str| ApiError::invalid(format!("{field} is required"));
+        let kind = self.kind.ok_or_else(|| missing("type"))?;
+        let inject_missing = self.inject_missing.unwrap_or(kind == Kind::GitHttps);
         let mut spec = SecretSpec {
             name: self.name.ok_or_else(|| missing("name"))?,
-            kind: self.kind.ok_or_else(|| missing("type"))?,
+            kind,
             allowed_hosts: self.allowed_hosts.ok_or_else(|| missing("allowed_hosts"))?,
             env: self.env.filter(|e| !e.is_empty()),
             header: self.header,
             format: self.format,
             username: self.username,
+            inject_missing,
         };
         let value = self.value.ok_or_else(|| missing("value"))?;
         spec.check()?;
@@ -790,6 +799,9 @@ impl SecretInput {
         if self.username.is_some() {
             spec.username = self.username;
         }
+        if let Some(inject_missing) = self.inject_missing {
+            spec.inject_missing = inject_missing;
+        }
         spec.check()?;
         match &self.value {
             Some(value) => check_secret_value(value)?,
@@ -798,11 +810,12 @@ impl SecretInput {
                 .iter()
                 .all(|h| current.allowed_hosts.contains(h))
                 || spec.header != current.header
-                || spec.format != current.format =>
+                || spec.format != current.format
+                || (spec.inject_missing && !current.inject_missing) =>
             {
                 return Err(ApiError::new(
                     Code::ValueRequired,
-                    "send value to change allowed_hosts, header or format",
+                    "send value to change allowed_hosts, header, format or enable inject_missing",
                 ));
             }
             None => {}

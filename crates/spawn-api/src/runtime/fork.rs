@@ -27,6 +27,7 @@ struct Source {
     env: BTreeMap<String, String>,
     egress: Policy,
     secrets: Vec<Attached>,
+    volumes: Vec<db::VolumeRef>,
     limits: Limits,
     idle_pause_s: u64,
     expires_at: i64,
@@ -66,7 +67,7 @@ impl Sandboxes {
         }
         let lock = self.waking_lock(id, origin).await?;
         let _changing = lock.lock().await;
-        let source = self.source(id)?;
+        let source = self.source(id, false)?;
         refuse_protected(source.protected)?;
         let row = self.get(id)?;
         let placeholders: HashSet<&str> = source
@@ -154,7 +155,7 @@ impl Sandboxes {
         }
         let lock = self.waking_lock(id, origin).await?;
         let _changing = lock.lock().await;
-        let mut source = self.source(id)?;
+        let mut source = self.source(id, true)?;
         let row = self.get(id)?;
         let tenant = self.db.get_tenant(&source.tenant)?;
         let quotas = tenant.as_ref().map(|t| t.quotas).unwrap_or_default();
@@ -247,7 +248,7 @@ impl Sandboxes {
         Ok(started)
     }
 
-    fn source(&self, id: &str) -> Result<Source, ApiError> {
+    fn source(&self, id: &str, allow_ro_volumes: bool) -> Result<Source, ApiError> {
         let inner = self.inner();
         let Some(record) = inner.records.get(id) else {
             drop(inner);
@@ -266,15 +267,23 @@ impl Sandboxes {
             ));
         };
         if !record.volumes.is_empty() {
-            return Err(ApiError::invalid(
-                "a sandbox with volumes cannot be forked or saved",
-            ));
+            if !allow_ro_volumes {
+                return Err(ApiError::invalid(
+                    "a sandbox with volumes cannot be saved as a template",
+                ));
+            }
+            if record.volumes.iter().any(|v| !v.read_only) {
+                return Err(ApiError::invalid(
+                    "a sandbox with writable volumes cannot be forked",
+                ));
+            }
         }
         Ok(Source {
             tenant: record.tenant.clone(),
             env: record.env.clone(),
             egress: record.egress.clone(),
             secrets: record.secrets.clone(),
+            volumes: record.volumes.clone(),
             limits: record.limits,
             idle_pause_s: record.idle_pause_s,
             expires_at: live.expires_at,
@@ -380,7 +389,7 @@ impl Sandboxes {
             node: None,
             vcpus: u32::from(source.limits.vcpus),
             memory_mib: source.limits.memory_mib,
-            volumes: Vec::new(),
+            volumes: source.volumes.clone(),
             persistent: false,
             generation: 1,
             cold_starts: 0,
@@ -403,7 +412,19 @@ impl Sandboxes {
             source.secrets.clone(),
         );
         let started = async {
-            let restored = self.node.restore(build, &name, index, mode, &[]).await?;
+            let mounts = if source.volumes.is_empty() {
+                Vec::new()
+            } else {
+                self.volumes
+                    .prepare(&source.volumes)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e.message))?
+            };
+            let attaches: Vec<_> = mounts.iter().map(|(attach, _)| attach.clone()).collect();
+            let restored = self
+                .node
+                .restore(build, &name, index, mode, &attaches)
+                .await?;
             let fixups = async {
                 restored.vm.set_rates(send, receive).await?;
                 guest::apply(&restored.channel, new_identity(&name)?).await
@@ -437,7 +458,7 @@ impl Sandboxes {
             channel: restored.channel,
             index,
             expires_at: source.expires_at,
-            volumes: false,
+            volumes: !source.volumes.is_empty(),
         };
         let disk_bytes = disk_bytes(&live.vm);
         self.inner().records.insert(
@@ -449,7 +470,7 @@ impl Sandboxes {
                 ports: super::services::ports(&source.services).unwrap_or_default(),
                 egress: source.egress.clone(),
                 secrets: source.secrets.clone(),
-                volumes: Vec::new(),
+                volumes: source.volumes.clone(),
                 limits: source.limits,
                 idle_pause_s: source.idle_pause_s,
                 retention_ms: self.retention_ms(quotas),

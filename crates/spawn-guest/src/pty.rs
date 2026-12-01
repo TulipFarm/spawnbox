@@ -65,15 +65,22 @@ pub fn start(req: PtyStart) -> Result<Session, Status> {
         .stdout(io(&pty.slave)?)
         .stderr(io(&pty.slave)?)
         .kill_on_drop(true);
-    // SAFETY: runs in the forked child before exec and only calls async-signal-safe functions (setsid, ioctl).
+    let no_new_privs = req.no_new_privs;
+    // SAFETY: runs in the forked child before exec and only calls async-signal-safe functions (setsid, ioctl, prctl).
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "linux")]
+            if no_new_privs && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = no_new_privs;
             Ok(())
         });
     }

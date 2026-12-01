@@ -3,12 +3,14 @@
   "base": "node:26-bookworm-slim",
   "setup": [
     "npm install -g --no-fund --no-audit playwright@1.52.0",
-    "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright playwright install --with-deps chromium && chmod -R a+rX /opt/ms-playwright && rm -rf /var/lib/apt/lists/*"
+    "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright playwright install --with-deps chromium && chmod -R a+rX /opt/ms-playwright && rm -rf /var/lib/apt/lists/*",
+    "printf '#!/bin/sh\\nset -eu\\nBIN=$(find /opt/ms-playwright -name chrome -type f | head -n 1)\\nexec \"$BIN\" --headless=new --no-sandbox --disable-gpu --remote-debugging-address=127.0.0.1 --remote-debugging-port=${CDP_PORT:-9222} about:blank\\n' > /usr/local/bin/start-cdp && chmod +x /usr/local/bin/start-cdp"
   ],
-  "warmup": ["playwright --version"],
+  "warmup": ["playwright --version", "command -v start-cdp"],
   "env": {
     "NODE_PATH": "/usr/local/lib/node_modules",
-    "PLAYWRIGHT_BROWSERS_PATH": "/opt/ms-playwright"
+    "PLAYWRIGHT_BROWSERS_PATH": "/opt/ms-playwright",
+    "CDP_PORT": "9222"
   },
   "resources": {"vcpus": 2, "memory_mib": 2048, "disk_gib": 20}
 }

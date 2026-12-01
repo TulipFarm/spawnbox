@@ -28,6 +28,8 @@ pub struct PtyQuery {
     user: Option<String>,
     cwd: Option<String>,
     cmd: Option<String>,
+    #[serde(default)]
+    no_new_privs: bool,
     #[serde(rename = "session_token")]
     _session_token: Option<String>,
 }
@@ -88,6 +90,7 @@ pub async fn open(
         user: query.user.unwrap_or_default(),
         cols: query.cols.unwrap_or(80),
         rows: query.rows.unwrap_or(24),
+        no_new_privs: query.no_new_privs,
     };
     let _ = tx
         .send(PtyInput {
