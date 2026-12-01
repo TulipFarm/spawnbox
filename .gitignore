@@ -4,7 +4,8 @@
 !.env.example
 .DS_Store
 __pycache__/
-/docs/
+/docs/*
+!/docs/adr/
 .terraform/
 .terraform.lock.hcl
 *.tfstate
