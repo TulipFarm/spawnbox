@@ -770,7 +770,7 @@ export class SpawnboxClient {
       const res = await this.fetchImpl(url, {
         method,
         headers,
-        body: body ? Buffer.from(body) : undefined,
+        body: body ? new Uint8Array(body) : undefined,
       });
       if (
         (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) &&
