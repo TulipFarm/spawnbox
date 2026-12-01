@@ -1,6 +1,20 @@
 # spawnbox
 
-Async Rust HTTP client SDK for the self-hosted Spawnbox sandbox runtime.
+Official async Rust HTTP client SDK for the self-hosted [Spawnbox](https://github.com/TulipFarm/spawnbox) microVM sandbox runtime.
+
+## Installation
+
+```sh
+cargo add spawnbox
+```
+
+Requires Rust `1.85+` (MSRV pinned to `1.100.0` in the workspace) and a Tokio runtime.
+
+## Features
+
+- **`SpawnboxClient`**: async HTTP client for `/v1` APIs with automatic retries on transient errors (`429`, `502`, `503`, `504`, honoring `Retry-After`) and `404`-to-`Option::None` mapping.
+- **Full resource helpers**: `ensure_tenant`, `ensure_template` (create + poll until ready), `upsert_secret` (create + `409` PATCH fallback), `create_sandbox`, `get_sandbox`, `list_sandboxes`, `exec`, `delete_sandbox`, and more.
+- **`ForwardClient`**: low-latency streaming HTTP forwarding to sandbox ports via the Spawnbox edge/forwarder (`x-spawnbox-target` and `x-spawnbox-key`), including Server-Sent Events (SSE).
 
 ## Quickstart
 
@@ -45,3 +59,9 @@ async fn main() -> spawnbox::Result<()> {
     Ok(())
 }
 ```
+
+## Documentation & License
+
+- API docs: [docs.rs/spawnbox](https://docs.rs/spawnbox)
+- Spawnbox server & API reference: [github.com/TulipFarm/spawnbox](https://github.com/TulipFarm/spawnbox)
+- License: [Apache-2.0](https://github.com/TulipFarm/spawnbox/blob/main/LICENSE)
