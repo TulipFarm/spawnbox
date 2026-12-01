@@ -1223,6 +1223,7 @@ async fn run_step(
         timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
         user: user.to_owned(),
         stdin: Vec::new(),
+        no_new_privs: false,
     };
     let mut events = guest::exec_stream(channel, request).await?;
     let mut exit = None;

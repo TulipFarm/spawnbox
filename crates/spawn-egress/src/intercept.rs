@@ -389,6 +389,7 @@ mod tests {
             format: "Bearer {value}".into(),
             username: String::new(),
             version: 1,
+            inject_missing: false,
         })
     }
 

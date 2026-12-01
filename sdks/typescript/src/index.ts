@@ -9,10 +9,13 @@ export interface CreateSandboxRequest {
   template: string;
   timeout_s?: number;
   idle_pause_s?: number;
+  persistent?: boolean;
+  labels?: Record<string, string>;
   env?: Record<string, string>;
   secrets?: string[];
   egress?: Record<string, unknown>;
   volumes?: Array<Record<string, unknown>>;
+  services?: Array<Record<string, unknown>>;
   [key: string]: unknown;
 }
 
@@ -30,6 +33,7 @@ export interface ExecRequest {
   user?: string;
   timeout_s?: number;
   stdin?: string;
+  no_new_privs?: boolean;
 }
 
 export interface ExecResult {
@@ -38,6 +42,38 @@ export interface ExecResult {
   stderr: string;
   timed_out?: boolean;
   [key: string]: unknown;
+}
+
+export interface ExecStreamEvent {
+  event: string;
+  data: unknown;
+}
+
+export interface GitCloneRequest {
+  url: string;
+  path?: string;
+  branch?: string;
+  depth?: number;
+  user?: string;
+}
+
+export interface CodeRunOptions {
+  contextId?: string;
+  timeoutS?: number;
+}
+
+export interface CodeRunResult {
+  context_id?: string;
+  stdout: string;
+  stderr: string;
+  results: Array<Record<string, unknown>>;
+  error: unknown;
+}
+
+export interface BrowserOptions {
+  cdpPort?: number;
+  vncPort?: number;
+  apiPort?: number;
 }
 
 export interface ArchiveSummary {
@@ -54,6 +90,117 @@ export interface PublishPortRequest {
 export interface ForkResponse {
   sandboxes: Sandbox[];
   failed: unknown[];
+}
+
+export class CodeInterpreter {
+  private readonly sandbox: Sandbox;
+  private readonly port: number;
+
+  constructor(sandbox: Sandbox, port = 8888) {
+    this.sandbox = sandbox;
+    this.port = port;
+  }
+
+  async runCode(code: string, options?: CodeRunOptions): Promise<CodeRunResult> {
+    const payload = JSON.stringify({
+      code,
+      context_id: options?.contextId ?? "default",
+      timeout_s: options?.timeoutS ?? 30,
+    });
+    const res = await this.sandbox.exec({
+      cmd: `curl -sfS -X POST http://127.0.0.1:${this.port}/exec -H 'Content-Type: application/json' --data-binary @-`,
+      stdin: payload,
+      timeout_s: Math.ceil((options?.timeoutS ?? 30) + 15),
+    });
+    if (res.exit_code !== 0) {
+      throw new Error(`code-interpreter failed (exit ${res.exit_code}): ${res.stderr}`);
+    }
+    return JSON.parse(res.stdout) as CodeRunResult;
+  }
+
+  async interrupt(contextId = "default"): Promise<Record<string, unknown>> {
+    const res = await this.sandbox.exec({
+      cmd: `curl -sfS -X POST http://127.0.0.1:${this.port}/interrupt -H 'Content-Type: application/json' --data-binary @-`,
+      stdin: JSON.stringify({ context_id: contextId }),
+    });
+    return JSON.parse(res.stdout) as Record<string, unknown>;
+  }
+
+  async restart(contextId = "default"): Promise<Record<string, unknown>> {
+    const res = await this.sandbox.exec({
+      cmd: `curl -sfS -X POST http://127.0.0.1:${this.port}/restart -H 'Content-Type: application/json' --data-binary @-`,
+      stdin: JSON.stringify({ context_id: contextId }),
+    });
+    return JSON.parse(res.stdout) as Record<string, unknown>;
+  }
+}
+
+export class SandboxBrowser {
+  private readonly sandbox: Sandbox;
+  private readonly cdpPort: number;
+  private readonly vncPort: number;
+  private readonly apiPort: number;
+
+  constructor(sandbox: Sandbox, options?: BrowserOptions) {
+    this.sandbox = sandbox;
+    this.cdpPort = options?.cdpPort ?? 9222;
+    this.vncPort = options?.vncPort ?? 6080;
+    this.apiPort = options?.apiPort ?? 6081;
+  }
+
+  async cdpUrl(access: "public" | "token" | "private" = "token"): Promise<Record<string, unknown>> {
+    const published = await this.sandbox.publishPort({ port: this.cdpPort, access });
+    const url = typeof published.url === "string" ? published.url : "";
+    const wsUrl = url.startsWith("https://")
+      ? `wss://${url.slice("https://".length)}`
+      : url.startsWith("http://")
+        ? `ws://${url.slice("http://".length)}`
+        : url;
+    return { ...published, ws_url: wsUrl };
+  }
+
+  liveViewUrl(access: "public" | "token" | "private" = "token"): Promise<Record<string, unknown>> {
+    return this.sandbox.publishPort({ port: this.vncPort, access });
+  }
+
+  async screenshot(): Promise<{ format: string; base64: string }> {
+    const res = await this.sandbox.exec({
+      cmd: `curl -sfS http://127.0.0.1:${this.apiPort}/screenshot`,
+    });
+    return JSON.parse(res.stdout) as { format: string; base64: string };
+  }
+
+  private async postAction(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const res = await this.sandbox.exec({
+      cmd: `curl -sfS -X POST http://127.0.0.1:${this.apiPort}${path} -H 'Content-Type: application/json' --data-binary @-`,
+      stdin: JSON.stringify(body),
+    });
+    return JSON.parse(res.stdout) as Record<string, unknown>;
+  }
+
+  click(x: number, y: number, button = 1): Promise<Record<string, unknown>> {
+    return this.postAction("/click", { x, y, button });
+  }
+
+  doubleClick(x: number, y: number): Promise<Record<string, unknown>> {
+    return this.postAction("/double_click", { x, y });
+  }
+
+  move(x: number, y: number): Promise<Record<string, unknown>> {
+    return this.postAction("/move", { x, y });
+  }
+
+  type(text: string, delayMs = 12): Promise<Record<string, unknown>> {
+    return this.postAction("/type", { text, delay_ms: delayMs });
+  }
+
+  key(key: string): Promise<Record<string, unknown>> {
+    return this.postAction("/key", { key });
+  }
+
+  scroll(deltaY: number): Promise<Record<string, unknown>> {
+    return this.postAction("/scroll", { delta_y: deltaY });
+  }
 }
 
 export class SpawnboxError extends Error {
@@ -81,6 +228,18 @@ export class Sandbox {
 
   exec(request: ExecRequest): Promise<ExecResult> {
     return this.client.exec(this.id, request);
+  }
+
+  execStream(request: ExecRequest): AsyncGenerator<ExecStreamEvent> {
+    return this.client.execStream(this.id, request);
+  }
+
+  codeInterpreter(port = 8888): CodeInterpreter {
+    return new CodeInterpreter(this, port);
+  }
+
+  browser(options?: BrowserOptions): SandboxBrowser {
+    return new SandboxBrowser(this, options);
   }
 
   readFile(path: string): Promise<Uint8Array> {
@@ -116,6 +275,10 @@ export class Sandbox {
     return this.client.forkSandbox(this.id, options);
   }
 
+  snapshot(name: string): Promise<Record<string, unknown>> {
+    return this.client.snapshotSandbox(this.id, name);
+  }
+
   pause(): Promise<SandboxInfo> {
     return this.client.pauseSandbox(this.id);
   }
@@ -126,6 +289,38 @@ export class Sandbox {
 
   publishPort(request: PublishPortRequest): Promise<Record<string, unknown>> {
     return this.client.publishPort(this.id, request);
+  }
+
+  listPorts(): Promise<Record<string, unknown>> {
+    return this.client.listPorts(this.id);
+  }
+
+  unpublishPort(port: number): Promise<boolean> {
+    return this.client.unpublishPort(this.id, port);
+  }
+
+  portReady(port: number, waitS?: number): Promise<boolean> {
+    return this.client.portReady(this.id, port, waitS);
+  }
+
+  listServices(): Promise<Record<string, unknown>> {
+    return this.client.listServices(this.id);
+  }
+
+  restartService(name: string): Promise<void> {
+    return this.client.restartService(this.id, name);
+  }
+
+  serviceLogs(name: string): Promise<string> {
+    return this.client.serviceLogs(this.id, name);
+  }
+
+  gitClone(request: GitCloneRequest): Promise<Record<string, unknown>> {
+    return this.client.gitClone(this.id, request);
+  }
+
+  events(params?: { limit?: number }): Promise<Record<string, unknown>> {
+    return this.client.sandboxEvents(this.id, params);
   }
 
   delete(): Promise<boolean> {
@@ -184,6 +379,70 @@ export class SpawnboxClient {
       `/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec`,
       request,
     );
+  }
+
+  async *execStream(sandboxId: string, request: ExecRequest): AsyncGenerator<ExecStreamEvent> {
+    const encoded = new TextEncoder().encode(JSON.stringify(request));
+    const res = await this.rawRequest(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec`,
+      encoded,
+      "application/json",
+      { accept: "text/event-stream" },
+    );
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    if (!res.body) {
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let eventName = "message";
+    const dataLines: string[] = [];
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const line = rawLine.replace(/\r$/, "");
+        if (line === "") {
+          if (dataLines.length > 0) {
+            const rawData = dataLines.join("\n");
+            let parsed: unknown = rawData;
+            try {
+              parsed = JSON.parse(rawData);
+            } catch {
+              parsed = rawData;
+            }
+            yield { event: eventName, data: parsed };
+            dataLines.length = 0;
+            eventName = "message";
+          }
+          continue;
+        }
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
+    if (dataLines.length > 0) {
+      const rawData = dataLines.join("\n");
+      let parsed: unknown = rawData;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        parsed = rawData;
+      }
+      yield { event: eventName, data: parsed };
+    }
   }
 
   async readFile(sandboxId: string, path: string): Promise<Uint8Array> {
@@ -301,16 +560,174 @@ export class SpawnboxClient {
     );
   }
 
+  listPorts(sandboxId: string): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/ports`,
+    );
+  }
+
+  async unpublishPort(sandboxId: string, port: number): Promise<boolean> {
+    const res = await this.rawRequest(
+      "DELETE",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/ports/${port}`,
+    );
+    if (res.status === 404) {
+      return false;
+    }
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    return true;
+  }
+
+  async portReady(sandboxId: string, port: number, waitS?: number): Promise<boolean> {
+    const query = waitS === undefined ? "" : `?wait_s=${waitS}`;
+    const res = await this.rawRequest(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/ports/${port}/ready${query}`,
+    );
+    if (res.status === 503 || res.status === 404) {
+      return false;
+    }
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    return true;
+  }
+
+  snapshotSandbox(sandboxId: string, name: string): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}:snapshot`,
+      { name },
+    );
+  }
+
+  listServices(sandboxId: string): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/services`,
+    );
+  }
+
+  async restartService(sandboxId: string, name: string): Promise<void> {
+    const res = await this.rawRequest(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/services/${encodeURIComponent(name)}:restart`,
+    );
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+  }
+
+  async serviceLogs(sandboxId: string, name: string): Promise<string> {
+    const res = await this.rawRequest(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/services/${encodeURIComponent(name)}/logs`,
+    );
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    return res.text();
+  }
+
+  gitClone(sandboxId: string, request: GitCloneRequest): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      "POST",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/git:clone`,
+      request,
+    );
+  }
+
+  sandboxEvents(sandboxId: string, params?: { limit?: number }): Promise<Record<string, unknown>> {
+    const query = params?.limit === undefined ? "" : `?limit=${params.limit}`;
+    return this.requestJson<Record<string, unknown>>(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/events${query}`,
+    );
+  }
+
+  listEvents(params?: { limit?: number }): Promise<Record<string, unknown>> {
+    const query = params?.limit === undefined ? "" : `?limit=${params.limit}`;
+    return this.requestJson<Record<string, unknown>>("GET", `/v1/events${query}`);
+  }
+
+  createVolume(name: string, sizeGib?: number): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = { name };
+    if (sizeGib !== undefined) {
+      payload.size_gib = sizeGib;
+    }
+    return this.requestJson<Record<string, unknown>>("POST", "/v1/volumes", payload);
+  }
+
+  listVolumes(): Promise<unknown> {
+    return this.requestJson<unknown>("GET", "/v1/volumes");
+  }
+
+  async getVolume(name: string): Promise<Record<string, unknown> | null> {
+    const res = await this.rawRequest("GET", `/v1/volumes/${encodeURIComponent(name)}`);
+    if (res.status === 404) {
+      return null;
+    }
+    return this.parseJson<Record<string, unknown>>(res);
+  }
+
+  async deleteVolume(name: string): Promise<boolean> {
+    const res = await this.rawRequest("DELETE", `/v1/volumes/${encodeURIComponent(name)}`);
+    if (res.status === 404) {
+      return false;
+    }
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    return true;
+  }
+
   listTemplates(): Promise<unknown> {
     return this.requestJson<unknown>("GET", "/v1/templates");
+  }
+
+  async getTemplate(name: string): Promise<Record<string, unknown> | null> {
+    const res = await this.rawRequest("GET", `/v1/templates/${encodeURIComponent(name)}`);
+    if (res.status === 404) {
+      return null;
+    }
+    return this.parseJson<Record<string, unknown>>(res);
   }
 
   putTemplate(spec: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.requestJson<Record<string, unknown>>("POST", "/v1/templates", spec);
   }
 
+  async deleteTemplate(name: string): Promise<boolean> {
+    const res = await this.rawRequest("DELETE", `/v1/templates/${encodeURIComponent(name)}`);
+    if (res.status === 404) {
+      return false;
+    }
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    return true;
+  }
+
+  listSecrets(): Promise<unknown> {
+    return this.requestJson<unknown>("GET", "/v1/secrets");
+  }
+
   upsertSecret(spec: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.requestJson<Record<string, unknown>>("POST", "/v1/secrets", spec);
+  }
+
+  async deleteSecret(name: string): Promise<boolean> {
+    const res = await this.rawRequest("DELETE", `/v1/secrets/${encodeURIComponent(name)}`);
+    if (res.status === 404) {
+      return false;
+    }
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    return true;
   }
 
   private async requestJson<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -337,9 +754,10 @@ export class SpawnboxClient {
     path: string,
     body?: Uint8Array,
     contentType?: string,
+    extraHeaders?: Record<string, string>,
   ): Promise<Response> {
     const url = `${this.baseUrl}${path}`;
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...extraHeaders };
     if (this.apiKey) {
       headers.authorization = `Bearer ${this.apiKey}`;
     }

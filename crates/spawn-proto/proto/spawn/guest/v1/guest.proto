@@ -143,6 +143,7 @@ message ExecRequest {
   // Written to standard input, which is then closed. Empty means
   // /dev/null.
   bytes stdin = 6;
+  bool no_new_privs = 7;
 }
 
 message ExecEvent {
@@ -270,6 +271,7 @@ message PtyStart {
   string user = 4;
   uint32 cols = 5;
   uint32 rows = 6;
+  bool no_new_privs = 7;
 }
 
 message PtySize {

@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::policy::normalize_host;
+use crate::policy::{Mode, Policy, normalize_host};
 use crate::proxy::{Activity, Inner, Registration};
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -108,6 +108,15 @@ fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
             return Some(at);
         }
     }
+}
+
+pub fn is_safe_qtype(qtype: u16) -> bool {
+    matches!(qtype, 1 | 5 | 28 | 64 | 65)
+}
+
+fn is_restricted(policy: &Policy, policies: &[Policy]) -> bool {
+    let restricted = |p: &Policy| p.mode != Mode::AllowAll || !p.deny.is_empty();
+    restricted(policy) || policies.iter().any(restricted)
 }
 
 pub fn type_name(qtype: u16) -> String {
@@ -255,7 +264,10 @@ async fn answer(
     };
     let question = question(query)?;
     let name = normalize_host(&question.name);
-    let allowed = inner.policy.allows(name.as_deref()) && registration.allows(name.as_deref());
+    let qtype_ok =
+        !is_restricted(&inner.policy, &registration.policies) || is_safe_qtype(question.qtype);
+    let allowed =
+        qtype_ok && inner.policy.allows(name.as_deref()) && registration.allows(name.as_deref());
     let (verdict, reply) = if !allowed {
         ("deny", reply(query, &question, REFUSED))
     } else {
@@ -370,5 +382,28 @@ mod tests {
         let (rcode, ips) = answers(&r).unwrap();
         assert_eq!(rcode, 0);
         assert_eq!(ips, vec![IpAddr::from([93, 184, 215, 14])]);
+    }
+
+    #[test]
+    fn restricts_exfiltration_qtypes_under_restricted_policies() {
+        assert!(is_safe_qtype(1));
+        assert!(is_safe_qtype(5));
+        assert!(is_safe_qtype(28));
+        assert!(is_safe_qtype(64));
+        assert!(is_safe_qtype(65));
+        assert!(!is_safe_qtype(16));
+        assert!(!is_safe_qtype(15));
+        assert!(!is_safe_qtype(255));
+
+        let open = Policy::allow_all();
+        assert!(!is_restricted(&open, &[]));
+        let allowlist = Policy {
+            mode: Mode::Allowlist,
+            allow: vec!["example.com".into()],
+            deny: Vec::new(),
+            max_egress_mbps: None,
+            max_ingress_mbps: None,
+        };
+        assert!(is_restricted(&open, &[allowlist]));
     }
 }

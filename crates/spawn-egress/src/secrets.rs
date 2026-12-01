@@ -27,6 +27,7 @@ pub struct Secret {
     pub format: String,
     pub username: String,
     pub version: u32,
+    pub inject_missing: bool,
 }
 
 impl Secret {
@@ -105,6 +106,7 @@ pub fn inject(headers: &mut HeaderMap, secrets: &[(Arc<Secret>, &str)]) -> Vec<(
             }
         }
         if !replaced
+            && secret.inject_missing
             && !headers.contains_key(&name)
             && let Ok(value) = HeaderValue::from_str(&secret.header_value())
         {
@@ -155,6 +157,7 @@ mod tests {
             format: "Bearer {value}".into(),
             username: "x-access-token".into(),
             version: 2,
+            inject_missing: kind == Kind::GitHttps,
         })
     }
 
@@ -185,10 +188,18 @@ mod tests {
     }
 
     #[test]
-    fn sets_a_missing_header() {
+    fn skips_missing_header_unless_inject_missing_is_enabled() {
         let mut h = HeaderMap::new();
-        inject(&mut h, &[(secret(Kind::HttpHeader), PH)]);
+        let used = inject(&mut h, &[(secret(Kind::HttpHeader), PH)]);
+        assert!(!h.contains_key("authorization"));
+        assert!(used.is_empty());
+
+        let mut opt_in = (*secret(Kind::HttpHeader)).clone();
+        opt_in.inject_missing = true;
+        let used = inject(&mut h, &[(Arc::new(opt_in), PH)]);
         assert_eq!(h["authorization"], "Bearer tok123");
+        assert_eq!(used, [("gh".to_owned(), 2)]);
+
         let mut h = HeaderMap::new();
         inject(&mut h, &[(secret(Kind::GitHttps), PH)]);
         assert_eq!(
