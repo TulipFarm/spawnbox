@@ -1,11 +1,11 @@
-# @spawnbox/sdk
+# @tulipfarm/spawnbox
 
 Official zero-dependency TypeScript/JavaScript SDK for the self-hosted [Spawnbox](https://github.com/TulipFarm/spawnbox) microVM sandbox runtime.
 
 ## Installation
 
 ```sh
-npm install @spawnbox/sdk
+npm install @tulipfarm/spawnbox
 ```
 
 Requires Node.js `>= 20` (uses native `fetch` and Web Streams, zero runtime dependencies).
@@ -13,7 +13,7 @@ Requires Node.js `>= 20` (uses native `fetch` and Web Streams, zero runtime depe
 ## Quickstart
 
 ```ts
-import { SpawnboxClient } from "@spawnbox/sdk";
+import { SpawnboxClient } from "@tulipfarm/spawnbox";
 
 const client = new SpawnboxClient({
   baseUrl: process.env.SPAWNBOX_URL ?? "http://127.0.0.1:8080",
