@@ -3,6 +3,19 @@
   "version": "0.1.0",
   "description": "Official TypeScript SDK for the self-hosted Spawnbox microVM sandbox runtime",
   "license": "Apache-2.0",
+  "homepage": "https://spawnbox.tulipfarm.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TulipFarm/spawnbox.git",
+    "directory": "sdks/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/TulipFarm/spawnbox/issues"
+  },
+  "keywords": ["spawnbox", "sandbox", "microvm", "firecracker", "ai-agents", "sdk"],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
