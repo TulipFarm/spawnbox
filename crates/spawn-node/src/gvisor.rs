@@ -1,10 +1,3 @@
-//! Runs guests in gVisor (`runsc`) containers, for hosts without KVM.
-//!
-//! Each container gets a bundle directory with links to its disks. The base
-//! disk and the template layer are loop-mounted read-only and joined with
-//! overlayfs; gVisor keeps the guest's writes in its own overlay, which is
-//! part of every checkpoint.
-
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,7 +14,6 @@ use crate::volume::{self, Attach};
 
 const GUEST_INIT: &str = "/usr/local/bin/spawn-guest";
 const GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-/// The guest has root's usual powers inside the sandbox, as in a VM.
 const CAPS: &[&str] = &[
     "CAP_AUDIT_WRITE",
     "CAP_CHOWN",
@@ -47,11 +39,9 @@ const CAPS: &[&str] = &[
     "CAP_SYS_RESOURCE",
 ];
 
-/// The `runsc` binary and its working directory.
 #[derive(Clone)]
 pub struct Runsc {
     pub bin: PathBuf,
-    /// Container state in `state/`, bundles in `run/<id>/`.
     pub dir: PathBuf,
 }
 
@@ -75,8 +65,6 @@ impl Runsc {
         Ok(())
     }
 
-    /// Deletes every container, including ones left by a crashed run, and
-    /// removes their bundles.
     pub async fn remove_all(&self) {
         if self.state().exists()
             && let Ok(list) = self.cmd(&["list", "-quiet"]).await
@@ -95,14 +83,12 @@ impl Runsc {
         }
     }
 
-    /// Removes the container and bundle that a failed start left for `id`.
     pub async fn remove(&self, id: &str) {
         let _ = self.cmd(&["delete", "-force", id]).await;
         remove_bundle(&self.bundle(id)).await;
         remove_cgroup(id);
     }
 
-    /// Runs a runsc command that ends on its own.
     async fn cmd(&self, args: &[&str]) -> Result<String> {
         let state = self.state();
         let mut all = vec!["--root", state.to_str().context("state path")?];
@@ -111,23 +97,19 @@ impl Runsc {
     }
 }
 
-/// The guest's root filesystem.
 pub enum Root<'a> {
-    /// Read-only disks; writes go to gVisor's overlay.
     Image {
         rootfs: &'a Path,
         layer: Option<&'a Path>,
     },
-    /// Writes go through to the empty disk `layer`, which becomes a
-    /// template's layer.
-    Setup { rootfs: &'a Path, layer: &'a Path },
+    Setup {
+        rootfs: &'a Path,
+        layer: &'a Path,
+    },
 }
 
-/// How a container starts.
 pub enum Start<'a> {
-    /// A fresh boot. `disk_gib` limits gVisor's overlay.
     Boot { disk_gib: u32 },
-    /// From the checkpoint files in `image`.
     Restore { image: &'a Path },
 }
 
@@ -137,12 +119,10 @@ pub struct Container {
     bundle: PathBuf,
     net: Netns,
     filestore: Option<PathBuf>,
-    /// The sandbox process, if found: its PID and start time.
     process: Option<(u32, String)>,
 }
 
 impl Container {
-    /// Starts container `id` in `net`. On error, call `Runsc::remove`.
     #[expect(clippy::too_many_arguments)]
     pub async fn start(
         runsc: &Runsc,
@@ -167,7 +147,6 @@ impl Container {
         let overlay = match (&start, setup) {
             (_, true) => "none".to_owned(),
             (Start::Boot { disk_gib }, false) => format!("root:dir={overlay},size={disk_gib}g"),
-            // The size is part of the checkpoint.
             (Start::Restore { .. }, false) => format!("root:dir={overlay}"),
         };
         let mut cmd = Command::new(&runsc.bin);
@@ -178,7 +157,6 @@ impl Container {
             Start::Boot { .. } => cmd.arg("run"),
             Start::Restore { image } => cmd.arg("restore").arg("--image-path").arg(image),
         };
-        // The container keeps runsc's output files: its log.
         let log = std::fs::File::create(host.logs.join(format!("{id}.log")))?;
         let status = cmd
             .arg("--bundle")
@@ -214,16 +192,12 @@ impl Container {
         u32::try_from(pid).ok()
     }
 
-    /// Whether the sandbox process ended without `stop`. A new process
-    /// with the same PID has another start time.
     pub fn exited(&self) -> Option<String> {
         let (pid, started) = self.process.as_ref()?;
         (start_time(*pid).as_ref() != Some(started))
             .then(|| "the gVisor sandbox process exited".to_owned())
     }
 
-    /// gVisor keeps the guest's writes in a deleted file in `fs/`. Its
-    /// sandbox process holds it open, so `/proc/<pid>/fd/<n>` reaches it.
     fn find_filestore(&self, pid: u32) -> Option<PathBuf> {
         let prefix = self.bundle.join("fs").join("runsc-filestore-");
         let prefix = prefix.to_str()?;
@@ -237,7 +211,6 @@ impl Container {
             })
     }
 
-    /// The guest's writable layer while it runs, if found.
     pub fn filestore(&self) -> Option<&Path> {
         self.filestore.as_deref()
     }
@@ -254,7 +227,6 @@ impl Container {
         self.net.set_rates(send, receive).await
     }
 
-    /// The container's own links to its base disk and layer.
     pub fn disks(&self) -> impl Iterator<Item = (PathBuf, &'static str)> {
         ["rootfs.ext4", "layer.ext4"]
             .into_iter()
@@ -262,7 +234,6 @@ impl Container {
             .filter(|(path, _)| path.exists())
     }
 
-    /// Saves the guest to `dir` and stops it.
     pub async fn checkpoint(&self, dir: &Path) -> Result<()> {
         let image = dir.to_str().context("checkpoint path")?;
         self.runsc
@@ -271,7 +242,6 @@ impl Container {
         Ok(())
     }
 
-    /// Saves the guest to `dir`; it runs on.
     pub async fn checkpoint_running(&self, dir: &Path) -> Result<()> {
         let image = dir.to_str().context("checkpoint path")?;
         self.runsc
@@ -295,7 +265,6 @@ impl Container {
             .is_some_and(|state| state["status"] == "running")
     }
 
-    /// Stops the guest's processes in memory, for a warm pool.
     pub async fn pause(&self) -> Result<()> {
         self.runsc.cmd(&["pause", &self.id]).await.map(drop)
     }
@@ -304,7 +273,6 @@ impl Container {
         self.runsc.cmd(&["resume", &self.id]).await.map(drop)
     }
 
-    /// Stops the container and removes its bundle, cgroup and network.
     pub async fn stop(self) {
         if let Err(error) = self.runsc.cmd(&["delete", "-force", &self.id]).await {
             eprintln!("warning: {error:#}");
@@ -315,8 +283,6 @@ impl Container {
     }
 }
 
-/// Fills a new bundle: links to the disks, their mounts, and the guest's
-/// root. Returns the root's directory name in the bundle.
 async fn prepare_bundle(bundle: &Path, root: Root<'_>) -> Result<&'static str> {
     remove_bundle(bundle).await;
     std::fs::DirBuilder::new()
@@ -333,8 +299,6 @@ async fn prepare_bundle(bundle: &Path, root: Root<'_>) -> Result<&'static str> {
         Root::Image { rootfs, layer } => (rootfs, layer, false),
         Root::Setup { rootfs, layer } => (rootfs, Some(layer), true),
     };
-    // Links keep the disks while the container runs, even if a paused
-    // sandbox's directory is removed after it resumes.
     link(rootfs, &bundle.join("rootfs.ext4"))?;
     mount(
         &bundle.join("rootfs.ext4"),
@@ -350,7 +314,6 @@ async fn prepare_bundle(bundle: &Path, root: Root<'_>) -> Result<&'static str> {
     mount(&bundle.join("layer.ext4"), &bundle.join("layer"), options).await?;
     let (base, upper) = (bundle.join("base"), bundle.join("layer"));
     let overlay = if writable {
-        // The same layout as the Firecracker guest's writable disk.
         for dir in ["root", "work"] {
             std::fs::create_dir_all(upper.join(dir))?;
         }
@@ -395,14 +358,11 @@ async fn mount(disk: &Path, target: &Path, options: &str) -> Result<()> {
         .map(drop)
 }
 
-/// Unmounts everything in `bundle`, which flushes a setup layer and
-/// volumes, then removes it.
 async fn remove_bundle(bundle: &Path) {
     if !bundle.exists() {
         return;
     }
     unmount_under(bundle).await;
-    // Removing a bundle with a volume still mounted would empty the volume.
     if !mounts_under(bundle).is_empty() {
         eprintln!("warning: keep {}: it still has mounts", bundle.display());
         return;
@@ -412,8 +372,6 @@ async fn remove_bundle(bundle: &Path) {
     }
 }
 
-/// Unmounts every mount at or below `dir`, newest first, so an overlay goes
-/// before the disks under it. Loop devices are freed with their mounts.
 async fn unmount_under(dir: &Path) {
     for target in mounts_under(dir).into_iter().rev() {
         if run("umount", &[&target]).await.is_err()
@@ -424,7 +382,6 @@ async fn unmount_under(dir: &Path) {
     }
 }
 
-/// Mount points at or below `dir`, oldest first.
 fn mounts_under(dir: &Path) -> Vec<String> {
     let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
         return Vec::new();
@@ -437,26 +394,18 @@ fn mounts_under(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// When process `pid` started, in clock ticks since boot (field 22 of
-/// `/proc/<pid>/stat`), or `None` if there is no such process.
 fn start_time(pid: u32) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name in field 2 may hold spaces, but not the last ')'.
     let after_name = &stat[stat.rfind(')')? + 1..];
     after_name.split_whitespace().nth(19).map(str::to_owned)
 }
 
-/// runsc removes the cgroup when the container ends; this covers a crash.
 fn remove_cgroup(id: &str) {
     let _ = std::fs::remove_dir(Path::new(CGROUP_ROOT).join(CGROUP_PARENT).join(id));
 }
 
-/// The OCI runtime config: the guest agent as PID 1, its mounts, the
-/// network namespace to join, and limits in the `spawnbox/<id>` cgroup.
 fn config(id: &str, bundle: &Path, root: &str, netns: &Path, limits: &Limits) -> Value {
     let caps = json!(CAPS);
-    // gVisor reports the cgroup limit as the guest's RAM and has no
-    // limit of its own, so the cgroup is exactly the sandbox's memory.
     let memory = u64::from(limits.memory_mib) * 1024 * 1024;
     let mut mounts = vec![
         mount_entry("/proc", "proc", &[]),
@@ -473,7 +422,6 @@ fn config(id: &str, bundle: &Path, root: &str, netns: &Path, limits: &Limits) ->
                 "gid=5",
             ],
         ),
-        // Chromium crashes with a small /dev/shm.
         mount_entry(
             "/dev/shm",
             "tmpfs",
@@ -483,8 +431,6 @@ fn config(id: &str, bundle: &Path, root: &str, netns: &Path, limits: &Limits) ->
         mount_entry("/run", "tmpfs", &["nosuid", "nodev", "mode=755"]),
         mount_entry("/tmp", "tmpfs", &["nosuid", "nodev", "mode=1777"]),
     ];
-    // Every container has every slot, so a checkpoint restores with any
-    // volumes. The guest binds them where the sandbox wants them.
     mounts.extend((0..volume::SLOTS).map(|slot| {
         json!({
             "destination": format!("/spawn/vol/{slot}"),

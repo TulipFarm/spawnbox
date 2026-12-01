@@ -1,5 +1,3 @@
-//! Runs Firecracker under its jailer and talks to its API socket.
-
 use std::os::unix::fs::chown;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,16 +18,10 @@ use crate::net::Netns;
 use crate::sh::run;
 use crate::uffd::Pager;
 
-/// Every VM gets its own unprivileged uid and gid, counting up from here.
 const UID_BASE: u32 = 200_000;
 pub(crate) const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-/// Every VM's and gVisor container's cgroup is in here.
 pub(crate) const CGROUP_PARENT: &str = "spawnbox";
-/// Firecracker's (or gVisor's) own memory on top of guest memory.
 pub(crate) const VMM_OVERHEAD_MIB: u64 = 256;
-/// Room above `memory.high` before the kernel kills the VM. Guest disk
-/// writes are dirty page cache charged to the VM; above `memory.high` the
-/// writer waits for the disk instead of the VM being killed.
 const WRITEBACK_MARGIN_MIB: u64 = 256;
 const KSM_RUN: &str = "/sys/kernel/mm/ksm/run";
 const PR_SET_MEMORY_MERGE: nix::libc::c_int = 67;
@@ -38,31 +30,14 @@ const PR_SET_MEMORY_MERGE: nix::libc::c_int = 67;
 pub struct Host {
     pub jailer: PathBuf,
     pub firecracker: PathBuf,
-    /// Jails are built in `<jails>/firecracker/<id>/root`.
     pub jails: PathBuf,
     pub logs: PathBuf,
-    /// Lets the kernel merge equal memory pages across VMs (KSM). Saves
-    /// memory, but a guest can time page writes to guess what another
-    /// guest holds, so use it only when all guests trust each other.
     pub ksm: bool,
-    /// Keeps each vCPU on one host CPU; see `CpuPins`.
     pub pins: Option<Arc<CpuPins>>,
-    /// How Firecracker does disk IO for drives it boots with. Snapshots
-    /// keep the engine of the VM they were taken from.
     pub io_engine: IoEngine,
-    /// Backs restored VMs' memory with 2 MiB pages from the host's
-    /// hugetlbfs pool, while it has room.
     pub huge_pages: Option<Arc<HugePages>>,
 }
 
-/// The host's pool of 2 MiB pages (`vm.nr_hugepages`), shared by the VMs
-/// restored with it. A guest maps every 2 MiB of memory with one entry
-/// instead of 512, so programs that touch a lot of memory (compilers,
-/// garbage collectors) wait less on address translation. The pool is
-/// memory set aside for this alone. Firecracker takes pages only when the
-/// guest first touches them, and a VM is killed if the pool is empty
-/// then, so VMs get their whole size up front: one that does not fit uses
-/// normal pages instead.
 #[derive(Default)]
 pub struct HugePages {
     used_mib: Mutex<u64>,
@@ -71,8 +46,6 @@ pub struct HugePages {
 impl HugePages {
     const MEMINFO: &'static str = "/proc/meminfo";
 
-    /// The pool's size in MiB. 0 if it is empty or its pages are not
-    /// 2 MiB.
     pub fn total_mib() -> u64 {
         std::fs::read_to_string(Self::MEMINFO)
             .ok()
@@ -80,8 +53,6 @@ impl HugePages {
             .unwrap_or(0)
     }
 
-    /// Sets aside `mib` for one VM until the lease is dropped. `None` if
-    /// the pool does not have room.
     pub fn lease(self: &Arc<Self>, mib: u64) -> Option<HugeLease> {
         let total = Self::total_mib();
         let mut used = self.used_mib.lock().unwrap_or_else(|e| e.into_inner());
@@ -96,7 +67,6 @@ impl HugePages {
     }
 }
 
-/// The MiB in the hugetlbfs pool, if its pages are 2 MiB.
 fn pool_mib(meminfo: &str) -> Option<u64> {
     let value = |name: &str| {
         meminfo
@@ -108,7 +78,6 @@ fn pool_mib(meminfo: &str) -> Option<u64> {
     (value("Hugepagesize:")? == 2048).then_some(value("HugePages_Total:")? * 2)
 }
 
-/// 2 MiB pages set aside for one VM.
 pub struct HugeLease {
     pool: Arc<HugePages>,
     mib: u64,
@@ -121,43 +90,24 @@ impl Drop for HugeLease {
     }
 }
 
-/// Firecracker's block device IO engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoEngine {
-    /// Blocking reads and writes.
     Sync,
-    /// io_uring. Needs Linux 5.10.51 or later; upstream calls it a
-    /// developer preview.
     Async,
 }
 
-/// Gives each VM its own host CPUs, least used first. A VM's vCPUs share
-/// one L3 cache while it has free CPUs, since vCPUs that work together
-/// (for example a garbage collector's threads) are much slower across L3
-/// caches. Different VMs go to the least used L3 caches, since CPUs that
-/// share an L3 also share its link to memory. A vCPU that moves between
-/// host CPUs loses its caches and runs slower. Under nested
-/// virtualization (a cloud VM running Firecracker) a vCPU that moves
-/// between host CPUs can fail to enter the guest (`KVM_EXIT_FAIL_ENTRY`)
-/// once many VMs share each CPU, and Firecracker exits. A vCPU that stays
-/// on one CPU does not.
 pub struct CpuPins {
     used: Mutex<Vec<CpuSlot>>,
-    /// The CPUs this process may run on. Firecracker's other threads, which
-    /// emulate disks and the network, run on any of them.
     all: nix::sched::CpuSet,
 }
 
 struct CpuSlot {
     cpu: usize,
-    /// Which L3 cache the CPU uses.
     l3: usize,
-    /// How many vCPUs are pinned to it.
     vcpus: u32,
 }
 
 impl CpuPins {
-    /// Over the CPUs this process may run on.
     pub fn new() -> Result<Self> {
         let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
             .context("read CPU affinity")?;
@@ -178,7 +128,6 @@ impl CpuPins {
         })
     }
 
-    /// Whether this host is itself a virtual machine.
     pub fn nested() -> bool {
         std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| {
             info.lines()
@@ -187,7 +136,6 @@ impl CpuPins {
         })
     }
 
-    /// One CPU for each of `vcpus`, distinct while there are enough.
     fn take(self: &Arc<Self>, vcpus: u8) -> CpuLease {
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
         let mut cpus = Vec::new();
@@ -227,7 +175,6 @@ impl CpuPins {
     }
 }
 
-/// The CPUs one VM is pinned to; vCPU `n` runs on `cpus[n]`.
 struct CpuLease {
     pins: Arc<CpuPins>,
     cpus: Vec<usize>,
@@ -254,7 +201,6 @@ impl Drop for CpuLease {
     }
 }
 
-/// The id of the L3 cache `cpu` uses, from sysfs.
 fn l3_of(cpu: usize) -> Option<usize> {
     let caches = std::fs::read_dir(format!("/sys/devices/system/cpu/cpu{cpu}/cache")).ok()?;
     caches.flatten().find_map(|cache| {
@@ -271,11 +217,7 @@ fn l3_of(cpu: usize) -> Option<usize> {
 }
 
 impl Host {
-    /// Creates the parent cgroup and lets VM cgroups use the CPU, memory and
-    /// process-count controllers.
     pub fn setup(&self) -> Result<()> {
-        // At boot systemd may not have enabled the cpu controller at the
-        // root yet; it does so lazily, for example on the first user login.
         std::fs::write(
             Path::new(CGROUP_ROOT).join("cgroup.subtree_control"),
             "+cpu +memory +pids",
@@ -292,9 +234,6 @@ impl Host {
         Ok(())
     }
 
-    /// Kills every VM and gVisor process, including ones left by a crashed
-    /// run, then removes all jails and cgroups. A cgroup can only be removed once
-    /// its processes have exited, so this retries briefly.
     pub async fn remove_all(&self) {
         let parent = Path::new(CGROUP_ROOT).join(CGROUP_PARENT);
         let mut removed = false;
@@ -317,8 +256,6 @@ impl Host {
         let _ = std::fs::remove_dir_all(&self.jails);
     }
 
-    /// Removes the jail and cgroup that a failed start left for VM `id`.
-    /// Its Firecracker process was killed when its `Vm` was dropped.
     pub async fn remove_vm(&self, id: &str) {
         let _ = std::fs::remove_dir_all(self.jails.join("firecracker").join(id));
         let cgroup = Path::new(CGROUP_ROOT).join(CGROUP_PARENT).join(id);
@@ -332,14 +269,11 @@ impl Host {
         eprintln!("warning: could not remove {}", cgroup.display());
     }
 
-    /// Kills every process of VM `id`. True once its cgroup is empty.
     pub async fn kill_cgroup(&self, id: &str) -> bool {
         kill_cgroup(&Path::new(CGROUP_ROOT).join(CGROUP_PARENT).join(id), 250).await
     }
 }
 
-/// Kills every process in the cgroup at `dir`, then checks `tries` times,
-/// 20 ms apart, that it is empty. True if it is, or does not exist.
 pub async fn kill_cgroup(dir: &Path, tries: u32) -> bool {
     let _ = std::fs::write(dir.join("cgroup.kill"), "1");
     for _ in 0..tries {
@@ -352,20 +286,14 @@ pub async fn kill_cgroup(dir: &Path, tries: u32) -> bool {
     false
 }
 
-/// The cgroup that holds every VM's and gVisor container's cgroup.
 pub fn cgroups() -> PathBuf {
     Path::new(CGROUP_ROOT).join(CGROUP_PARENT)
 }
 
-/// The cgroup of the process that kills the VMs if the server dies. Not
-/// under [`cgroups`], and not in the server's own cgroup.
 pub fn guard_cgroup() -> PathBuf {
     Path::new(CGROUP_ROOT).join(format!("{CGROUP_PARENT}-guard"))
 }
 
-/// Kills every VM and gVisor process of this server at once, without an
-/// async runtime, and waits up to `wait` until they are gone. False if
-/// some are left.
 pub fn kill_all_now(wait: Duration) -> bool {
     kill_children(&cgroups(), wait)
 }
@@ -399,7 +327,6 @@ fn kill_children(parent: &Path, wait: Duration) -> bool {
     }
 }
 
-/// A jail directory being filled before Firecracker starts.
 pub struct Jail {
     id: String,
     uid: u32,
@@ -431,14 +358,11 @@ impl Jail {
         &self.root
     }
 
-    /// Shares a read-only file with the jail without copying it.
     pub fn link(&self, src: &Path, name: &str) -> Result<()> {
         std::fs::hard_link(src, self.root.join(name))
             .with_context(|| format!("link {} into jail {}", src.display(), self.id))
     }
 
-    /// Gives the jail its own copy of a disk. Holes stay holes, so a mostly
-    /// empty 20 GiB disk copies quickly.
     pub async fn copy_disk(&self, src: &Path, name: &str) -> Result<()> {
         let dest = self.root.join(name);
         let (src, dest_str) = (src.to_string_lossy(), dest.to_string_lossy());
@@ -450,7 +374,6 @@ impl Jail {
         self.give(name)
     }
 
-    /// Makes a file in the jail owned by the jailed Firecracker user.
     pub fn give(&self, name: &str) -> Result<()> {
         chown(self.root.join(name), Some(self.uid), Some(self.uid))?;
         Ok(())
@@ -477,21 +400,17 @@ pub struct Vm {
 #[derive(Default)]
 struct Lift {
     count: u32,
-    /// `memory.high` and `memory.max` as they were before the lift.
     old: [String; 2],
 }
 
 const MEMORY_FILES: [&str; 2] = ["memory.high", "memory.max"];
 
-/// From `Vm::lift_memory_max`. Dropping it puts the limit back once no
-/// other guard is left.
 pub struct MemoryLift {
     cgroup: PathBuf,
     lift: Arc<Mutex<Lift>>,
 }
 
 impl MemoryLift {
-    /// Never puts the limit back, for a VM that is about to stop.
     pub fn keep(self) {
         std::mem::forget(self);
     }
@@ -525,8 +444,7 @@ impl Vm {
         );
         let mut command = Command::new(&host.jailer);
         if host.ksm {
-            // SAFETY: prctl is async-signal-safe. The jailer and Firecracker
-            // keep the setting across fork and exec (Linux 6.7 and later).
+            // SAFETY: prctl is async-signal-safe and persists across jailer/Firecracker fork and exec on Linux 6.7+.
             unsafe {
                 command.pre_exec(|| {
                     if nix::libc::prctl(PR_SET_MEMORY_MERGE, 1, 0, 0, 0) != 0 {
@@ -541,9 +459,6 @@ impl Vm {
             .as_ref()
             .map(|pins| Box::new(pins.take(limits.vcpus)));
         if let Some(lease) = &lease {
-            // Every thread starts on the VM's CPUs; `pin_vcpus` then gives
-            // each vCPU thread its own and lets the other threads run on
-            // any CPU.
             let set = lease.set()?;
             // SAFETY: sched_setaffinity is a plain syscall, safe after fork.
             unsafe {
@@ -585,7 +500,6 @@ impl Vm {
         Ok(vm)
     }
 
-    /// How Firecracker ended, if it has: the guest crashed or was killed.
     pub fn exited(&mut self) -> Option<String> {
         match self.child.try_wait() {
             Ok(Some(status)) => Some(format!("Firecracker exited with {status}")),
@@ -593,18 +507,12 @@ impl Vm {
         }
     }
 
-    /// Whether the vCPU threads must be pinned one by one once they exist:
-    /// the VM has more than one vCPU and its vCPUs are pinned.
     pub fn pins_each_vcpu(&self) -> bool {
         self.lease
             .as_ref()
             .is_some_and(|lease| lease.cpus.len() > 1)
     }
 
-    /// Moves each vCPU thread (`fc_vcpu <n>`) to its own CPU, and lets
-    /// Firecracker's other threads run on any CPU, so disk and network
-    /// emulation do not wait for the vCPUs. Call it once Firecracker has
-    /// made the vCPU threads, before they run if possible.
     pub fn pin_vcpus(&self) -> Result<()> {
         let Some(lease) = self.lease.as_ref() else {
             return Ok(());
@@ -659,30 +567,22 @@ impl Vm {
         self.jail.uid()
     }
 
-    /// Firecracker's process ID. The jailer runs it in its own process.
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
     }
 
-    /// The VM was loaded from the file `vm.mem` in its jail with dirty page
-    /// tracking, and no snapshot was taken since: a diff snapshot over that
-    /// file is complete.
     pub fn set_dirty_tracked(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
-    /// Whether a diff snapshot can be taken, and forgets it: any snapshot
-    /// resets the dirty pages.
     pub fn take_dirty_tracked(&self) -> bool {
         self.dirty.swap(false, Ordering::SeqCst)
     }
 
-    /// Serves the VM's memory with `pager` until the VM stops.
     pub fn set_pager(&mut self, pager: Pager) {
         self.pager = Some(Box::new(pager));
     }
 
-    /// Keeps `lease` until the VM is dropped.
     pub fn set_huge_pages(&mut self, lease: HugeLease) {
         self.huge = Some(lease);
     }
@@ -695,11 +595,6 @@ impl Vm {
         self.pager.as_deref_mut()
     }
 
-    /// Removes the cgroup's memory limits until the last returned guard is
-    /// dropped. A snapshot's memory file is page cache charged to the VM:
-    /// at the limit every page would wait for the disk, and while the
-    /// pages are dirty the kernel cannot drop them, so a running VM at its
-    /// limit is killed.
     pub fn lift_memory_max(&self) -> Result<MemoryLift> {
         let cgroup = Path::new(CGROUP_ROOT)
             .join(CGROUP_PARENT)
@@ -771,11 +666,8 @@ impl Vm {
         Ok(())
     }
 
-    /// Stops Firecracker and removes its jail, cgroup and network.
     pub async fn stop(mut self) {
-        // First, so the pager does not report the VM as lost.
         drop(self.pager.take());
-        // `kill` also waits for the process to exit, so its cgroup is empty.
         let _ = self.child.kill().await;
         let cgroup = Path::new(CGROUP_ROOT)
             .join(CGROUP_PARENT)
@@ -829,7 +721,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `cpus` CPUs, `per_l3` to each L3 cache.
     fn pins(cpus: usize, per_l3: usize) -> Arc<CpuPins> {
         Arc::new(CpuPins {
             used: Mutex::new(

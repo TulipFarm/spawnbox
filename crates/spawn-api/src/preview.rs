@@ -1,11 +1,3 @@
-//! Published ports: the `/ports` API and the preview listener that forwards
-//! HTTP and WebSocket traffic into sandboxes.
-//!
-//! The preview listener routes by the first label of `Host`
-//! (`3000-sbx-...`). Each request opens a stream to the guest agent over
-//! vsock, which connects to the port inside the VM, so servers bound to
-//! localhost work and no sandbox address is exposed.
-
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Request, State};
 use axum::http::uri::PathAndQuery;
@@ -115,7 +107,6 @@ async fn proxy(State(app): State<AppState>, mut req: Request) -> Response {
         return plain(StatusCode::NOT_FOUND, "no published port at this address");
     };
     let https = app.preview_url.starts_with("https://");
-    // Taken on every port, so a sandbox's apps never see a session token.
     let session_cookie = take_cookie(&mut req, session::COOKIE);
     match published.access {
         Access::Public | Access::Gateway => {}
@@ -145,21 +136,15 @@ async fn proxy(State(app): State<AppState>, mut req: Request) -> Response {
             }
         }
     }
-    // Counted like forwarded requests, so a drain waits for previews too,
-    // and a draining sandbox does not wake.
     let in_flight = match app.gateway.admit(&id) {
         Ok(in_flight) => in_flight,
         Err(error) => return plain(StatusCode::SERVICE_UNAVAILABLE, &error.message),
     };
-    // Only now, so that requests without access cannot wake a sandbox.
-    // Preview visitors have no API key, so their wakes have no actor. On a
-    // primary, a cold sandbox starts here: its volumes are gathered first.
     if matches!(app.role, crate::fleet::Role::Primary(_))
         && let Err(error) = crate::fleet::primary::wake_cold(&app, &id, true).await
     {
         return plain(StatusCode::SERVICE_UNAVAILABLE, &error.message);
     }
-    // A start on a worker may have finished meanwhile.
     if let Some(node) = crate::fleet::primary::node_of(&app, &id) {
         return crate::fleet::primary::forward(&app, &node, req, Some("preview")).await;
     }
@@ -189,10 +174,6 @@ async fn proxy(State(app): State<AppState>, mut req: Request) -> Response {
     .unwrap_or_else(|error| plain(StatusCode::BAD_GATEWAY, &error.message))
 }
 
-/// A private port takes an API key with `sandboxes:read`, or a browser
-/// session token for this sandbox's port: first as a `?spawnbox_session=` link,
-/// which is traded for a cookie, then as that cookie. Returns the response
-/// to send instead of forwarding, if any.
 fn private_access(
     app: &App,
     req: &mut Request,
@@ -259,7 +240,6 @@ fn private_access(
     None
 }
 
-/// Why `caller` may not see sandbox `id`'s private ports, if it may not.
 fn refused(app: &App, caller: &Caller, id: &str) -> Option<Response> {
     let tenant = match app.db.get_sandbox(id) {
         Ok(sandbox) => sandbox.map(|s| s.tenant),
@@ -280,9 +260,6 @@ fn refused(app: &App, caller: &Caller, id: &str) -> Option<Response> {
     None
 }
 
-/// A link with `?spawnbox_token=` becomes a cookie and a redirect to the
-/// same URL without the token, so it does not stay in history or reach the
-/// app. Returns `None` if the request carries no token.
 fn trade_token(req: &Request, token: &str, expires_at: i64, https: bool) -> Option<Response> {
     let query = req.uri().query()?;
     let (given, rest) = ports::take_param(query, TOKEN_PARAM);
@@ -303,8 +280,6 @@ fn trade_token(req: &Request, token: &str, expires_at: i64, https: bool) -> Opti
     )
 }
 
-/// A redirect to the request's path with query `rest` that sets cookie
-/// `name`.
 fn with_cookie(
     req: &Request,
     rest: &str,
@@ -328,11 +303,6 @@ fn with_cookie(
     Some(response)
 }
 
-/// Removes Spawnbox credentials from a request for any port, so the app
-/// never sees them: the `spawnbox_session` link parameter, the
-/// `spawnbox_preview` cookie, and an `Authorization` header that holds an
-/// API key or a session token that `is_session` accepts. Other
-/// `Authorization` values belong to the app.
 fn scrub(req: &mut Request, is_session: impl Fn(&str) -> bool) {
     take_cookie(req, COOKIE);
     if let Some(query) = req.uri().query()
@@ -372,7 +342,6 @@ fn scrub(req: &mut Request, is_session: impl Fn(&str) -> bool) {
     }
 }
 
-/// Removes cookie `name`, so the app never sees it, and returns its value.
 fn take_cookie(req: &mut Request, name: &str) -> Option<String> {
     let mut found = None;
     let mut kept = Vec::new();
@@ -398,7 +367,6 @@ fn take_cookie(req: &mut Request, name: &str) -> Option<String> {
     found
 }
 
-/// Opens a tunnel to `port` in the guest.
 pub(crate) async fn dial(
     channel: Channel,
     port: u16,
@@ -433,10 +401,6 @@ pub(crate) async fn dial(
     Ok((tx, output))
 }
 
-/// Sends one request to the guest port over a fresh tunnel. Upgraded
-/// connections (WebSocket) are spliced through the same tunnel. `hold` is
-/// kept until the response and any upgraded connection are done.
-/// `forwarded` is the host and scheme to put in `X-Forwarded-*`.
 pub(crate) async fn forward(
     channel: Channel,
     hold: impl Send + 'static,
@@ -446,8 +410,6 @@ pub(crate) async fn forward(
 ) -> Result<Response, ApiError> {
     let (tx, output) = dial(channel, port).await?;
     let (ours, theirs) = tokio::io::duplex(BUFFER);
-    // The tunnel, and so the sandbox, is busy until the response and any
-    // upgraded connection are done.
     tokio::spawn(async move {
         let _hold = hold;
         pump(theirs, tx, output).await;
@@ -499,8 +461,6 @@ pub(crate) async fn forward(
     Ok(response.map(Body::new))
 }
 
-/// Copies bytes between the local end of the tunnel and the guest stream
-/// until either side closes.
 async fn pump(io: DuplexStream, input: mpsc::Sender<PortInput>, mut output: Streaming<PortOutput>) {
     let (mut read, mut write) = tokio::io::split(io);
     let up = async move {

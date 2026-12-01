@@ -1,11 +1,3 @@
-//! Empties workers so their machines can be stopped. A retirement stops
-//! new sandboxes going to the worker, moves its sandboxes and volumes away
-//! (or waits for them to end), and marks it `ready_to_terminate` only once
-//! the worker itself reports that it is empty. The autoscaler's hook, or
-//! the operator's own tools, then stop the machine and remove the node.
-//! It runs on every primary that leads, with or without a hook, and picks
-//! up retirements a previous leader started.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,17 +14,12 @@ use crate::runtime::now_ms;
 use crate::server::{App, AppState};
 
 const TICK: Duration = Duration::from_secs(5);
-/// Calls that placed a sandbox or started a move before the retirement may
-/// still finish this long after it; a new leader does not know of them.
 pub const SETTLE_MS: i64 = 3 * 60_000;
-/// Wait this long after a pass that left sandboxes behind before the next.
 const RETRY_MS: i64 = 60_000;
 
-/// Forwarded creates, forks and moves to each node that have not ended.
 #[derive(Default)]
 pub struct Busy(Mutex<HashMap<String, usize>>);
 
-/// Held while a call may put a sandbox on a node.
 pub struct BusyGuard<'a> {
     busy: &'a Busy,
     node: String,
@@ -70,18 +57,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 enum Pass {
     Running,
-    /// When it ended, and whether it moved everything.
-    Done {
-        at: i64,
-        failed: u32,
-    },
+    Done { at: i64, failed: u32 },
 }
 
-/// The retirer's state in this process.
 #[derive(Default)]
 pub struct Retirer {
     passes: Mutex<HashMap<String, Pass>>,
-    /// What each open retirement still waits for, as of the last tick.
     waiting: Mutex<HashMap<String, Vec<&'static str>>>,
     wake: Notify,
 }
@@ -91,13 +72,11 @@ impl Retirer {
         self.wake.notify_one();
     }
 
-    /// What `node`'s retirement waits for; empty if unknown.
     pub fn waiting_for(&self, node: &str) -> Vec<&'static str> {
         lock(&self.waiting).get(node).cloned().unwrap_or_default()
     }
 }
 
-/// Starts the retirer on a primary.
 pub fn start(app: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -115,15 +94,12 @@ pub fn start(app: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// What a retirement still waits for, in the order they usually clear.
 #[derive(Default)]
 struct Check {
     sandboxes: usize,
     volumes: usize,
     busy: usize,
-    /// Since the retirement began.
     elapsed_ms: i64,
-    /// The node's last accepted heartbeat.
     last_seen: Option<i64>,
 }
 
@@ -142,8 +118,6 @@ impl Check {
         if self.elapsed_ms < SETTLE_MS {
             out.push("settle");
         }
-        // The heartbeat must come after the settle time, so that it shows
-        // every sandbox a late call may have made there.
         if self.last_seen.is_none_or(|t| t < r.created_at + SETTLE_MS) {
             out.push("heartbeat");
         }
@@ -222,12 +196,9 @@ fn tick(app: &AppState) -> Result<()> {
 
 enum PassState {
     Moving,
-    /// The last pass ended with work left; this many moves failed.
     Blocked(u32),
 }
 
-/// Starts a pass to move `node`'s sandboxes and volumes away if none ran
-/// in this process yet, or the last one left some behind a while ago.
 fn next_pass(
     app: &AppState,
     retirer: &Retirer,
@@ -250,8 +221,6 @@ fn next_pass(
         let result = migrate::drain(Arc::clone(&app), id.clone(), Origin::system()).await;
         if let Ok(p) = super::primary::primary(&app) {
             if result.skipped {
-                // A `:drain` pass had the node; look again on the next
-                // tick, not at once, which would only find it busy again.
                 lock(&p.retirer.passes).remove(&id);
                 return;
             } else {
@@ -269,7 +238,6 @@ fn next_pass(
     PassState::Moving
 }
 
-/// Forgets passes of nodes that are no longer retiring.
 pub fn forget(app: &App, node: &str) {
     if let Ok(p) = super::primary::primary(app) {
         lock(&p.retirer.passes).remove(node);

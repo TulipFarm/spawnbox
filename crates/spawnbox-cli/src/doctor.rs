@@ -9,7 +9,6 @@ struct Check {
     result: Outcome,
 }
 
-/// A warning does not fail the run.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Pass(String),
@@ -97,8 +96,6 @@ fn require_architecture(arch: &str) -> Result<String, String> {
     }
 }
 
-/// Firecracker with a working KVM; otherwise gVisor, which needs no KVM
-/// but isolates less.
 #[cfg(target_os = "linux")]
 fn check_backend() -> Result<String, String> {
     use std::fs::OpenOptions;
@@ -167,14 +164,10 @@ fn require_controllers(controllers: &str) -> Result<String, String> {
     }
 }
 
-/// Paused sandboxes' memory and disks are stored in the data directory in
-/// plain, so it should be on an encrypted disk.
 #[cfg(target_os = "linux")]
 fn check_encryption(data_dir: &Path) -> Outcome {
     use disk::{Host, SysFs};
 
-    // The directory may not exist yet: the disk is that of its nearest
-    // parent that does.
     let Some(path) = data_dir.ancestors().find_map(|p| p.canonicalize().ok()) else {
         return Outcome::Warn(format!("cannot resolve {}", data_dir.display()));
     };

@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Downloads a pinned gVisor release (runsc and its gvisor-bin helpers) into
-# a directory and checks its SHA-512 sum. Hosts without KVM run sandboxes
-# with it.
 set -euo pipefail
 
 GVISOR_VERSION="20261102.0"

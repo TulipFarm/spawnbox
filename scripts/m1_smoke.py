@@ -44,7 +44,6 @@ MODE = sys.argv[3] if len(sys.argv) > 3 else "api"
 URL = urllib.parse.urlsplit(BASE)
 report = {"checks": []}
 
-
 def request(method, path, body=None, key=KEY, accept="application/json", timeout=120, headers=None):
     conn = http.client.HTTPConnection(URL.hostname, URL.port, timeout=timeout)
     headers = {"Accept": accept, **(headers or {})}
@@ -64,13 +63,11 @@ def request(method, path, body=None, key=KEY, accept="application/json", timeout
         parsed = raw.decode(errors="replace")
     return resp.status, parsed
 
-
 def check(name, ok, detail=None):
     report["checks"].append(name)
     if not ok:
         print(json.dumps(report, indent=2))
         sys.exit(f"FAILED: {name}: {detail!r}")
-
 
 def expect_error(name, status, body, want_status, want_code):
     ok = (
@@ -81,19 +78,16 @@ def expect_error(name, status, body, want_status, want_code):
     )
     check(name, ok, (status, body))
 
-
 def create(body=None):
     status, sandbox = request("POST", "/v1/sandboxes", body or {})
     check("create returns 201", status == 201, (status, sandbox))
     check("create is running", sandbox["state"] == "running", sandbox)
     return sandbox
 
-
 def run(sandbox_id, cmd, **fields):
     status, body = request("POST", f"/v1/sandboxes/{sandbox_id}/exec", {"cmd": cmd, **fields})
     check(f"exec {cmd[:40]!r} returns 200", status == 200, (status, body))
     return body
-
 
 def sse(sandbox_id, cmd, read_events=None):
     """Returns [(seconds since request, event, data)]. Stops after
@@ -137,9 +131,7 @@ def sse(sandbox_id, cmd, read_events=None):
     conn.close()
     return events
 
-
 def api_checks():
-    # Health and auth.
     conn = http.client.HTTPConnection(URL.hostname, URL.port, timeout=10)
     conn.request("GET", "/healthz")
     check("healthz", conn.getresponse().status == 200)
@@ -153,7 +145,6 @@ def api_checks():
     )
     expect_error("unknown endpoint", *request("GET", "/v1/nope"), 404, "not_found")
 
-    # Bad create requests fail before a VM starts.
     expect_error(
         "unknown template",
         *request("POST", "/v1/sandboxes", {"template": "node22"}),
@@ -168,7 +159,6 @@ def api_checks():
     )
     expect_error("bad json", *request("POST", "/v1/sandboxes", b"{"), 400, "invalid_request")
 
-    # Create, get, exec.
     a = create({"labels": {"suite": "m1"}, "env": {"GREETING": "hi"}, "timeout_s": 600})
     check("timings are returned", set(a["timings_ms"]) == {"prepare", "restore", "fixups", "total"}, a)
     check("created_at format", a["created_at"].endswith("Z") and len(a["created_at"]) == 24, a)
@@ -228,7 +218,6 @@ def api_checks():
     )
     check("metadata blocked", out["stdout"] == "blocked\n", out)
 
-    # SSE streams output as it happens and keeps split characters whole.
     events = sse(a["id"], "for i in 1 2 3; do echo line$i; sleep 0.3; done; printf '\\xe2'; sleep 0.2; printf '\\x82\\xac'")
     stdout = "".join(d["text"] for _, e, d in events if e == "stdout")
     exits = [d for _, e, d in events if e == "exit"]
@@ -236,20 +225,17 @@ def api_checks():
     check("sse exit", exits and exits[0]["exit_code"] == 0, events)
     check("sse streams before exit", events[0][0] + 0.5 < events[-1][0], events)
 
-    # Closing an SSE stream kills the command.
     events = sse(a["id"], "echo started; sleep 30; touch /workspace/not-killed", read_events=1)
     check("sse first event", events and events[0][2]["text"] == "started\n", events)
     time.sleep(1)
     out = run(a["id"], "pgrep -x sleep || echo none")
     check("disconnect kills the command", out["stdout"] == "none\n", out)
 
-    # Two sandboxes do not share files.
     b = create()
     run(a["id"], "echo secret > /workspace/a.txt")
     out = run(b["id"], "test -e /workspace/a.txt && echo shared || echo isolated")
     check("sandboxes are isolated", out["stdout"] == "isolated\n", out)
 
-    # Listing pages through sandboxes.
     status, page = request("GET", "/v1/sandboxes?limit=1")
     check("list first page", status == 200 and len(page["sandboxes"]) == 1 and page["next_cursor"], page)
     status, page2 = request("GET", f"/v1/sandboxes?limit=1&cursor={page['next_cursor']}")
@@ -260,7 +246,6 @@ def api_checks():
     )
     expect_error("bad list state", *request("GET", "/v1/sandboxes?state=nope"), 400, "invalid_request")
 
-    # Parallel creates.
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
         parallel = list(pool.map(lambda _: create(), range(5)))
     check("parallel ids differ", len({s["id"] for s in parallel}) == 5)
@@ -274,7 +259,6 @@ def api_checks():
         status, _ = request("DELETE", f"/v1/sandboxes/{s['id']}")
         check("delete parallel", status == 204, status)
 
-    # Sequential creates for a latency sample.
     sequential = []
     for _ in range(10):
         s = create()
@@ -290,7 +274,6 @@ def api_checks():
         for key in ("prepare", "restore", "fixups", "total")
     }
 
-    # Expiry.
     c = create({"timeout_s": 2})
     time.sleep(4)
     status, got = request("GET", f"/v1/sandboxes/{c['id']}")
@@ -302,7 +285,6 @@ def api_checks():
         "conflict",
     )
 
-    # Delete.
     for s in (a, b):
         status, _ = request("DELETE", f"/v1/sandboxes/{s['id']}")
         check("delete returns 204", status == 204, status)
@@ -314,7 +296,6 @@ def api_checks():
     expect_error("malformed id", *request("GET", "/v1/sandboxes/..%2f..%2fetc"), 404, "not_found")
     status, page = request("GET", "/v1/sandboxes")
     check("nothing left running", page["sandboxes"] == [], page)
-
 
 def raw(method, path, body=None, timeout=300):
     """Like `request`, but sends and returns bytes."""
@@ -328,11 +309,9 @@ def raw(method, path, body=None, timeout=300):
     conn.close()
     return resp.status, data
 
-
 def files_path(sandbox_id, path, **params):
     query = urllib.parse.urlencode({"path": path, **params})
     return f"/v1/sandboxes/{sandbox_id}/files?{query}"
-
 
 def wait_build(name, build_id, limit_s=1200):
     deadline = time.monotonic() + limit_s
@@ -344,7 +323,6 @@ def wait_build(name, build_id, limit_s=1200):
         if time.monotonic() > deadline:
             check(f"build {name} finishes in time", False, build)
         time.sleep(2)
-
 
 def template_checks():
     status, page = request("GET", "/v1/templates")
@@ -369,7 +347,6 @@ def template_checks():
     )
     expect_error("unknown template get", *request("GET", "/v1/templates/nope"), 404, "not_found")
 
-    # A template with setup (as root, with network) and warmup (as user).
     spec = {
         "name": "smoke-jq",
         "setup": [
@@ -426,7 +403,6 @@ def template_checks():
     for s in (t, t2):
         request("DELETE", f"/v1/sandboxes/{s['id']}")
 
-    # A failing setup step.
     status, put = request("POST", "/v1/templates", {"name": "smoke-broken", "setup": ["echo before-fail; exit 7"]})
     check("put broken template", status == 202, (status, put))
     build = wait_build("smoke-broken", put["build"]["id"])
@@ -449,9 +425,7 @@ def template_checks():
     )
     report["template_build_id"] = build_id
 
-
 def file_checks(sid):
-    # Small binary round trip; relative paths go under /workspace.
     blob = bytes(range(256)) * 4
     status, info = request("PUT", files_path(sid, "bin/data.bin"), blob)
     check("write file", status == 200 and info["size"] == len(blob) and info["kind"] == "file", (status, info))
@@ -461,7 +435,6 @@ def file_checks(sid):
     out = run(sid, "stat -c '%U %s' /workspace/bin/data.bin")
     check("file belongs to user", out["stdout"] == f"user {len(blob)}\n", out)
 
-    # 50 MB streams both ways.
     big = os.urandom(50 * 1024 * 1024)
     started = time.monotonic()
     status, info = request("PUT", files_path(sid, "/tmp/big.bin"), big)
@@ -475,14 +448,12 @@ def file_checks(sid):
     check("guest sees the same bytes", out["stdout"].strip() == hashlib.sha256(big).hexdigest(), out)
     report["files_50mb_s"] = {"upload": round(up, 2), "download": round(down, 2)}
 
-    # Overwrite keeps the mode.
     run(sid, "printf old > /workspace/script.sh && chmod 755 /workspace/script.sh")
     status, info = request("PUT", files_path(sid, "script.sh"), b"#!/bin/sh\necho new\n")
     check("overwrite keeps mode", status == 200 and info["mode"] == "0755", info)
     out = run(sid, "./script.sh")
     check("overwritten file runs", out["stdout"] == "new\n", out)
 
-    # Empty files and listings.
     status, info = request("PUT", files_path(sid, "empty"), b"")
     check("write empty file", status == 200 and info["size"] == 0, (status, info))
     status, listing = request("GET", files_path(sid, "/workspace"))
@@ -493,7 +464,6 @@ def file_checks(sid):
         listing,
     )
 
-    # Users and permissions.
     expect_error("read root-only file", *request("GET", files_path(sid, "/etc/shadow")), 403, "forbidden")
     status, data = raw("GET", files_path(sid, "/etc/shadow", user="root"))
     check("root reads root-only file", status == 200 and b"root:" in data, status)
@@ -503,7 +473,6 @@ def file_checks(sid):
     out = run(sid, "stat -c %U /etc/spawn-smoke")
     check("root file owner", out["stdout"] == "root\n", out)
 
-    # Errors.
     expect_error("missing file", *request("GET", files_path(sid, "/nope")), 404, "not_found")
     expect_error("missing path", *request("GET", f"/v1/sandboxes/{sid}/files"), 400, "invalid_request")
     expect_error("unknown file user", *request("GET", files_path(sid, "x", user="nobody2")), 400, "invalid_request")
@@ -515,7 +484,6 @@ def file_checks(sid):
         "not_found",
     )
 
-    # Delete.
     status, _ = request("DELETE", files_path(sid, "empty"))
     check("delete file", status == 204, status)
     expect_error("delete non-empty dir", *request("DELETE", files_path(sid, "bin")), 409, "conflict")
@@ -523,24 +491,18 @@ def file_checks(sid):
     check("delete dir recursively", status == 204, status)
     expect_error("deleted dir", *request("GET", files_path(sid, "bin")), 404, "not_found")
 
-
 def curl(sandbox_id, args, timeout_s=20):
     """Runs curl in the sandbox. Returns (exit code, stdout)."""
     out = run(sandbox_id, f"curl -sS -m {timeout_s} {args}")
     return out["exit_code"], out["stdout"]
 
-
-# A DNS query for example.com sent straight to 8.8.8.8 over UDP. Prints the
-# number of reply bytes.
 UDP_DNS = (
     "exec 3<>/dev/udp/8.8.8.8/53; "
     "printf '\\022\\064\\001\\000\\000\\001\\000\\000\\000\\000\\000\\000\\007\\145\\170\\141\\155\\160\\154\\145\\003\\143\\157\\155\\000\\000\\001\\000\\001' >&3; "
     "timeout 3 head -c 12 <&3 | wc -c"
 )
 
-
 def egress_checks():
-    # Secrets API. Values are write-only.
     value = "s3cret-" + os.urandom(8).hex()
     spec = {
         "name": "echo_token",
@@ -607,7 +569,6 @@ def egress_checks():
     )
     check("create git secret", status == 201 and made["username"] == "x-access-token", (status, made))
 
-    # The sandbox only sees placeholders; the proxy swaps in the value.
     s = create({"secrets": ["echo_token", "git_token"]})
     sid = s["id"]
     check("view lists secrets", s["secrets"] == ["echo_token", "git_token"], s)
@@ -616,10 +577,7 @@ def egress_checks():
     lines = out["stdout"].split()
     check("env has placeholders", len(lines) == 3 and all(x.startswith("sbx_ph_") for x in lines[:2]), out)
     check("env points at the CA bundle", lines[2] == "/etc/ssl/certs/ca-certificates.crt", out)
-    # The pattern goes on stdin: sudo copies its command line into the
-    # environment of what it runs.
     out = run(sid, f"echo {value} | sudo grep -rqsF -f - /proc/*/environ /etc /workspace; echo $?")
-    # With -q, grep exits 0 on any match, even if some files were unreadable.
     check("value is not in the sandbox", out["stdout"] in ("1\n", "2\n"), out)
 
     code, body = curl(sid, "https://postman-echo.com/headers")
@@ -638,7 +596,6 @@ def egress_checks():
     )
     code, body = curl(sid, '-u "x-access-token:$GIT_TOKEN" https://postman-echo.com/headers')
     basic = base64.b64encode(f"x-access-token:{git_value}".encode()).decode()
-    # git_https and http_header both target Authorization; the header sent wins.
     check("git secret in basic auth", code == 0 and f"Basic {basic}" in body, (code, body))
     out = run(sid, UDP_DNS)
     check("allow_all relays UDP", out["stdout"].strip() == "12", out)
@@ -655,7 +612,6 @@ def egress_checks():
     check("running sandbox gets rotated value", f"Bearer {value}-v2" in body, (code, body))
     request("DELETE", f"/v1/sandboxes/{sid}")
 
-    # Allowlist: only listed names on 80 and 443.
     s = create({"egress": {"mode": "allowlist", "allow": ["example.com"]}})
     sid = s["id"]
     check("view shows allowlist", s["egress"] == {"mode": "allowlist", "allow": ["example.com"]}, s)
@@ -673,7 +629,6 @@ def egress_checks():
     check("allowlist refuses other names", out["stdout"].strip() == "", out)
     out = run(sid, "getent ahostsv4 example.com | awk '{print $1; exit}'")
     check("allowlist resolves listed names", out["stdout"].strip() != "", out)
-    # An address that is not example.com's: the proxy goes by the name.
     ip = "1.1.1.1"
     code, body = curl(sid, f"-k --resolve example.com:443:{ip} https://example.com")
     check("fake address goes to the named host", code == 0 and "Example Domain" in body, (code, body))
@@ -685,7 +640,6 @@ def egress_checks():
     check("allowlist drops UDP", out["stdout"].strip() == "0", out)
     request("DELETE", f"/v1/sandboxes/{sid}")
 
-    # deny_all: nothing leaves, not even DNS.
     s = create({"egress": {"mode": "deny_all"}})
     sid = s["id"]
     code, _ = curl(sid, "https://example.com", 5)
@@ -698,7 +652,6 @@ def egress_checks():
     check("delete secret", status == 204, status)
     request("DELETE", "/v1/secrets/git_token")
     expect_error("deleted secret", *request("GET", "/v1/secrets/echo_token"), 404, "not_found")
-
 
 class WebSocket:
     """A minimal WebSocket client: enough for the terminal and previews."""
@@ -779,7 +732,6 @@ class WebSocket:
             pass
         self.sock.close()
 
-
 class Terminal:
     """A terminal session: collects output and the final text frames."""
 
@@ -822,7 +774,6 @@ class Terminal:
         self.ws.sock.close()
         return self.messages[-1] if self.messages else None
 
-
 def terminal_checks(sid):
     t = Terminal(sid, cols=100, rows=30)
     check("terminal upgrades", t.ws.accepted, t.ws.head)
@@ -850,7 +801,6 @@ def terminal_checks(sid):
     last = t.finish()
     check("terminal runs a command", b"hi from root" in t.output and last["type"] == "exit" and last["exit_code"] == 0, (t.output, last))
 
-    # Leaving hangs up the terminal and its processes.
     t = Terminal(sid, cmd="echo $$ > /tmp/pty.pid; echo started; sleep 1000")
     check("long command starts", t.until("started"), t.output)
     t.ws.close()
@@ -866,7 +816,6 @@ def terminal_checks(sid):
     ws = WebSocket(URL.hostname, URL.port, f"/v1/sandboxes/{sid}/pty?user=nobody2", {"Authorization": "Bearer " + KEY})
     check("terminal checks the user", ws.status == 400, ws.head)
     ws.sock.close()
-
 
 def git_checks(sid):
     status, got = request("POST", f"/v1/sandboxes/{sid}/git:clone", {"url": "https://github.com/octocat/Hello-World"})
@@ -914,9 +863,6 @@ def git_checks(sid):
     check("clone from a host outside the allowlist fails", status == 400, (status, got))
     request("DELETE", f"/v1/sandboxes/{s['id']}")
 
-
-# Serves on 127.0.0.1:3000 and 3001. GET returns the headers it saw;
-# /sse streams two events; an Upgrade request switches to echoing bytes.
 PREVIEW_APP = r"""
 import json, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -968,7 +914,6 @@ for s in servers[1:]:
 servers[0].serve_forever()
 """
 
-
 def preview_request(url, method="GET", path=None, headers=None, body=None):
     """Sends a request to the preview listener with the URL's host name."""
     preview = urllib.parse.urlsplit(os.environ["SPAWNBOX_PREVIEW"])
@@ -987,7 +932,6 @@ def preview_request(url, method="GET", path=None, headers=None, body=None):
     except json.JSONDecodeError:
         parsed = raw.decode(errors="replace")
     return resp.status, dict(resp.getheaders()), parsed
-
 
 def preview_checks(sid):
     run(sid, f"cat > /tmp/app.py <<'EOF'\n{PREVIEW_APP}\nEOF")
@@ -1009,7 +953,6 @@ def preview_checks(sid):
     status, _, got = preview_request(pub["url"], method="POST", path="/echo", body=b"shout", headers={"Content-Type": "text/plain"})
     check("preview POST body", status == 200 and got == "SHOUT", (status, got))
 
-    # Server-sent events arrive as they are written.
     preview = urllib.parse.urlsplit(os.environ["SPAWNBOX_PREVIEW"])
     conn = http.client.HTTPConnection(preview.hostname, preview.port, timeout=30)
     started = time.monotonic()
@@ -1021,7 +964,6 @@ def preview_checks(sid):
     conn.close()
     check("preview streams SSE", first.startswith(b"data: 1") and first_s < 0.9 and b"data: 2" in rest, (first, first_s, rest))
 
-    # Any upgrade (here: a byte reverser) is spliced through.
     sock = socket.create_connection((preview.hostname, preview.port), timeout=30)
     host = urllib.parse.urlsplit(pub["url"]).netloc
     sock.sendall(f"GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: reverse\r\nConnection: Upgrade\r\n\r\n".encode())
@@ -1094,23 +1036,19 @@ def preview_checks(sid):
     status, _, got = preview_request(pub["url"])
     check("deleted sandbox has no previews", status == 404, (status, got))
 
-
 def interactive_checks():
     s = create({"template": "smoke-jq"})
     terminal_checks(s["id"])
     git_checks(s["id"])
     preview_checks(s["id"])
 
-
 def stamp(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-
 
 def get_sandbox(sid):
     status, got = request("GET", f"/v1/sandboxes/{sid}")
     check("get sandbox", status == 200, (status, got))
     return got
-
 
 def pause(sid, name="pause"):
     started = time.monotonic()
@@ -1123,7 +1061,6 @@ def pause(sid, name="pause"):
     )
     return got, elapsed
 
-
 def pause_checks():
     s = create({"template": "smoke-jq", "timeout_s": 900})
     sid = s["id"]
@@ -1134,7 +1071,6 @@ def pause_checks():
     run(sid, "for i in $(seq 50); do curl -s -o /dev/null localhost:3000 && break; sleep 0.2; done")
     status, pub = request("POST", f"/v1/sandboxes/{sid}/ports", {"port": 3000, "access": "public"})
     check("publish before pause", status == 200, (status, pub))
-    # Caches the gateway's MAC address in the guest before the pause.
     run(sid, "timeout 5 getent hosts example.com")
     before = get_sandbox(sid)
 
@@ -1193,8 +1129,6 @@ def pause_checks():
     out = run(sid, "head -c 600M /dev/urandom > /dev/shm/fill && md5sum < /dev/shm/fill")
     _, pause_s = pause(sid, "pause with most memory in use")
     report["pause_full_s"] = round(pause_s, 3)
-    # Mostly disk speed: Firecracker flushes the disks, which waits for
-    # earlier pauses' memory files on the same file system.
     check("pause with most memory in use finishes", pause_s < 60, pause_s)
     again = run(sid, "md5sum < /dev/shm/fill; rm /dev/shm/fill")
     check("memory survives a pause", again["stdout"] == out["stdout"], (out, again))
@@ -1238,7 +1172,6 @@ def pause_checks():
     pause(keep["id"])
     report["paused_id"] = keep["id"]
 
-
 def restart_checks(build_id, paused_id):
     got = get_sandbox(paused_id)
     check("paused sandbox survives a restart", got["state"] == "paused", got)
@@ -1259,7 +1192,6 @@ def restart_checks(build_id, paused_id):
         400,
         "invalid_request",
     )
-
 
 def tenant_checks():
     def as_key(key):
@@ -1327,12 +1259,10 @@ def tenant_checks():
     status, got = org("GET", "/v1/keys")
     check("list keys hides secrets", status == 200 and all("key" not in k for k in got["keys"]), (status, got))
 
-    # Scopes.
     expect_error("tenant key cannot list tenants", *acme("GET", "/v1/tenants"), 403, "forbidden")
     expect_error("tenant key cannot make keys", *acme("POST", "/v1/keys", {}), 403, "forbidden")
     expect_error("read-only key cannot create", *reader("POST", "/v1/sandboxes", {}), 403, "forbidden")
 
-    # Sandboxes belong to their tenant; the session cap applies.
     a = make(acme, name="tenant creates a sandbox")
     check("sandbox has its tenant", a["tenant"] == acme_id, a)
     lifetime = (
@@ -1373,7 +1303,6 @@ def tenant_checks():
     status, got = org("GET", f"/v1/sandboxes/{a['id']}")
     check("org sees tenant sandboxes", status == 200 and got["tenant"] == acme_id, (status, got))
 
-    # Private previews only open for keys that see the sandbox.
     status, pub = acme("POST", f"/v1/sandboxes/{a['id']}/ports", {"port": 3000, "access": "private"})
     check("publish a private port", status == 200, (status, pub))
     status, _, got = preview_request(pub["url"], headers={"Authorization": "Bearer " + beta.key})
@@ -1381,13 +1310,11 @@ def tenant_checks():
     status, _, got = preview_request(pub["url"], headers={"Authorization": "Bearer " + acme.key})
     check("own key passes the preview check", status not in (401, 403, 404), (status, got))
 
-    # The tenant's egress policy applies on top of the sandbox's.
     out = sh(acme, a["id"], "curl -s -o /dev/null -w '%{http_code}' -m 15 https://example.com/")
     check("tenant allowlist allows", out["stdout"] == "200", out)
     out = sh(acme, a["id"], "curl -s -o /dev/null -w '%{http_code}' -m 15 https://github.com/ || true")
     check("tenant allowlist blocks", out["stdout"] != "200", out)
 
-    # Paused sandboxes do not count; resuming is admitted like a create.
     status, got = acme("POST", f"/v1/sandboxes/{a['id']}:pause")
     check("tenant pauses", status == 200 and got["state"] == "paused", (status, got))
     b = make(acme, name="paused sandboxes free the quota")
@@ -1398,7 +1325,6 @@ def tenant_checks():
     status, got = acme("POST", f"/v1/sandboxes/{a['id']}:resume")
     check("resume within quota", status == 200 and got["state"] == "running", (status, got))
 
-    # Secrets: own ones, and org-wide ones read-only.
     secret = lambda name, value: {"name": name, "type": "http_header", "value": value, "allowed_hosts": ["example.com"]}
     status, got = org("POST", "/v1/secrets", secret(f"smoke-org-{suffix}", "org-value"))
     check("org-wide secret", status == 201 and got["tenant"] is None, (status, got))
@@ -1423,7 +1349,6 @@ def tenant_checks():
     status, got = org("GET", f"/v1/secrets/smoke-org-{suffix}?tenant={acme_id}")
     check("org reads in a tenant's namespace", status == 200 and got["tenant"] == acme_id, (status, got))
 
-    # Templates: base is org-wide, a tenant's own are private.
     status, got = acme("GET", "/v1/templates/base")
     check("tenant reads base", status == 200 and got["tenant"] is None, (status, got))
     expect_error("tenant cannot delete base", *acme("DELETE", "/v1/templates/base"), 400, "invalid_request")
@@ -1451,7 +1376,6 @@ def tenant_checks():
     out = sh(acme, t["id"], "curl -s -m 15 -H 'X-Probe: 1' https://example.com/ -o /dev/null -w '%{http_code}'")
     check("tenant secret attaches", out["stdout"] == "200", out)
 
-    # A tenant with things left cannot be deleted.
     expect_error("delete default", *org("DELETE", "/v1/tenants/default"), 400, "invalid_request")
     expect_error("delete busy tenant", *org("DELETE", f"/v1/tenants/{acme_id}"), 409, "conflict")
     acme("DELETE", f"/v1/sandboxes/{t['id']}")
@@ -1482,8 +1406,6 @@ def tenant_checks():
         org("DELETE", f"/v1/secrets/{name}")
     status, _ = org("DELETE", f"/v1/tenants/{beta_id}")
     check("delete second tenant", status == 204, status)
-
-
 
 def event_checks():
     suffix = str(int(time.time()))[-6:]
@@ -1526,10 +1448,8 @@ def event_checks():
     status, got = request("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true"}, headers=step("bad step"))
     expect_error("step with a space", status, got, 400, "invalid_request")
 
-    # The sleep lets the proxy report closed connections while the step runs.
     net_cmd = (
         "curl -s -o /dev/null -w '%{http_code}\\n' https://example.com; "
-        # DNS refuses github.com; a fixed address lets the proxy block it.
         "curl -s -m 5 -o /dev/null --resolve github.com:443:1.1.1.1 https://github.com || echo blocked; "
         "curl -s https://postman-echo.com/headers >/dev/null; sleep 1"
     )
@@ -1597,7 +1517,6 @@ def event_checks():
     expect_error("bad since", *request("GET", base + "?since=yesterday"), 400, "invalid_request")
     expect_error("bad type", *request("GET", base + "?type=Exec!"), 400, "invalid_request")
 
-    # Live follow: a feed opened now sees the next exec.
     conn = http.client.HTTPConnection(URL.hostname, URL.port, timeout=30)
     conn.request("GET", f"{base}?follow=true&type=exec.finished",
                  headers={"Authorization": "Bearer " + KEY, "Accept": "text/event-stream"})
@@ -1614,7 +1533,6 @@ def event_checks():
     conn.close()
     check("follow gets the live event", seen and seen["attrs"]["exec_id"] == live["exec_id"], seen)
 
-    # Tenants only see their own events.
     tenant = f"evt-{suffix}"
     status, got = request("POST", "/v1/tenants", {"id": tenant})
     check("create tenant", status == 201, (status, got))
@@ -1652,7 +1570,6 @@ def event_checks():
     request("DELETE", f"/v1/keys/{rk['id']}")
     status, _ = request("DELETE", f"/v1/tenants/{tenant}")
     check("delete tenant", status == 204, status)
-
 
 def usage_checks():
     suffix = str(int(time.time()))[-6:]
@@ -1695,7 +1612,6 @@ def usage_checks():
     out = run_as(key, sid, "head -c 1048576 /dev/urandom > ~/written && "
                  "curl -sS -o /dev/null -w '%{http_code}' https://example.com")
     check("download", out["stdout"] == "200", out)
-    # Disks are measured every 10 s.
     deadline = time.monotonic() + 15
     time.sleep(3)
     got = usage()
@@ -1761,7 +1677,6 @@ def usage_checks():
     check("a deleted tenant's usage stays readable", got["usage"] and got["usage"][0]["sandbox"] == sid, got)
     got = usage("", as_key=KEY)
     check("org keys see every tenant", any(r["tenant"] == tenant for r in got["usage"]) and got["tenant"] is None, got)
-
 
 def volume_checks():
     expect_error("volume without name", *request("POST", "/v1/volumes", {}), 400, "invalid_request")
@@ -1894,12 +1809,10 @@ def volume_checks():
         check(f"delete volume {name}", status == 204, status)
     expect_error("deleted volume is gone", *request("GET", "/v1/volumes/smoke-data"), 404, "not_found")
 
-
 def run_as(key, sandbox_id, cmd):
     status, body = request("POST", f"/v1/sandboxes/{sandbox_id}/exec", {"cmd": cmd}, key=key)
     check(f"exec {cmd[:40]!r} returns 200", status == 200, (status, body))
     return body
-
 
 if MODE == "api":
     api_checks()

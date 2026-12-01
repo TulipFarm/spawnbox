@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# Builds what a Linux host needs to run sandboxes, into <dir>:
-#   bin/firecracker, bin/jailer  pinned Firecracker release
-#   bin/runsc, bin/gvisor-bin/   pinned gVisor release, for hosts without KVM
-#   vmlinux                      guest kernel
-#   rootfs.ext4                  Debian base disk with spawn-guest
-# Each part is rebuilt only when its inputs changed.
 set -euo pipefail
 
 out="${1:?usage: build-artifacts.sh <dir>}"

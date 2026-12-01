@@ -1,12 +1,3 @@
-//! Moving a sandbox to another host: pause it, copy its snapshot, resume
-//! it there. The primary runs every move; the hosts only export, import,
-//! release and abort when it asks.
-//!
-//! The copy is one zstd stream: a u32 header length and the header JSON,
-//! then for each file a u16 name length, the name and the file as a store
-//! blob, then a zero name length and the SHA-256 of everything before.
-//! A sandbox's volumes go with it, so it must be their only user.
-
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -35,10 +26,6 @@ use crate::runtime::now_ms;
 use crate::server::{App, AppState, parse};
 use crate::store::{Hashed, read_blob, write_blob};
 
-/// Files of a paused sandbox that are copied, for both backends, then its
-/// volumes by slot, then its base disk if it was unpacked from an image.
-/// The shared base disk is not copied: hosts with equal fingerprints have
-/// the same one.
 const FILES: [&str; 12] = [
     "vm.state",
     "vm.mem",
@@ -54,28 +41,21 @@ const FILES: [&str; 12] = [
     ROOTFS,
 ];
 const ROOTFS: &str = "rootfs.ext4";
-/// Where volume `slot` is in a package: after the 7 snapshot files.
 fn volume_file(slot: usize) -> &'static str {
     FILES[7 + slot]
 }
 const MAX_HEADER: u32 = 4 * 1024 * 1024;
-/// Largest file in a package.
 const MAX_FILE: u64 = 1 << 40;
 const ZSTD_LEVEL: i32 = 1;
 const CHUNK: usize = 256 * 1024;
-/// Tells the primary whether an exported sandbox ran before.
 const WAS_RUNNING: &str = "x-spawnbox-was-running";
-/// API calls for a moving sandbox wait this long for the move to end.
 const WAIT_FOR_MOVE: Duration = Duration::from_secs(120);
-/// A worker's report may be older than a move for this long.
 const MOVED_GRACE_MS: i64 = 60_000;
-/// The name of the primary as a move's target.
 pub const PRIMARY: &str = "primary";
 
 #[derive(Serialize, Deserialize)]
 struct Header {
     sandbox: db::Sandbox,
-    /// Holds env values in plain.
     saved: String,
     was_running: bool,
     fingerprint: String,
@@ -93,12 +73,10 @@ impl std::fmt::Debug for Header {
     }
 }
 
-/// The files of `dir` a package may hold.
 fn files_in(dir: &Path) -> Vec<(&'static str, PathBuf)> {
     FILES.iter().map(|name| (*name, dir.join(name))).collect()
 }
 
-/// Writes a package of `files` that exist.
 pub(super) fn write_package<H: Serialize>(
     out: impl Write,
     header: &H,
@@ -116,7 +94,6 @@ pub(super) fn write_package<H: Serialize>(
     for (name, path) in files {
         let file = match File::open(path) {
             Ok(file) => file,
-            // The reader checks that its backend's files are there.
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).with_context(|| format!("open {name}")),
         };
@@ -131,9 +108,6 @@ pub(super) fn write_package<H: Serialize>(
     Ok(())
 }
 
-/// Reads a package into the empty directory `dir`. `check` sees the
-/// header before any file is written. Only `known` files may be in it, and
-/// each of `required` must.
 pub(super) fn read_package<H: serde::de::DeserializeOwned>(
     input: impl Read,
     dir: &Path,
@@ -192,7 +166,6 @@ pub(super) fn read_package<H: serde::de::DeserializeOwned>(
     Ok(header)
 }
 
-/// Sends what a blocking task writes as a response body.
 pub(super) struct ChannelWriter {
     tx: mpsc::Sender<io::Result<Bytes>>,
     buf: Vec<u8>,
@@ -218,7 +191,6 @@ impl Write for ChannelWriter {
     }
 }
 
-/// Reads a request body from a blocking task.
 pub(super) struct ChannelReader {
     rx: mpsc::Receiver<io::Result<Bytes>>,
     chunk: Bytes,
@@ -255,8 +227,6 @@ pub(super) fn reader(body: Body) -> ChannelReader {
     }
 }
 
-/// Pauses sandbox `id` of this host, marks it moving, and streams its
-/// package.
 pub async fn export(app: &App, id: &str) -> Result<Response, ApiError> {
     let export = app.sandboxes.export(id).await?;
     let header = Header {
@@ -289,7 +259,6 @@ pub async fn export(app: &App, id: &str) -> Result<Response, ApiError> {
     Ok(resp)
 }
 
-/// Streams a package written by a blocking task.
 pub(super) fn stream_package<H: Serialize + Send + 'static>(
     what: String,
     header: H,
@@ -310,8 +279,6 @@ pub(super) fn stream_package<H: Serialize + Send + 'static>(
     Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
-/// Makes the sandbox in a package one of this host's; resumes it if it
-/// ran before.
 pub async fn import(app: &AppState, body: Body) -> Result<(), ApiError> {
     let staged = app.sandboxes.staging_dir().map_err(ApiError::internal)?;
     let result = import_into(app, body, &staged).await;
@@ -369,7 +336,6 @@ async fn import_into(app: &AppState, body: Body, staged: &Path) -> Result<(), Ap
         .adopt(header.sandbox, &header.saved, staged, header.was_running)
         .await;
     if adopted.is_err() {
-        // The source keeps its copy.
         for file in &volumes {
             let _ = std::fs::remove_file(file);
         }
@@ -388,12 +354,10 @@ fn link_or_copy(src: &Path, dest: &Path) -> Result<()> {
 #[serde(deny_unknown_fields)]
 struct One {
     id: String,
-    /// For release: where it runs now.
     #[serde(default)]
     node: Option<String>,
 }
 
-/// Fleet routes on a worker. Only the primary reaches them.
 pub async fn export_here(State(app): State<AppState>, body: Bytes) -> Response {
     let result = async {
         let one: One = parse(&body)?;
@@ -428,7 +392,6 @@ struct Evict {
     generation: i64,
 }
 
-/// Stops a persistent sandbox here and makes it cold, for a drain.
 pub async fn evict_here(State(app): State<AppState>, body: Bytes) -> Result<Json<Value>, ApiError> {
     let evict: Evict = parse(&body)?;
     let origin = Origin::system();
@@ -445,16 +408,12 @@ pub async fn abort_here(State(app): State<AppState>, body: Bytes) -> Result<Json
     Ok(Json(json!({})))
 }
 
-/// Sandboxes being moved, and those moved lately.
 #[derive(Default)]
 pub struct Moves {
-    /// API calls take a read lock; a move holds the write lock.
     moving: Mutex<HashMap<String, Arc<RwLock<()>>>>,
-    /// When each finished, so a heartbeat from before it ends nothing.
     moved: Mutex<HashMap<String, i64>>,
 }
 
-/// Held while a sandbox moves.
 pub struct Moving<'a> {
     moves: &'a Moves,
     id: String,
@@ -494,7 +453,6 @@ impl Moves {
         lock(&self.moving).contains_key(id)
     }
 
-    /// Waits until sandbox `id` is not moving, or a while.
     pub async fn wait(&self, id: &str) {
         let rw = lock(&self.moving).get(id).cloned();
         if let Some(rw) = rw {
@@ -502,7 +460,6 @@ impl Moves {
         }
     }
 
-    /// Sandboxes that moved within the grace time; forgets older ones.
     pub fn recent(&self, now: i64) -> Vec<String> {
         let mut moved = lock(&self.moved);
         moved.retain(|_, at| now - *at < MOVED_GRACE_MS);
@@ -512,7 +469,6 @@ impl Moves {
     }
 }
 
-/// A host a sandbox can move to or from. `None` is the primary.
 struct Host {
     node: Option<NodeRow>,
     capacity: Capacity,
@@ -524,7 +480,6 @@ impl Host {
     }
 }
 
-/// Every host that may take part in a move, with what it last reported.
 fn hosts(app: &App, p: &super::primary::Primary) -> Vec<Host> {
     let mut out = vec![Host {
         node: None,
@@ -551,11 +506,9 @@ fn hosts(app: &App, p: &super::primary::Primary) -> Vec<Host> {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MigrateInput {
-    /// A node ID, or `primary`. The best host if not given.
     pub node: Option<String>,
 }
 
-/// Moves sandbox `id` to another host. Returns what the event records.
 pub async fn migrate(
     app: &AppState,
     id: &str,
@@ -619,7 +572,6 @@ pub async fn migrate(
         ));
     }
     targets.retain(|h| {
-        // A paused sandbox reserves memory only when it resumes.
         let room = if running {
             h.capacity.memory_room_mib()
         } else {
@@ -725,7 +677,6 @@ pub async fn migrate(
             app.sandboxes.forget(id, &b.id).await?;
             app.db.set_mirror_state(&b.id, id, new_state, now)?;
         }
-        // The import made the row this host's.
         (_, None) => {}
     }
     for volume in &row.volumes {
@@ -748,7 +699,6 @@ pub async fn migrate(
             )
             .await;
         if let Err(error) = released {
-            // Its next heartbeat is told to release it.
             eprintln!("release {id} on {}: {}", node.id, error.message);
         }
     }
@@ -769,8 +719,6 @@ pub async fn migrate(
     Ok(attrs)
 }
 
-/// Makes sure the target has the primary's config and the sandbox's
-/// secrets and volumes.
 async fn prepare(
     app: &App,
     p: &super::primary::Primary,
@@ -825,7 +773,6 @@ pub(super) async fn ok_or_error(node: &NodeRow, resp: Response) -> Result<Respon
 }
 
 impl super::primary::Primary {
-    /// Sends one fleet request to `node`, streaming `body`.
     pub(super) async fn send(
         &self,
         node: &NodeRow,
@@ -868,18 +815,12 @@ fn unreachable_or_broken(node: &NodeRow, failure: Failure) -> ApiError {
     }
 }
 
-/// What one pass of `drain` could not move.
 pub struct Drained {
     pub failed: u32,
     pub volumes_failed: u32,
-    /// Another pass was already running on the node, so this one did
-    /// nothing.
     pub skipped: bool,
 }
 
-/// The nodes a drain pass runs on now. Only one pass runs per node, so two
-/// `:drain` calls, or a drain and a retirement, never move the same
-/// sandboxes at once.
 #[derive(Default)]
 pub struct DrainPasses(Mutex<HashSet<String>>);
 
@@ -891,8 +832,6 @@ impl DrainPasses {
             .contains(node)
     }
 
-    /// Marks a pass on `node` as running until the guard is dropped, or
-    /// gives `None` if one already runs.
     fn claim(&self, node: &str) -> Option<PassGuard<'_>> {
         let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
         running.insert(node.to_owned()).then(|| PassGuard {
@@ -925,17 +864,12 @@ fn still_draining(app: &App, node: &str) -> bool {
         .is_some_and(|n| n.draining && n.state != node_state::REMOVED)
 }
 
-/// The order a drain takes sandboxes in: persistent ones first, as they
-/// are stopped rather than copied, then running ones before paused ones.
 fn drain_order(sandboxes: &mut [db::Sandbox]) {
     sandboxes.sort_by_key(|s| (!s.persistent, s.state != state::RUNNING));
 }
 
-/// Why an evict call failed, in words for the operator.
 fn evict_failure(node: &NodeRow, failure: Failure) -> ApiError {
     match failure {
-        // A worker from before evictions sends the call on to its API,
-        // which has no such route.
         Failure::Refused { status, error }
             if status == StatusCode::NOT_FOUND && error.message == "no such endpoint"
                 || status == StatusCode::UNAUTHORIZED =>
@@ -956,9 +890,6 @@ fn evict_failure(node: &NodeRow, failure: Failure) -> ApiError {
     }
 }
 
-/// Stops persistent sandbox `sandbox` on draining `node` and makes it cold,
-/// so it can start on another host with its volumes. Returns whether it
-/// was running. A sandbox whose volumes have nowhere to go stays.
 async fn evict(
     app: &App,
     p: &super::primary::Primary,
@@ -975,8 +906,6 @@ async fn evict(
     let reply: Value = forward::call(tls, &node.url, "/fleet/v1/evict", None, &body)
         .await
         .map_err(|f| evict_failure(node, f))?;
-    // The node stopped it. If the row changed since, the node's reports
-    // settle it.
     app.db
         .cool_on_node(&sandbox.id, &node.id, sandbox.generation)?;
     Ok(reply
@@ -985,7 +914,6 @@ async fn evict(
         .unwrap_or(true))
 }
 
-/// Starts a sandbox a drain made cold on another host.
 async fn restart(app: &App, id: &str, origin: &Origin) -> Result<(), ApiError> {
     super::primary::wake_cold(app, id, false).await?;
     let cold_here = super::primary::node_of(app, id).is_none()
@@ -999,11 +927,6 @@ async fn restart(app: &App, id: &str, origin: &Origin) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Moves every sandbox off `node` until it is undrained. Persistent
-/// sandboxes cannot be copied between hosts, so they are stopped there and
-/// started again elsewhere from their disk and volumes: those that ran
-/// start now, paused ones on their next call. Plain sandboxes move with
-/// their memory. Then the volumes left there move.
 pub async fn drain(app: AppState, node: String, origin: Origin) -> Drained {
     let Ok(p) = super::primary::primary(&app) else {
         return Drained {
@@ -1059,7 +982,6 @@ pub async fn drain(app: AppState, node: String, origin: Origin) -> Drained {
         match restart(&app, &id, &origin).await {
             Ok(()) => restarted += 1,
             Err(error) => {
-                // It stays cold and starts on its next call.
                 eprintln!("drain {node}: start {id}: {}", error.message);
                 restart_failed += 1;
             }
@@ -1261,7 +1183,6 @@ mod tests {
         assert!(err.is_err());
         assert!(std::fs::read_dir(&refused).unwrap().next().is_none());
 
-        // Change one byte of the uncompressed stream.
         let mut plain = zstd::decode_all(package.as_slice()).unwrap();
         let name = plain.windows(8).position(|w| w == b"vm.state").unwrap() + 8;
         let at = name
@@ -1276,7 +1197,6 @@ mod tests {
         let err = read_package(bad.as_slice(), &dst, &FILES, FC, |_: &Header| Ok(())).unwrap_err();
         assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
 
-        // A gVisor host needs its own files.
         let gvisor = tmp.join("gvisor");
         std::fs::create_dir_all(&gvisor).unwrap();
         let gvisor_files = &["checkpoint.img", "pages.img", "pages_meta.img"];

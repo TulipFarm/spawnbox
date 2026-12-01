@@ -51,9 +51,6 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// Under gVisor the host connects from the gateway address of the sandbox
-/// network (`spawn_node::netplan::GATEWAY_IP`). Processes in the sandbox
-/// cannot send from it, so they cannot use the agent.
 const HOST_IP: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 1);
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
@@ -106,8 +103,6 @@ impl Health for Agent {
 impl Identity for Agent {
     async fn apply(&self, req: Request<ApplyRequest>) -> Result<Response<ApplyResponse>, Status> {
         let req = req.into_inner();
-        // gVisor reads the host's clock and random source, so every clone
-        // already has the right time and its own random numbers.
         let gvisor = crate::under_gvisor();
 
         if !req.entropy.is_empty() && !gvisor {
@@ -267,7 +262,6 @@ impl Ports for Agent {
     }
 }
 
-/// The supervisor in PID 1, which runs the services.
 async fn supervisor() -> Result<ServicesClient<Channel>, Status> {
     let channel = Endpoint::from_static("http://supervisor")
         .connect_with_connector(tower::service_fn(|_: Uri| async {
@@ -280,7 +274,6 @@ async fn supervisor() -> Result<ServicesClient<Channel>, Status> {
     Ok(ServicesClient::new(channel))
 }
 
-/// The agent forwards the host's calls to the supervisor.
 #[tonic::async_trait]
 impl Services for Agent {
     type LogsStream = Streaming<ServiceLogChunk>;

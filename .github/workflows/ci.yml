@@ -20,6 +20,8 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check comments
+        run: python3 scripts/check-comments.py
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Lint guest agent (static Linux build)

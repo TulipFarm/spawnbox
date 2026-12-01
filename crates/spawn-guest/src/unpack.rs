@@ -1,9 +1,3 @@
-//! Pulls an OCI image and unpacks it, ready to boot, into an empty disk.
-//!
-//! The image is untrusted. Every path is kept inside the destination:
-//! `tar` refuses entries that leave it, and the agent's own writes walk
-//! each directory without following symbolic links.
-
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, chown};
@@ -22,13 +16,10 @@ const PULL_DIR: &str = ".spawnbox-pull";
 const GUEST_PATH: &str = "usr/local/bin/spawn-guest";
 const ENV_FILE: &str = "etc/profile.d/00-spawnbox-image.sh";
 const USER_ID: u32 = 1000;
-/// Files the host's network needs, copied from the builder VM, which runs
-/// on that network. Images rarely have them: container runtimes add them.
 const NETWORK_FILES: [&str; 2] = ["etc/resolv.conf", "etc/hosts"];
 
 type Events = mpsc::Sender<Result<UnpackEvent, Status>>;
 
-/// Runs the unpack in the background and streams its progress.
 pub fn start(req: UnpackRequest) -> mpsc::Receiver<Result<UnpackEvent, Status>> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
@@ -50,7 +41,6 @@ async fn run(req: &UnpackRequest, tx: &Events) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("image reference {:?}: {e}", req.reference))?;
     let dest = PathBuf::from(&req.dest);
-    // The disk is empty but for ext4's lost+found.
     if fs::read_dir(&dest)
         .map_err(|e| format!("{}: {e}", dest.display()))?
         .flatten()
@@ -70,7 +60,6 @@ async fn run(req: &UnpackRequest, tx: &Events) -> Result<(), String> {
         });
     }
     let client = Client::new(config);
-    // A registry secret, if any, is added by the egress proxy.
     let (manifest, digest, image_config) = client
         .pull_manifest_and_config(&reference, &RegistryAuth::Anonymous)
         .await
@@ -159,7 +148,6 @@ impl Compression {
     }
 }
 
-/// Applies one layer: first its deletions, then its files.
 fn apply_layer(blob: &Path, compression: Compression, dest: &Path) -> io::Result<()> {
     let mut archive = tar::Archive::new(compression.open(blob)?);
     for entry in archive.entries()? {
@@ -208,7 +196,6 @@ fn apply_layer(blob: &Path, compression: Compression, dest: &Path) -> io::Result
     Ok(())
 }
 
-/// A tar path made relative. Refuses `..`.
 fn clean(path: &Path) -> io::Result<PathBuf> {
     let mut out = PathBuf::new();
     for part in path.components() {
@@ -226,8 +213,6 @@ fn clean(path: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-/// `dest/rel` if every directory on the way is a real directory, not a
-/// link. `None` if one is missing or a link.
 fn walk(dest: &Path, rel: &Path) -> io::Result<Option<PathBuf>> {
     let mut at = dest.to_owned();
     for part in clean(rel)?.components() {
@@ -242,7 +227,6 @@ fn walk(dest: &Path, rel: &Path) -> io::Result<Option<PathBuf>> {
     Ok(Some(at))
 }
 
-/// Like `walk`, but makes missing directories.
 fn make_dirs(dest: &Path, rel: &Path, mode: u32) -> io::Result<PathBuf> {
     let mut at = dest.to_owned();
     for part in clean(rel)?.components() {
@@ -265,8 +249,6 @@ fn make_dirs(dest: &Path, rel: &Path, mode: u32) -> io::Result<PathBuf> {
     Ok(at)
 }
 
-/// A file the agent writes in the image: its directory is made, and a
-/// link in its place is refused.
 fn own_file(dest: &Path, rel: &str) -> io::Result<PathBuf> {
     let rel = Path::new(rel);
     let dir = make_dirs(dest, rel.parent().unwrap_or(Path::new("")), 0o755)?;
@@ -293,7 +275,6 @@ fn exists(dest: &Path, rel: &str) -> bool {
     fs::symlink_metadata(dest.join(rel)).is_ok()
 }
 
-/// Adds what Spawnbox needs to boot and run commands in the image.
 fn make_bootable(dest: &Path, image_config: &str) -> io::Result<()> {
     if !exists(dest, "bin/sh") {
         return Err(io::Error::other(
@@ -325,7 +306,6 @@ fn make_bootable(dest: &Path, image_config: &str) -> io::Result<()> {
     for rel in NETWORK_FILES {
         let etc = make_dirs(dest, Path::new("etc"), 0o755)?;
         let path = etc.join(Path::new(rel).file_name().unwrap_or_default());
-        // A link, such as systemd's resolv.conf, is replaced.
         if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             fs::remove_file(&path)?;
         }
@@ -395,7 +375,6 @@ fn append(path: &Path, old: &str, line: &str) -> io::Result<()> {
     writeln!(file, "{line}")
 }
 
-/// `KEY=value` pairs from the image config, with valid shell names.
 fn image_env(config: &str) -> Vec<(String, String)> {
     let parsed: serde_json::Value = serde_json::from_str(config).unwrap_or_default();
     parsed["config"]["Env"]

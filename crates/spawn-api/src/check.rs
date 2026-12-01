@@ -1,7 +1,3 @@
-//! `spawn-api check-data`: reads a data directory and its database without
-//! changing them, and decrypts everything the secrets key seals. Run it
-//! after a restore, before the server starts.
-
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -9,25 +5,20 @@ use anyhow::{Context, Result, bail};
 use crate::db::{Db, StartEnv};
 use crate::secretbox::{FLEET_CA_LABEL, SecretBox};
 
-/// What was found, and every sealed value the key could not open.
 #[derive(Debug, Default)]
 pub struct Report {
     pub tenants: usize,
     pub keys: usize,
     pub templates: usize,
     pub secrets: usize,
-    /// Sandbox rows per state.
     pub sandboxes: Vec<(String, i64)>,
     pub start_records: usize,
     pub saved: usize,
     pub shared_files: usize,
-    /// Sealed key files found in the data directory.
     pub key_files: Vec<&'static str>,
     pub unreadable: Vec<String>,
 }
 
-/// Opens the data without creating anything, checks it and prints the
-/// report. Fails if anything sealed cannot be read.
 pub fn run(
     data: &Path,
     database_url: Option<&str>,
@@ -194,12 +185,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Runs deploy/backup.sh on a seeded data directory and database, wipes
-    /// both, restores and reads everything back. Needs bash, gpg, tar,
-    /// flock and sqlite3, and for Postgres (with
-    /// `SPAWNBOX_TEST_DATABASE_URL`) psql, pg_dump and pg_restore. Runs
-    /// only with `SPAWNBOX_TEST_BACKUP=1`. With `SPAWNBOX_TEST_API_BIN`, a
-    /// built spawn-api, the script also runs its `check-data`.
     #[cfg(target_os = "linux")]
     #[test]
     fn backup_and_restore_round_trip() {
@@ -298,10 +283,6 @@ mod tests {
             );
         };
 
-        // The first backup runs while another connection keeps writing, as
-        // a busy server does. The database is large enough that a copy made
-        // in steps (sqlite3 .backup) starts again after each write and does
-        // not end in time; one read snapshot takes a few seconds.
         let writes = url.is_none().then(|| {
             let conn = rusqlite::Connection::open(data.join(crate::DB_FILE)).unwrap();
             conn.execute_batch(
@@ -331,7 +312,6 @@ mod tests {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             assert!(writer.join().unwrap() > 0);
         }
-        // Backups are named by the second.
         std::thread::sleep(std::time::Duration::from_millis(1100));
         ok(run(&[], &passphrase));
         let backups: Vec<_> = std::fs::read_dir(dir.join("backups"))
@@ -351,7 +331,6 @@ mod tests {
         );
         assert!(!data.join(".backup").exists());
 
-        // A restore over live data needs --force.
         assert!(!run(&["--restore", "latest"], &passphrase).status.success());
 
         std::fs::remove_dir_all(&data).unwrap();
@@ -391,9 +370,6 @@ mod tests {
         assert_eq!(crate::secrets::egress_ca_pem(&data, &sbox).unwrap(), ca);
         drop(db);
 
-        // --force replaces what is there and keeps the old files. With
-        // Postgres, it refuses while a primary holds the lease, and drops
-        // tables that the backup does not have.
         std::fs::write(data.join("egress-ca.crt"), "changed").unwrap();
         let in_db = |sql: &str| {
             let out = Command::new("psql")
@@ -440,7 +416,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `url` with its database name replaced by `name`.
     #[cfg(target_os = "linux")]
     fn with_database(url: &str, name: &str) -> String {
         let (base, query) = url

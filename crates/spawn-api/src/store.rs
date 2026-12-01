@@ -1,30 +1,3 @@
-//! The build store: ready builds kept as content-addressed blobs in an
-//! object store (any S3-compatible service, or a directory), so a host can
-//! fetch a build instead of building it again.
-//!
-//! Layout under the store's prefix:
-//! - `builds/<key>.json`: a manifest. The key is a hash of everything that
-//!   makes the build, so equal inputs give equal keys.
-//! - `blobs/<sha256>.zst`: one file of a build, compressed with zstd. The
-//!   name is the SHA-256 of the uncompressed blob, so equal files are kept
-//!   once.
-//!
-//! - `pages/<sha256>.sbxp`: a VM's memory file, in parts that can be read
-//!   one at a time, so a host can start the VM before it has all of them.
-//!   The name is the SHA-256 of its header and index.
-//!
-//! A blob holds only the data parts of a file, not its holes, so a 20 GiB
-//! disk with 100 MiB written costs about 100 MiB to read, hash and send.
-//! Uncompressed, it is `MAGIC`, then records of a little-endian u64 offset,
-//! a u64 length and that many bytes, in order. The last record has length
-//! 0 and the file's size as its offset.
-//!
-//! A pages object is `PAGES_MAGIC`, the file's size (u64), the part size
-//! (u32) and the part count (u32), then an index entry per part: the start
-//! (u64) and length (u64) of its zstd frame in the object, and the SHA-256
-//! of the uncompressed part. A part of only zeros has length 0 and no
-//! frame. Then the frames. Numbers are little-endian.
-
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -45,22 +18,17 @@ use tokio::io::AsyncReadExt;
 
 use crate::runtime::now_ms;
 
-/// Version 2 adds `pages`. Version 1 manifests are still read.
 const MANIFEST_VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"SBXBLOB1";
 const PAGES_MAGIC: &[u8; 8] = b"SBXPAGE1";
-/// Memory is fetched in parts of this size.
 pub const PART_BYTES_MEM: u64 = 2 * 1024 * 1024;
 const PAGES_HEADER: usize = 24;
 const PAGES_ENTRY: usize = 48;
 const ZSTD_LEVEL: i32 = 3;
 const IO_BYTES: usize = 1024 * 1024;
-/// S3 needs parts of at least 5 MiB, except the last.
 const PART_BYTES: usize = 16 * 1024 * 1024;
 const RANGE_BYTES: u64 = 8 * 1024 * 1024;
-/// Parts uploaded, or ranges downloaded, at the same time.
 const PARALLEL: usize = 8;
-/// Zero blocks of this size become holes, so sparse disks stay sparse.
 const BLOCK: usize = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -72,25 +40,20 @@ struct Manifest {
     pages: Option<PagesRef>,
 }
 
-/// A memory file kept as a pages object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PagesRef {
     name: String,
-    /// Of the object's header and index, which is also the object's name.
     sha256: String,
     size: u64,
-    /// Parts to fetch first, in this order.
     #[serde(default)]
     hot: Vec<u32>,
 }
 
-/// A memory file to upload as a pages object.
 pub struct PagesIn {
     pub name: String,
     pub hot: Vec<u32>,
 }
 
-/// A pages object in the store, ready to read parts from.
 pub struct Paged {
     path: Path,
     pub name: String,
@@ -110,7 +73,6 @@ impl Paged {
         u32::try_from(self.parts.len()).unwrap_or(u32::MAX)
     }
 
-    /// The uncompressed length of part `i`; the last can be short.
     pub fn part_len(&self, i: u32) -> u64 {
         PART_BYTES_MEM.min(self.size - u64::from(i) * PART_BYTES_MEM)
     }
@@ -136,15 +98,11 @@ pub struct BuildStore {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Claim {
     Mine,
-    /// Another host builds it.
     Held,
-    /// The store has no create-only put.
     Unsupported,
 }
 
 impl BuildStore {
-    /// `s3://bucket/prefix` takes the endpoint, region and credentials from
-    /// the `AWS_*` environment variables. `file:///path` uses a directory.
     pub fn open(url: &str) -> Result<Self> {
         let (store, prefix): (Arc<dyn ObjectStore>, &str) =
             if let Some(rest) = url.strip_prefix("s3://") {
@@ -181,9 +139,6 @@ impl BuildStore {
             .join(format!("{key}.json"))
     }
 
-    /// Claims the build of `key` for this host, so other hosts wait for its
-    /// upload instead of building it too. A claim not written for `stale`
-    /// belongs to a host that is gone, and is taken over.
     pub async fn claim(&self, key: &str, stale: Duration) -> Result<Claim> {
         let path = self.claim_path(key);
         for _ in 0..2 {
@@ -200,7 +155,6 @@ impl BuildStore {
             }
             let written = match self.store.head(&path).await {
                 Ok(meta) => meta.last_modified.timestamp_millis(),
-                // Released meanwhile.
                 Err(object_store::Error::NotFound { .. }) => continue,
                 Err(error) => return Err(error.into()),
             };
@@ -212,7 +166,6 @@ impl BuildStore {
         Ok(Claim::Held)
     }
 
-    /// Writes this host's claim on `key` again, so it does not go stale.
     pub async fn refresh_claim(&self, key: &str) -> Result<()> {
         let body = PutPayload::from(format!("{{\"at\":{}}}", now_ms()));
         self.store.put(&self.claim_path(key), body).await?;
@@ -233,7 +186,6 @@ impl BuildStore {
             .join(format!("{key}.json"))
     }
 
-    /// Tells if the store has the manifest of build `key`.
     pub async fn has(&self, key: &str) -> Result<bool> {
         match self.store.head(&self.manifest(key)).await {
             Ok(_) => Ok(true),
@@ -256,10 +208,6 @@ impl BuildStore {
             .join(format!("{sha256}.sbxp"))
     }
 
-    /// Uploads the named files of `dir` under `key`, and `pages` as a pages
-    /// object. Objects the store already has are not sent again. The
-    /// manifest goes last, so a build is only visible once all its objects
-    /// are there.
     pub async fn upload(
         &self,
         key: &str,
@@ -359,8 +307,6 @@ impl BuildStore {
         }
     }
 
-    /// Downloads the build `key` into `dir` and checks every file against
-    /// its SHA-256. False if the store does not have it.
     pub async fn download(&self, key: &str, dir: &FsPath) -> Result<bool> {
         let paged = match self.download_files(key, dir).await? {
             None => return Ok(false),
@@ -380,9 +326,6 @@ impl BuildStore {
         Ok(true)
     }
 
-    /// Like `download`, but leaves out the memory file if it is a pages
-    /// object, and returns that object to read its parts from. `None` if
-    /// the store does not have the build.
     pub async fn download_files(&self, key: &str, dir: &FsPath) -> Result<Option<Option<Paged>>> {
         let manifest: Manifest = match self.store.get(&self.manifest(key)).await {
             Ok(found) => serde_json::from_slice(&found.bytes().await?)?,
@@ -421,7 +364,6 @@ impl BuildStore {
         }
     }
 
-    /// Reads and checks the header and index of a pages object.
     async fn open_pages(&self, key: &str, pages: PagesRef) -> Result<Paged> {
         if !is_file_name(&pages.name) || !is_sha256(&pages.sha256) {
             bail!("manifest of build {key} has a bad entry {:?}", pages.name);
@@ -445,8 +387,6 @@ impl BuildStore {
         })
     }
 
-    /// Reads part `i` of `paged` and checks it. `None` for a part of only
-    /// zeros.
     pub async fn read_part(&self, paged: &Paged, i: u32) -> Result<Option<Vec<u8>>> {
         let part = &paged.parts[i as usize];
         if part.len == 0 {
@@ -472,7 +412,6 @@ impl BuildStore {
         Ok(Some(bytes))
     }
 
-    /// Downloads every part of `paged` into a new sparse file `to`.
     async fn fetch_pages(&self, paged: &Paged, to: &FsPath) -> Result<()> {
         let file = Arc::new(File::create(to)?);
         file.set_len(paged.size)?;
@@ -493,11 +432,8 @@ impl BuildStore {
         Ok(())
     }
 
-    /// Downloads one object in parallel ranges.
     async fn fetch(&self, from: &Path, to: &FsPath) -> Result<()> {
         let size = self.store.head(from).await?.size;
-        // One request is enough, and some servers answer a range that
-        // covers the whole object with the whole object.
         if size <= RANGE_BYTES {
             let bytes = self.store.get(from).await?.bytes().await?;
             std::fs::write(to, &bytes)?;
@@ -528,8 +464,6 @@ impl BuildStore {
             .await
     }
 
-    /// Writes the manifests in `keep` again, so hosts that clean up see
-    /// them as recent.
     pub async fn refresh(&self, keep: &HashSet<String>) -> Result<()> {
         for key in keep {
             let path = self.manifest(key);
@@ -541,10 +475,6 @@ impl BuildStore {
         Ok(())
     }
 
-    /// Deletes manifests older than `max_age` that are not in `keep`, then
-    /// blobs older than `max_age` that no manifest refers to. Kept manifests
-    /// are written again first, so other hosts see them as recent. Returns
-    /// how many manifests and blobs were deleted.
     pub async fn collect(
         &self,
         keep: &HashSet<String>,
@@ -574,7 +504,6 @@ impl BuildStore {
                     used.extend(manifest.files.into_iter().map(|b| b.sha256));
                     used.extend(manifest.pages.map(|p| p.sha256));
                 }
-                // Its blobs can't be told apart, so none are deleted.
                 Err(_) => return Ok(deleted),
             }
         }
@@ -600,7 +529,6 @@ impl BuildStore {
                 deleted.1 += 1;
             }
         }
-        // Left by hosts that stopped while building.
         let claims: Vec<_> = self
             .store
             .list(Some(&self.prefix.clone().join("claims")))
@@ -613,8 +541,6 @@ impl BuildStore {
     }
 }
 
-/// The store key of a build: the same inputs, host CPU, spec and egress
-/// policy always give the same key.
 pub fn key(fingerprint: &str, cpu: &str, spec: &str, egress: &str) -> String {
     let mut hasher = Sha256::new();
     for part in [
@@ -630,7 +556,6 @@ pub fn key(fingerprint: &str, cpu: &str, spec: &str, egress: &str) -> String {
     hex(&hasher.finalize())
 }
 
-/// The host CPU's model. Snapshots only restore on a matching CPU.
 pub fn cpu_model() -> String {
     std::fs::read_to_string("/proc/cpuinfo")
         .ok()
@@ -643,8 +568,6 @@ pub fn cpu_model() -> String {
         .unwrap_or_default()
 }
 
-/// Writes `source` as a pages object to `packed`. Returns the SHA-256 of
-/// its header and index, and the size of `source`.
 fn pack_pages(source: &FsPath, packed: &FsPath) -> Result<(String, u64)> {
     let input = File::open(source)?;
     let size = input.metadata()?.len();
@@ -679,8 +602,6 @@ fn pack_pages(source: &FsPath, packed: &FsPath) -> Result<(String, u64)> {
     Ok((hex(&Sha256::digest(&head)), size))
 }
 
-/// The index of a pages object from its first bytes, if they are valid
-/// for a file of `size`.
 fn parse_index(head: &[u8], size: u64) -> Option<Vec<Part>> {
     let count = size.div_ceil(PART_BYTES_MEM);
     let header_len = PAGES_HEADER as u64 + count * PAGES_ENTRY as u64;
@@ -694,7 +615,6 @@ fn parse_index(head: &[u8], size: u64) -> Option<Vec<Part>> {
     {
         return None;
     }
-    // A frame is never much larger than its part.
     let max_frame = PART_BYTES_MEM + PART_BYTES_MEM / 64 + 4096;
     head[PAGES_HEADER..]
         .chunks(PAGES_ENTRY)
@@ -709,8 +629,6 @@ fn parse_index(head: &[u8], size: u64) -> Option<Vec<Part>> {
         .collect()
 }
 
-/// Packs the data parts of `source` into `packed`. Returns the SHA-256 of
-/// the uncompressed blob and the size of `source`.
 fn compress(source: &FsPath, packed: &FsPath) -> Result<(String, u64)> {
     let input = File::open(source)?;
     let encoder = zstd::Encoder::new(File::create(packed)?, ZSTD_LEVEL)?;
@@ -724,8 +642,6 @@ fn compress(source: &FsPath, packed: &FsPath) -> Result<(String, u64)> {
     Ok((hex(&hasher.finalize()), size))
 }
 
-/// Writes `input` as a blob: `MAGIC`, its data parts, and the end record.
-/// Returns its size.
 pub(crate) fn write_blob(input: &File, out: &mut impl Write) -> Result<u64> {
     let size = input.metadata()?.len();
     out.write_all(MAGIC)?;
@@ -748,7 +664,6 @@ pub(crate) fn write_blob(input: &File, out: &mut impl Write) -> Result<u64> {
     Ok(size)
 }
 
-/// The parts of `file` that hold data, as `(start, end)`.
 fn data_ranges(file: &File, size: u64) -> Result<Vec<(u64, u64)>> {
     use nix::unistd::{Whence, lseek};
     let mut ranges = Vec::new();
@@ -756,7 +671,6 @@ fn data_ranges(file: &File, size: u64) -> Result<Vec<(u64, u64)>> {
     while at < size {
         let start = match lseek(file, i64::try_from(at)?, Whence::SeekData) {
             Ok(start) => u64::try_from(start)?,
-            // Only holes are left.
             Err(nix::errno::Errno::ENXIO) => break,
             Err(error) => return Err(error.into()),
         };
@@ -769,7 +683,6 @@ fn data_ranges(file: &File, size: u64) -> Result<Vec<(u64, u64)>> {
     Ok(ranges)
 }
 
-/// Unpacks `packed` into a sparse `dest` and checks it against `blob`.
 fn unpack(packed: &FsPath, dest: &FsPath, blob: &Blob) -> Result<()> {
     let mut input = Hashed {
         inner: zstd::Decoder::new(File::open(packed)?)?,
@@ -789,9 +702,6 @@ fn unpack(packed: &FsPath, dest: &FsPath, blob: &Blob) -> Result<()> {
     Ok(())
 }
 
-/// Reads one blob from `input` into the sparse file `out`, which must be
-/// empty. Fails if it is malformed or larger than `max_size`. Returns its
-/// size.
 pub(crate) fn read_blob(input: &mut impl Read, out: &File, max_size: u64) -> Result<u64> {
     let bad = || anyhow::anyhow!("malformed blob");
     let mut magic = [0; 8];
@@ -831,7 +741,6 @@ pub(crate) fn read_blob(input: &mut impl Read, out: &File, max_size: u64) -> Res
     Ok(size)
 }
 
-/// Hashes what goes through it.
 pub(crate) struct Hashed<T> {
     pub inner: T,
     pub hasher: Sha256,
@@ -857,7 +766,6 @@ impl<R: Read> Read for Hashed<R> {
     }
 }
 
-/// Writes `bytes` at `offset`, skipping all-zero blocks.
 fn write_sparse(file: &File, offset: u64, bytes: &[u8]) -> io::Result<()> {
     let mut run: Option<usize> = None;
     for (i, block) in bytes.chunks(BLOCK).enumerate() {
@@ -914,7 +822,6 @@ mod tests {
 
     fn sample(dir: &FsPath) -> Vec<String> {
         std::fs::write(dir.join("vm.state"), b"state").unwrap();
-        // 64 MiB of mostly holes, with data at both ends.
         let disk = File::create(dir.join("upper.ext4")).unwrap();
         disk.set_len(64 << 20).unwrap();
         disk.write_all_at(b"head", 0).unwrap();
@@ -940,7 +847,6 @@ mod tests {
 
         assert!(!store.download("k1", &dest).await.unwrap());
         store.upload("k1", &src, &names, None).await.unwrap();
-        // Equal files are stored once.
         store.upload("k2", &src, &names, None).await.unwrap();
         assert_eq!(count(&bucket, "blobs"), 3);
         let stored: u64 = std::fs::read_dir(bucket.join("blobs"))
@@ -981,7 +887,6 @@ mod tests {
             .find(|b| b.name == "vm.state")
             .unwrap()
             .sha256;
-        // A valid blob, of other bytes.
         let other = root.join("other");
         std::fs::write(&other, b"other").unwrap();
         let swapped = root.join("swapped.zst");
@@ -1018,10 +923,8 @@ mod tests {
         let store = BuildStore::open(&format!("file://{}", bucket.display())).unwrap();
         store.upload("kept", &src, &names[1..], None).await.unwrap();
         store.upload("old", &src, &names, None).await.unwrap();
-        // `old` alone has holes.ext4.
 
         let keep = HashSet::from(["kept".to_owned()]);
-        // Nothing is old enough yet.
         assert_eq!(
             store
                 .collect(&keep, Duration::from_secs(3600))
@@ -1029,15 +932,12 @@ mod tests {
                 .unwrap(),
             (0, 0)
         );
-        // Ages are compared in whole milliseconds.
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert_eq!(store.collect(&keep, Duration::ZERO).await.unwrap(), (1, 1));
         assert_eq!((count(&bucket, "builds"), count(&bucket, "blobs")), (1, 2));
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// 5 parts and a bit: data, zeros, data at both ends of a part, zeros,
-    /// data, and a short last part.
     fn memory(dir: &FsPath) -> Vec<u8> {
         let part = usize::try_from(PART_BYTES_MEM).unwrap();
         let mut mem = vec![0u8; part * 5 + 4096];
@@ -1116,7 +1016,6 @@ mod tests {
             .path();
         let good = std::fs::read(&object).unwrap();
 
-        // Part 0 holds a valid frame of other bytes.
         let paged = store
             .download_files("k", &dest)
             .await
@@ -1136,7 +1035,6 @@ mod tests {
             "{error:#}"
         );
 
-        // A changed index no longer matches the object's name.
         let mut bad = good;
         bad[PAGES_HEADER + 8] ^= 1;
         std::fs::write(&object, &bad).unwrap();

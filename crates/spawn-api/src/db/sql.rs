@@ -1,11 +1,3 @@
-//! One small interface over SQLite and Postgres, shaped like the parts of
-//! `rusqlite` the database code uses. SQL is written once with `?N` or `?`
-//! placeholders; for Postgres they become `$N`.
-//!
-//! Postgres calls block the calling thread, as SQLite calls do. A
-//! background runtime drives each connection, and callers wait on its
-//! replies, so this works from async tasks and plain threads alike.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
@@ -21,9 +13,7 @@ pub enum Error {
     Sqlite(rusqlite::Error),
     Postgres(tokio_postgres::Error),
     NoRows,
-    /// A value that does not fit the Rust type it is read into.
     Type(String),
-    /// The connection broke during a transaction, or could not be made.
     Connection(String),
 }
 
@@ -281,7 +271,6 @@ impl RowIndex for usize {
     }
 }
 
-/// One result row, already read.
 pub struct Row(Vec<Value>);
 
 impl Row {
@@ -369,7 +358,6 @@ impl Conn {
         self.prepare(sql)
     }
 
-    /// Runs statements separated by `;`, without parameters.
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
         match self {
             Self::Sqlite(c) => Ok(c.execute_batch(sql)?),
@@ -444,7 +432,6 @@ impl Statement<'_> {
     }
 }
 
-/// Rolls back when dropped without `commit`.
 pub struct Transaction<'c> {
     conn: &'c mut Conn,
     done: bool,
@@ -478,7 +465,6 @@ impl Drop for Transaction<'_> {
     }
 }
 
-/// Drives every Postgres connection of the process.
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -491,7 +477,6 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// How to reach Postgres: a `postgres://` URL, and TLS.
 #[derive(Clone)]
 pub struct PgTarget {
     pub url: String,
@@ -505,9 +490,6 @@ impl fmt::Debug for PgTarget {
 }
 
 impl PgTarget {
-    /// With `ca_pem`, the server must show a certificate from it. Without,
-    /// traffic is encrypted when the server offers TLS, and any certificate
-    /// is accepted, as libpq's `sslmode=require` does.
     pub fn new(url: &str, ca_pem: Option<&[u8]>) -> anyhow::Result<Self> {
         use rustls::pki_types::CertificateDer;
         use rustls::pki_types::pem::PemObject;
@@ -586,8 +568,6 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
     }
 }
 
-/// Opens a connection and returns its client. The connection runs on the
-/// background runtime until the client is dropped or the server hangs up.
 pub fn pg_connect(target: &PgTarget) -> Result<tokio_postgres::Client> {
     let (tx, rx) = std::sync::mpsc::channel();
     let url = target.url.clone();
@@ -618,13 +598,10 @@ pub fn pg_connect(target: &PgTarget) -> Result<tokio_postgres::Client> {
         .map_err(|_| Error::Connection("the Postgres runtime stopped".into()))?
 }
 
-/// Waits for a client call. Its future only talks to the connection task,
-/// so it needs no runtime of its own.
 pub fn wait<F: std::future::Future>(f: F) -> F::Output {
     futures_executor::block_on(f)
 }
 
-/// One Postgres connection, made again if it breaks between transactions.
 pub struct Pg {
     target: PgTarget,
     client: RefCell<Option<tokio_postgres::Client>>,
@@ -720,7 +697,6 @@ impl Pg {
     }
 }
 
-/// `?N` becomes `$N`, and each bare `?` the next number, outside quotes.
 fn numbered(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len() + 8);
     let mut next = 0;
@@ -750,7 +726,6 @@ fn numbered(sql: &str) -> String {
 type BoxError = Box<dyn std::error::Error + Sync + Send>;
 
 impl ToSql for Value {
-    /// Encodes for the type Postgres inferred for the parameter.
     fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
         match self {
             Self::Null => Ok(IsNull::Yes),
@@ -806,7 +781,6 @@ impl<'a> FromSql<'a> for Value {
     }
 }
 
-/// Reads Postgres's binary `numeric`, which `SUM` of integers returns.
 fn numeric(raw: &[u8]) -> Result<Value, BoxError> {
     let word = |i: usize| -> Result<u16, BoxError> {
         let b = raw.get(i * 2..i * 2 + 2).ok_or("short numeric")?;
@@ -849,7 +823,6 @@ mod tests {
 
     #[test]
     fn reads_numeric() {
-        // 123456789 is 1 2345 6789 in base 10000, weight 2.
         let raw = [0, 3, 0, 2, 0, 0, 0, 0, 0, 1, 0x09, 0x29, 0x1a, 0x85];
         assert_eq!(numeric(&raw).unwrap(), Value::Int(123_456_789));
         let zero = [0, 0, 0, 0, 0, 0, 0, 0];

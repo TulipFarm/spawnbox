@@ -1,16 +1,3 @@
-//! The forward listener, for trusted HTTP gateways in front of sandbox
-//! ports.
-//!
-//! A gateway sends the original request with `X-Spawnbox-Key` (an API key
-//! with `sandboxes:forward`) and `X-Spawnbox-Target: sbx_ID:PORT`. The
-//! listener wakes the sandbox if needed, within a per-host wake limit and a
-//! per-sandbox in-flight limit, and forwards the request to the port
-//! through the same vsock tunnel as previews. Every `X-Spawnbox-*` header
-//! is removed before the app sees the request, and replaced on the way back.
-//!
-//! It also keeps the drains of this host's sandboxes, and answers whether a
-//! port is ready for traffic.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,8 +24,6 @@ pub const KEY: &str = "x-spawnbox-key";
 pub const TARGET: &str = "x-spawnbox-target";
 pub const WAKE: &str = "x-spawnbox-wake";
 pub const TIMEOUT_MS: &str = "x-spawnbox-timeout-ms";
-/// Set by the host that sends a request on to the worker that runs the
-/// sandbox.
 pub const EXPECT_GENERATION: &str = "x-spawnbox-expect-generation";
 pub const ERROR: &str = "x-spawnbox-error";
 pub const SANDBOX: &str = "x-spawnbox-sandbox";
@@ -46,36 +31,25 @@ pub const GENERATION: &str = "x-spawnbox-generation";
 pub const ENDPOINT_GENERATION: &str = "x-spawnbox-endpoint-generation";
 const PREFIX: &str = "x-spawnbox-";
 
-/// A revoked key stops working within this time.
 const KEY_TTL: Duration = Duration::from_secs(5);
 const MAX_CACHED_KEYS: usize = 10_000;
-/// How long a resume or a cold start may take.
 const WAKE_LIMIT: Duration = Duration::from_secs(60);
 const DEFAULT_RESPONSE: Duration = Duration::from_secs(60);
-/// Largest request body kept to send a request a second time after
-/// `stale_route`.
 const REPLAY_BODY: usize = 1 << 20;
-/// How long a forwarded request waits for a port to be ready after a wake.
 const READY_AFTER_WAKE: Duration = Duration::from_secs(30);
 pub const READY_POLL: Duration = Duration::from_millis(250);
 const DRAINING: &str = "the sandbox is draining";
 const NOT_PUBLISHED: &str = " is not published";
 
-/// Whether a port that is not ready for `reason` stays so however long a
-/// caller waits.
 pub fn lasting(reason: &str) -> bool {
     reason == DRAINING || reason.ends_with(NOT_PUBLISHED)
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
-    /// Wakes that run at once on this host.
     pub max_wakes: usize,
-    /// How long a request waits for a wake slot.
     pub wake_queue: Duration,
-    /// Forwarded requests and upgraded connections per sandbox.
     pub max_in_flight: u32,
-    /// The longest response-header timeout a gateway may ask for.
     pub max_response: Duration,
 }
 
@@ -90,17 +64,10 @@ impl Default for Settings {
     }
 }
 
-/// What `X-Spawnbox-Target` names.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target {
-    Port {
-        sandbox: String,
-        port: u16,
-    },
-    /// The current target of an endpoint of the key's tenant.
-    Endpoint {
-        name: String,
-    },
+    Port { sandbox: String, port: u16 },
+    Endpoint { name: String },
 }
 
 impl Target {
@@ -130,15 +97,11 @@ impl Target {
     }
 }
 
-/// `X-Spawnbox-Wake`: which sandboxes a request may wake.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Wake {
-    /// Resume a paused sandbox and start a cold one.
     #[default]
     Any,
-    /// Only resume a paused sandbox.
     Paused,
-    /// Wake nothing.
     Never,
 }
 
@@ -154,8 +117,6 @@ impl Wake {
         }
     }
 
-    /// Whether a sandbox in `state` needs a wake, or why it may not have
-    /// one.
     pub fn admit(self, sandbox_state: &str) -> Result<bool, ApiError> {
         match sandbox_state {
             state::RUNNING => Ok(false),
@@ -174,8 +135,6 @@ impl Wake {
     }
 }
 
-/// `X-Spawnbox-Timeout-Ms`: how long to wait for the app's response
-/// headers.
 pub fn response_timeout(text: Option<&str>, max: Duration) -> Result<Duration, ApiError> {
     let Some(text) = text else {
         return Ok(DEFAULT_RESPONSE.min(max));
@@ -193,7 +152,6 @@ pub fn response_timeout(text: Option<&str>, max: Duration) -> Result<Duration, A
         })
 }
 
-/// Removes every `X-Spawnbox-*` header.
 pub fn strip(headers: &mut HeaderMap) {
     let ours: Vec<HeaderName> = headers
         .keys()
@@ -205,7 +163,6 @@ pub fn strip(headers: &mut HeaderMap) {
     }
 }
 
-/// Wake slots, in-flight counts, drains and verified keys of one host.
 pub struct Gateway {
     pub settings: Settings,
     wakes: Arc<Semaphore>,
@@ -216,7 +173,6 @@ pub struct Gateway {
     drain_serial: std::sync::atomic::AtomicU64,
 }
 
-/// What a drain does once no request is in flight or its time is up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Then {
@@ -236,8 +192,6 @@ impl Then {
     }
 }
 
-/// A drain of one sandbox on this host. It stays until `:undrain` or the
-/// sandbox is deleted, so a drained sandbox takes no traffic after `then`.
 #[derive(Clone, Copy, Debug)]
 struct Drain {
     serial: u64,
@@ -246,7 +200,6 @@ struct Drain {
     then: Then,
 }
 
-/// `POST /v1/sandboxes/{id}:drain`
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainRequest {
@@ -264,8 +217,6 @@ impl DrainRequest {
     }
 }
 
-/// The turn of one request to wake a sandbox. Requests for the same
-/// sandbox take turns, so a burst of them uses one wake slot.
 pub struct WakeTurn {
     waking: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     id: String,
@@ -285,7 +236,6 @@ impl Drop for WakeTurn {
     }
 }
 
-/// One forwarded request or upgraded connection in a sandbox.
 #[derive(Debug)]
 pub struct InFlight {
     counts: Arc<Mutex<HashMap<String, u32>>>,
@@ -317,8 +267,6 @@ impl Gateway {
         }
     }
 
-    /// Forwarded and preview requests and upgraded connections in sandbox
-    /// `id` now.
     pub fn in_flight(&self, id: &str) -> u32 {
         let counts = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         counts.get(id).copied().unwrap_or(0)
@@ -331,8 +279,6 @@ impl Gateway {
             .contains_key(id)
     }
 
-    /// Refuses new traffic for sandbox `id` from now. Returns the drain's
-    /// serial, which the task that finishes it checks.
     pub(crate) fn begin_drain(
         &self,
         id: &str,
@@ -363,7 +309,6 @@ impl Gateway {
         Ok(serial)
     }
 
-    /// Ends the drain of `id`. Returns whether there was one.
     pub fn undrain(&self, id: &str) -> bool {
         self.drains
             .lock()
@@ -394,7 +339,6 @@ impl Gateway {
         })
     }
 
-    /// Counts a request in sandbox `id`, unless it is draining.
     pub fn admit(&self, id: &str) -> Result<InFlight, ApiError> {
         if self.draining(id) {
             return Err(ApiError::new(
@@ -405,8 +349,6 @@ impl Gateway {
         self.enter(id)
     }
 
-    /// The caller behind `X-Spawnbox-Key`, which must hold
-    /// `sandboxes:forward`.
     pub fn authenticate(
         &self,
         db: &Db,
@@ -446,7 +388,6 @@ impl Gateway {
         Ok(caller)
     }
 
-    /// Counts a request in sandbox `id` until the guard drops.
     pub fn enter(&self, id: &str) -> Result<InFlight, ApiError> {
         let mut counts = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         let count = counts.entry(id.to_owned()).or_default();
@@ -466,8 +407,6 @@ impl Gateway {
         })
     }
 
-    /// Waits until no other request wakes sandbox `id`. The caller checks
-    /// again whether the sandbox still needs a wake.
     pub async fn wake_turn(&self, id: &str) -> Result<WakeTurn, ApiError> {
         let turns = {
             let mut waking = self.waking.lock().unwrap_or_else(|e| e.into_inner());
@@ -483,7 +422,6 @@ impl Gateway {
         })
     }
 
-    /// Waits for a wake slot, up to the queue time.
     pub async fn wake_slot(&self) -> Result<OwnedSemaphorePermit, ApiError> {
         let started = Instant::now();
         let slot = tokio::time::timeout(
@@ -529,7 +467,6 @@ async fn handle(State(app): State<AppState>, req: Request) -> Response {
     response
 }
 
-/// A response that Spawnbox made, not the app.
 pub fn refusal(error: ApiError) -> Response {
     let code = HeaderValue::from_static(error.code.as_str());
     let mut response = error.into_response();
@@ -537,7 +474,6 @@ pub fn refusal(error: ApiError) -> Response {
     response
 }
 
-/// What the gateway asked for.
 struct Ask {
     caller: Caller,
     target: Target,
@@ -582,8 +518,6 @@ async fn serve(app: &App, req: Request) -> Result<Response, ApiError> {
     let ask = Ask::read(app, req.headers())?;
     let (req, again) = replayable(req).await?;
     let first = resolve(app, &ask, req).await;
-    // An endpoint may have switched away from a draining target since it
-    // was read; no byte reached the app, so the request is sent again.
     let retry = is_stale(&first)
         || (matches!(ask.target, Target::Endpoint { .. }) && is_code(&first, Code::Draining));
     match again {
@@ -592,7 +526,6 @@ async fn serve(app: &App, req: Request) -> Result<Response, ApiError> {
     }
 }
 
-/// Finds the sandbox port the request is for, and sends it there.
 async fn resolve(app: &App, ask: &Ask, req: Request) -> Response {
     match &ask.target {
         Target::Port { sandbox, port } => route(app, ask, sandbox, *port, req)
@@ -632,8 +565,6 @@ fn is_code(response: &Response, code: Code) -> bool {
         .is_some_and(|value| value.as_bytes() == code.as_str().as_bytes())
 }
 
-/// Splits a request into two copies, so it can be sent again after
-/// `stale_route`. Upgrades and large or streamed bodies get no copy.
 pub async fn replayable(req: Request) -> Result<(Request, Option<Request>), ApiError> {
     let headers = req.headers();
     let length = match headers.get(header::CONTENT_LENGTH) {
@@ -652,7 +583,6 @@ pub async fn replayable(req: Request) -> Result<(Request, Option<Request>), ApiE
     Ok((Request::from_parts(parts, Body::from(bytes)), Some(again)))
 }
 
-/// Sends the request to the host that runs the sandbox, or serves it here.
 async fn route(
     app: &App,
     ask: &Ask,
@@ -690,7 +620,6 @@ async fn route(
     let (mut turn, mut slot) = (None, None);
     if woke {
         turn = Some(app.gateway.wake_turn(id).await?);
-        // The request that had the turn before may have woken it.
         let row = app.db.get_sandbox(id)?.ok_or_else(ApiError::not_found)?;
         if let Some(node) = crate::fleet::primary::node_of(app, id) {
             drop((turn, in_flight));
@@ -743,7 +672,6 @@ async fn route(
     Ok(response)
 }
 
-/// Runs `work`, or fails with `upstream_timeout` after `limit`.
 async fn within<T>(
     limit: Duration,
     what: &str,
@@ -757,8 +685,6 @@ async fn within<T>(
     })?
 }
 
-/// Whether `port` of sandbox `id` is published here, or in its start
-/// record if it is cold.
 fn published(app: &App, id: &str, port: u16) -> Result<bool, ApiError> {
     if app.sandboxes.published(id, port).is_some() {
         return Ok(true);
@@ -770,8 +696,6 @@ fn published(app: &App, id: &str, port: u16) -> Result<bool, ApiError> {
     Ok(ports.contains_key(&port))
 }
 
-/// Sends the request to the worker that runs the sandbox, which checks the
-/// generation before any byte reaches the app.
 async fn to_worker(
     app: &App,
     node: &str,
@@ -782,7 +706,6 @@ async fn to_worker(
 ) -> Response {
     let headers = req.headers_mut();
     headers.insert(EXPECT_GENERATION, HeaderValue::from(generation));
-    // The worker has no endpoints, so it gets the port they resolved to.
     if let Ok(target) = HeaderValue::from_str(&format!("{id}:{port}")) {
         headers.insert(TARGET, target);
     }
@@ -791,8 +714,6 @@ async fn to_worker(
     response
 }
 
-/// Marks a response that the fleet layer made, not the worker's listener,
-/// as a Spawnbox error.
 pub fn mark_fleet_error(response: &mut Response) {
     let headers = response.headers();
     if headers.contains_key(SANDBOX) || headers.contains_key(ERROR) {
@@ -808,7 +729,6 @@ pub fn mark_fleet_error(response: &mut Response) {
         .insert(ERROR, HeaderValue::from_static(code.as_str()));
 }
 
-/// `GET /v1/sandboxes/{id}/ports/{port}/ready`
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Readiness {
     pub ready: bool,
@@ -817,9 +737,6 @@ pub struct Readiness {
     pub reason: Option<String>,
 }
 
-/// Whether `port` of sandbox `id`, which this host runs, takes traffic. A
-/// zero `wait` does not wake the sandbox; a longer one wakes it and waits
-/// up to `wait` for the port to be ready.
 pub async fn readiness(
     app: &App,
     id: &str,
@@ -859,9 +776,6 @@ pub async fn readiness(
     })
 }
 
-/// Waits up to `wait` for `port` to be ready. A service port is ready when
-/// its service is healthy; another port when it takes a connection.
-/// Returns why it is not ready, if it is not.
 async fn wait_ready(
     app: &App,
     channel: &tonic::transport::Channel,
@@ -886,9 +800,6 @@ async fn wait_ready(
     }
 }
 
-/// Starts a drain of sandbox `id`, which this host runs or keeps. New
-/// forwarded and preview requests get `503 draining` at once; `then` runs
-/// once no request is in flight, or at the deadline.
 pub fn drain(
     app: &AppState,
     id: &str,
@@ -924,7 +835,6 @@ pub fn drain(
             .ok()
             .flatten()
             .is_some_and(|row| row.state == state::RUNNING);
-        // Stopping the VM ends what is left; with `none` it runs on.
         let (closed, done) = match then {
             Then::None => (0, Ok(())),
             Then::Pause if !running => (0, Ok(())),
@@ -1167,8 +1077,6 @@ mod tests {
         assert!(waiting.await.unwrap());
     }
 
-    /// Wakes `id` as a forwarded request does: in its turn, and in a slot
-    /// only if it still needs a wake. Returns whether it took a slot.
     async fn wake_like_a_request(
         gateway: &Gateway,
         id: &str,

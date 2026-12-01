@@ -72,7 +72,6 @@ const h = (type: string, style: Record<string, unknown>, ...children: (Node | st
 const img = (src: string, width: number, height: number): Node => ({ type: "img", props: { src, width, height } });
 const svgUri = (svg: string) => `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
 
-// Same isometric projection as components/Box.astro.
 const C = Math.cos(Math.PI / 6);
 function box(i: number, j: number, k: number, w: number, d: number, ht: number, s: number, tone: "solid" | "deep" | "wire") {
   const p = (a: number, b: number, c: number) => `${((a - b) * C * s).toFixed(1)},${((a + b) * 0.5 * s - c * s).toFixed(1)}`;
@@ -92,7 +91,6 @@ function box(i: number, j: number, k: number, w: number, d: number, ht: number, 
     .join("");
 }
 
-// A planned use case shows its top box as a dashed outline, like PLANNED steps on the page.
 const art = (planned: boolean) =>
   svgUri(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-170 -230 340 360" width="340" height="360">${
@@ -113,7 +111,6 @@ const kv = (k: string, v: string, first = false, grow = 1): Node =>
     h("div", { fontFamily: "Mono", fontSize: 20, fontWeight: 600, color: ink, letterSpacing: 1 }, v),
   );
 
-// Keep each headline line on one line in the 760px text column.
 const headline = (c: OgCard) => {
   const longest = Math.max(c.h1.length, c.hl.length);
   return longest <= 27 ? 62 : longest <= 31 ? 52 : 44;

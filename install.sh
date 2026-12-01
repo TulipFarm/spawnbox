@@ -1,21 +1,6 @@
 #!/bin/sh
-# Installs or upgrades Spawnbox on this host:
-#
-#   curl -fsSL https://spawnbox.tulipfarm.ai/install.sh | sh
-#
-# It downloads the latest release (built programs, kernel and base disk),
-# checks its SHA-256 sum and runs its deploy/install.sh. Settings:
-#   SPAWNBOX_VERSION      release tag, for example v0.1.0 (default latest)
-#   SPAWNBOX_FROM_SOURCE  set to 1 to clone the code and compile it instead
-#                         (about 30 minutes); then SPAWNBOX_REF picks the
-#                         branch or tag (default main) and SPAWNBOX_DIR the
-#                         directory (default ~/spawnbox)
-#   SPAWNBOX_AGENT_TEMPLATES  set to 0 to skip the first-install builds of
-#                         the coding agent templates
-# To remove Spawnbox: sudo /opt/spawnbox/install.sh --uninstall (or --purge).
 set -eu
 
-# Everything is in main, so a partial download runs nothing.
 main() {
   github=https://github.com/TulipFarm/spawnbox
   sudo=""

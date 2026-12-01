@@ -1,6 +1,3 @@
-//! Connections from the host to TCP ports inside the guest, for preview
-//! URLs. Going through vsock means servers bound to localhost work too.
-
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use spawn_proto::guest::v1::port_input::Input;
@@ -13,7 +10,6 @@ use tonic::{Status, Streaming};
 
 pub type OutputSender = mpsc::Sender<Result<PortOutput, Status>>;
 
-/// Connects to `port` on 127.0.0.1, then on ::1.
 pub async fn open(port: u32) -> Result<TcpStream, Status> {
     let port = u16::try_from(port)
         .ok()
@@ -35,7 +31,6 @@ pub async fn open(port: u32) -> Result<TcpStream, Status> {
     )))
 }
 
-/// Copies bytes both ways until either side closes.
 pub fn run(stream: TcpStream, input: Streaming<PortInput>, tx: OutputSender) {
     let (read, write) = stream.into_split();
     tokio::spawn(send_output(read, tx));

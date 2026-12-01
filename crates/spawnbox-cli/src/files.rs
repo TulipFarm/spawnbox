@@ -1,5 +1,3 @@
-//! `spawnbox cp`: copy files and directories in and out of a sandbox.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -13,16 +11,10 @@ use crate::api::{Api, seg};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Place {
     Local(PathBuf),
-    /// `-`: stdin or stdout.
     Std,
-    Remote {
-        id: String,
-        path: String,
-    },
+    Remote { id: String, path: String },
 }
 
-/// `ID:PATH` is in a sandbox, like `scp`. A colon after a slash, or a
-/// one-letter prefix (a Windows drive), stays local.
 pub fn place(text: &str) -> Place {
     if text == "-" {
         return Place::Std;
@@ -79,8 +71,6 @@ impl Copier<'_> {
         Ok(())
     }
 
-    /// A file goes to `path` (or into it, if `path` ends with `/`). A
-    /// directory's contents go into `path`.
     async fn upload(&self, local: &Path, id: &str, path: &str) -> Result<()> {
         let meta = tokio::fs::metadata(local)
             .await
@@ -131,8 +121,6 @@ impl Copier<'_> {
             .with_context(|| format!("upload {} to {path}", local.display()))
     }
 
-    /// A file goes to `local` (or into it, if it is a directory). A
-    /// directory goes to `local` (or into it, if it exists), like `cp -r`.
     async fn download(&self, id: &str, path: &str, local: &Path) -> Result<()> {
         let response = self.api.send(self.files(Method::GET, id, path)).await?;
         let into = tokio::fs::metadata(local).await.is_ok_and(|m| m.is_dir());

@@ -1,10 +1,3 @@
-//! Volumes in a fleet. A volume's file is on one host, its home. The
-//! primary sends sandboxes that mount a volume to its home, or first copies
-//! volumes no sandbox uses to a host that can take the sandbox.
-//!
-//! The primary's database is the source of truth. A worker keeps copies of
-//! the volumes it has files for, sent before each create or move.
-
 use std::collections::BTreeSet;
 
 use axum::Json;
@@ -21,7 +14,6 @@ use crate::db::{self, NodeRow, VolumeRef};
 use crate::model::{ApiError, Code};
 use crate::server::{App, AppState, parse};
 
-/// The one file in a volume's package.
 const FILE: &str = "volume.ext4";
 
 #[derive(Serialize, Deserialize)]
@@ -33,12 +25,10 @@ pub struct VolumePush {
 #[serde(deny_unknown_fields)]
 struct Drop {
     id: String,
-    /// The volume is deleted, not moved: forget it too.
     #[serde(default)]
     deleted: bool,
 }
 
-/// Streams the package of a volume whose file is on this host.
 fn export(app: &App, id: &str) -> Result<Body, ApiError> {
     let volume = app
         .db
@@ -58,7 +48,6 @@ fn export(app: &App, id: &str) -> Result<Body, ApiError> {
     ))
 }
 
-/// Places the file of a volume's package on this host.
 async fn import(app: &App, body: Body) -> Result<db::Volume, ApiError> {
     let staged = app.sandboxes.staging_dir().map_err(ApiError::internal)?;
     std::fs::create_dir_all(&staged).map_err(|e| ApiError::internal(format!("staging: {e}")))?;
@@ -79,8 +68,6 @@ async fn import(app: &App, body: Body) -> Result<db::Volume, ApiError> {
     read
 }
 
-/// Removes a volume's file from this host, unless a sandbox here that is
-/// not cold uses it.
 fn drop_here(app: &App, id: &str, deleted: bool) -> Result<(), ApiError> {
     let users = app.db.volume_holders(id)?;
     if !users.is_empty() {
@@ -142,7 +129,6 @@ pub async fn drop_here_route(
     Ok(Json(json!({})))
 }
 
-/// Sends the primary's copy of `volumes` to `node`.
 pub async fn push(
     app: &App,
     p: &Primary,
@@ -164,8 +150,6 @@ pub async fn push(
     Ok(())
 }
 
-/// Deletes a volume and removes its file from its home. In a fleet, holds
-/// the volume lock so no create or copy uses it meanwhile.
 pub async fn delete(app: &App, tenant: &str, name: &str) -> Result<db::Volume, ApiError> {
     let Ok(p) = super::primary::primary(app) else {
         return app.volumes.delete(tenant, name);
@@ -191,8 +175,6 @@ pub async fn delete(app: &App, tenant: &str, name: &str) -> Result<db::Volume, A
     Ok(volume)
 }
 
-/// Copies an unused volume from its home to `to` (`None`: the primary),
-/// then removes it from its home.
 pub async fn copy(
     app: &App,
     p: &Primary,
@@ -249,8 +231,6 @@ pub async fn copy(
             ok_or_error(node, resp).await?;
         }
     }
-    // The source refuses if a sandbox there began to use it; then the copy
-    // is stale, so remove it and keep the old home.
     let dropped = match &from {
         None => drop_here(app, &volume.id, false),
         Some(node) => p
@@ -292,8 +272,6 @@ pub async fn copy(
     Ok(())
 }
 
-/// Hosts that can take the volumes of a draining `node`: the primary and
-/// the ready workers that are not draining, most free memory first.
 fn targets(app: &App, p: &Primary, node: &str) -> Vec<(Option<NodeRow>, super::Capacity)> {
     let ready: std::collections::HashMap<String, NodeRow> = app
         .db
@@ -314,8 +292,6 @@ fn targets(app: &App, p: &Primary, node: &str) -> Vec<(Option<NodeRow>, super::C
     hosts
 }
 
-/// Why the volumes of `sandbox` cannot leave draining `node`, if they
-/// cannot: no other host has the backend of one that is there.
 pub fn stuck(app: &App, p: &Primary, node: &str, sandbox: &db::Sandbox) -> Option<String> {
     let backends: Vec<String> = targets(app, p, node)
         .into_iter()
@@ -329,8 +305,6 @@ pub fn stuck(app: &App, p: &Primary, node: &str, sandbox: &db::Sandbox) -> Optio
     unmovable(&volumes, node, &backends)
 }
 
-/// The first of `volumes` homed on `node` that no host with one of
-/// `backends` can take.
 fn unmovable(volumes: &[db::Volume], node: &str, backends: &[String]) -> Option<String> {
     let row = volumes.iter().find(|row| {
         row.node.as_deref() == Some(node)
@@ -345,9 +319,6 @@ fn unmovable(volumes: &[db::Volume], node: &str, backends: &[String]) -> Option<
     ))
 }
 
-/// Copies the volumes that no sandbox holds off a draining `node`, to the
-/// host with the same backend and the most free memory. Volumes of cold
-/// sandboxes move too. Returns how many moved and how many did not.
 pub async fn evacuate(app: &App, p: &Primary, node: &str) -> (u32, u32) {
     let _lock = p.volume_lock.write().await;
     let volumes: Vec<db::Volume> = app
@@ -369,7 +340,6 @@ pub async fn evacuate(app: &App, p: &Primary, node: &str) -> (u32, u32) {
             .unwrap_or_default()
             .is_empty()
         {
-            // Its sandbox did not move; the volume stays with it.
             failed += 1;
             continue;
         }
@@ -394,14 +364,10 @@ pub async fn evacuate(app: &App, p: &Primary, node: &str) -> (u32, u32) {
     (moved, failed)
 }
 
-/// Where a sandbox with volumes may go.
 #[derive(Clone)]
 pub struct Need {
-    /// The backend of the volumes that have files.
     pub backend: Option<String>,
-    /// The hosts with their files. `None` is the primary.
     pub homes: BTreeSet<Option<String>>,
-    /// Volumes with no file yet.
     pub unplaced: Vec<String>,
     pub rows: Vec<db::Volume>,
 }
@@ -438,7 +404,6 @@ impl Need {
         Ok(need)
     }
 
-    /// The one host with all placed volumes, if there is one.
     pub fn home(&self) -> Option<&Option<String>> {
         match self.homes.len() {
             1 => self.homes.first(),
@@ -446,14 +411,11 @@ impl Need {
         }
     }
 
-    /// Whether a sandbox can go here without copying.
     pub fn fits(&self, node: Option<&str>, backend: &str) -> bool {
         self.backend.as_deref().is_none_or(|b| b == backend)
             && (self.homes.is_empty() || self.home().is_some_and(|home| home.as_deref() == node))
     }
 
-    /// GiB of the volumes on `node`, to prefer the host that needs the
-    /// least copying.
     pub fn gib_on(&self, node: Option<&str>) -> u64 {
         self.rows
             .iter()
@@ -462,7 +424,6 @@ impl Need {
             .sum()
     }
 
-    /// Copies each placed volume that is not on `to` there.
     pub async fn gather(
         &self,
         app: &App,
@@ -470,7 +431,6 @@ impl Need {
         to: Option<&NodeRow>,
     ) -> Result<(), ApiError> {
         for row in &self.rows {
-            // A copy may have moved it since `of`.
             let Some(row) = app.db.get_volume_by_id(&row.id)? else {
                 continue;
             };
@@ -481,8 +441,6 @@ impl Need {
         Ok(())
     }
 
-    /// Whether no volume needs a file made or moved, so creates can run
-    /// side by side.
     pub fn is_simple(&self) -> bool {
         self.unplaced.is_empty() && self.homes.len() <= 1
     }

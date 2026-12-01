@@ -1,7 +1,3 @@
-//! Persistent volumes: named disks that outlive sandboxes. A volume's file
-//! is created on the host of the first sandbox that mounts it, and stays
-//! there; see `fleet::primary` for how sandboxes follow it.
-
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -20,12 +16,8 @@ pub struct Volumes {
     dir: PathBuf,
     backend: Backend,
     meter: Arc<Meter>,
-    /// Whether this host meters volumes. A worker leaves it to the
-    /// primary, which has every volume.
     metering: bool,
-    /// Held while files are created, so two sandboxes never create one.
     making: tokio::sync::Mutex<()>,
-    /// Volumes are metered up to here (Unix ms).
     metered_at: Mutex<i64>,
 }
 
@@ -57,7 +49,6 @@ impl Volumes {
         self.backend
     }
 
-    /// The volume's file on this host.
     pub fn file(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.ext4"))
     }
@@ -98,8 +89,6 @@ impl Volumes {
         Ok(self.db.list_volumes(tenant)?)
     }
 
-    /// Deletes a volume no sandbox uses, and its file if it is on this
-    /// host. Returns it, for the primary to remove a file on a worker.
     pub fn delete(&self, tenant: &str, name: &str) -> Result<db::Volume, ApiError> {
         let volume = self.get(tenant, name)?;
         if let Err(users) = self.db.delete_volume(&volume.id, now_ms())? {
@@ -127,8 +116,6 @@ impl Volumes {
         }
     }
 
-    /// Finds the volumes a new sandbox asks for. Each one's slot is its
-    /// place in the list.
     pub fn resolve(
         &self,
         tenant: &str,
@@ -149,8 +136,6 @@ impl Volumes {
             .collect()
     }
 
-    /// Makes sure each volume's file is on this host, creating the files of
-    /// new volumes. Returns what to attach and where the guest mounts it.
     pub async fn prepare(&self, refs: &[VolumeRef]) -> Result<Vec<(Attach, String)>, ApiError> {
         if refs.is_empty() {
             return Ok(Vec::new());
@@ -192,7 +177,6 @@ impl Volumes {
         Ok(self.attachments(refs))
     }
 
-    /// What to attach for volumes whose files are here.
     pub fn attachments(&self, refs: &[VolumeRef]) -> Vec<(Attach, String)> {
         refs.iter()
             .zip(0..)
@@ -207,8 +191,6 @@ impl Volumes {
             .collect()
     }
 
-    /// Counts the size of every volume as stored, up to now. Call every
-    /// few seconds.
     pub fn meter(&self) {
         if !self.metering {
             return;
@@ -242,7 +224,6 @@ fn now_ms() -> i64 {
     crate::runtime::now_ms()
 }
 
-/// A volume whose only copy is on a host that is lost or unreachable.
 pub fn volume_unavailable(name: &str) -> ApiError {
     ApiError::new(
         Code::VolumeUnavailable,

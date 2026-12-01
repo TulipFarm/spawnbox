@@ -1,6 +1,3 @@
-//! HTTP server: routes, API key check, JSON and SSE exec, files, templates,
-//! and the host setup and cleanup around it.
-
 use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -74,360 +71,191 @@ use crate::utf8::Utf8Stream;
 use crate::volumes::Volumes;
 use crate::{preview, terminal};
 
-/// Output kept per stream for a plain JSON exec. SSE has no limit.
 const MAX_JSON_OUTPUT: usize = 1024 * 1024;
 const DEFAULT_PAGE: u32 = 50;
 const MAX_PAGE: u32 = 200;
-/// Largest piece of a file sent to the guest in one message.
 const FILE_CHUNK: usize = 1024 * 1024;
-/// Template specs may hold many long setup steps.
 const MAX_TEMPLATE_BODY: usize = 8 * 1024 * 1024;
 const DEFAULT_EVENT_PAGE: usize = 100;
-/// The longest range `GET /v1/usage` answers.
 const MAX_USAGE_RANGE_MS: i64 = 93 * 24 * HOUR_MS;
-/// How often disks are measured and usage is written.
 const METER_EVERY: Duration = Duration::from_secs(10);
 const MAX_EVENT_PAGE: usize = 1000;
-/// Header that tags a call with the caller's step, such as an agent's tool
-/// call ID.
 const STEP_HEADER: &str = "x-spawnbox-step";
 
-/// What runs sandboxes.
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum BackendArg {
-    /// Firecracker if `/dev/kvm` can be opened, otherwise gVisor.
     Auto,
-    /// Firecracker microVMs. Needs KVM.
     Firecracker,
-    /// gVisor containers, for hosts without KVM. Weaker isolation.
     Gvisor,
 }
 
-/// Whether each Firecracker vCPU stays on one host CPU.
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum PinArg {
-    /// On when the host is itself a virtual machine.
     Auto,
     On,
     Off,
 }
 
-/// Which hosts a new persistent sandbox may first start on.
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum PersistentPlacementArg {
-    /// The primary.
     Primary,
-    /// Any ready worker with a build of the template's current spec, or
-    /// the primary.
     Any,
 }
 
-/// How Firecracker does disk IO.
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum DiskIoEngineArg {
-    /// Blocking reads and writes.
     Sync,
-    /// io_uring. Needs Linux 5.10.51 or later. Firecracker calls it a
-    /// developer preview.
     Async,
 }
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// What runs sandboxes.
     #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
     backend: BackendArg,
-    /// Path to the Firecracker binary. Needed for Firecracker.
     #[arg(long)]
     firecracker: Option<PathBuf>,
-    /// Path to the jailer binary from the same Firecracker release. Needed
-    /// for Firecracker.
     #[arg(long)]
     jailer: Option<PathBuf>,
-    /// Path to the uncompressed guest kernel (vmlinux). Needed for
-    /// Firecracker.
     #[arg(long)]
     kernel: Option<PathBuf>,
-    /// Path to gVisor's runsc binary. Needed for gVisor.
     #[arg(long)]
     runsc: Option<PathBuf>,
-    /// Path to the ext4 base disk with spawn-guest installed.
     #[arg(long)]
     rootfs: PathBuf,
-    /// Database, template build, jails and logs.
     #[arg(long, default_value = crate::DEFAULT_DATA_DIR)]
     data_dir: PathBuf,
-    /// Address to listen on. Without `--tls-cert`, it speaks plain HTTP:
-    /// keep it on localhost or put a TLS proxy in front.
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
-    /// PEM certificate chain for HTTPS on `--listen`. Re-read when it
-    /// changes, so renewals need no restart.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
-    /// PEM private key for `--tls-cert`.
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
-    /// vCPUs of `base` and the default for other templates.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=16))]
     vcpus: u8,
-    /// Memory of `base` and the default for other templates.
     #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(256..=32_768))]
     memory_mib: u32,
-    /// Logical size of each sandbox's writable disk, for `base` and as the
-    /// default for other templates.
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
     upper_disk_gib: u32,
-    /// Most template builds running at once. Each uses a sandbox slot.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=64))]
     max_builds: u32,
-    /// DNS resolver that guest DNS requests are sent to.
     #[arg(long, default_value_t = Ipv4Addr::new(1, 1, 1, 1))]
     dns: Ipv4Addr,
-    /// Most sandboxes running at once.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..16_384))]
     max_sandboxes: u32,
-    /// Largest `timeout_s` a create request may ask for.
     #[arg(long, default_value_t = 86_400)]
     max_timeout_s: u64,
-    /// Pause a sandbox after this many seconds with no calls, unless its
-    /// create request sets `idle_pause_s`. 0 means never.
     #[arg(long, default_value_t = 600)]
     idle_pause_s: u64,
-    /// Delete paused sandboxes after this many seconds. Persistent
-    /// sandboxes are kept.
     #[arg(long, default_value_t = 7 * 86_400)]
     paused_retention_s: u64,
-    /// On SIGTERM, how long to wait for running persistent sandboxes to
-    /// pause. Ones not paused by then are stopped and become cold.
     #[arg(long, default_value_t = 30)]
     shutdown_pause_s: u64,
-    /// Workers: stop every persistent sandbox after `--fence-after-s`
-    /// without an answer from the primary. Set it on every worker, or the
-    /// primary waits for a lost worker to return, or for `:fenced`, before
-    /// it starts that worker's persistent sandboxes elsewhere.
     #[arg(long)]
     self_fence: bool,
-    /// How long a worker with `--self-fence` runs without the primary, and
-    /// a new leader waits for the old one's sandboxes to stop.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     fence_after_s: u64,
-    /// Extra wait, on top of `--fence-after-s`, for clock and heartbeat
-    /// delays, before a lost host's persistent sandboxes are started
-    /// elsewhere.
     #[arg(long, default_value_t = 30)]
     fence_margin_s: u64,
-    /// Primary: where a new persistent sandbox first starts. `any` starts
-    /// it on the best ready worker that has a build of its template's
-    /// current spec and runs a version that can, or here. Upgrade the
-    /// workers first.
     #[arg(long, value_enum, default_value_t = PersistentPlacementArg::Primary)]
     persistent_placement: PersistentPlacementArg,
-    /// Host port the egress proxy listens on. Only sandboxes can reach it.
     #[arg(long, default_value_t = 15_001)]
     egress_port: u16,
-    /// Host port (UDP and TCP) the DNS forwarder listens on. Only sandboxes
-    /// can reach it. It sends queries on to `--dns`.
     #[arg(long, default_value_t = 15_053)]
     dns_port: u16,
-    /// Egress policy every sandbox connection must also pass, as JSON.
-    /// Example: '{"mode":"allowlist","allow":["*.github.com"]}'.
     #[arg(long, default_value = r#"{"mode":"allow_all"}"#, value_parser = parse_policy)]
     egress_policy: Policy,
-    /// Key that encrypts secrets at rest. Back it up: without it, stored
-    /// secrets cannot be read. Default: <data-dir>/secrets.key.
     #[arg(long)]
     secrets_key_file: Option<PathBuf>,
-    /// Start even if the env of some sandboxes cannot be read with the
-    /// secrets key. Those sandboxes and their files are left as they are,
-    /// for a later start with the right key.
     #[arg(long)]
     allow_unreadable_env: bool,
-    /// Keep state in this Postgres database instead of SQLite in the data
-    /// directory: `postgres://user:password@host:5432/spawnbox`. Primaries
-    /// that share it fail over: one serves, the others wait and take over
-    /// about 15 s after it stops. They need the same secrets key.
     #[arg(long, env = "SPAWNBOX_DATABASE_URL", conflicts_with = "primary")]
     database_url: Option<String>,
-    /// PEM CA certificates the database's TLS certificate must come from.
-    /// Without it, TLS is used when the server offers it, with any
-    /// certificate.
     #[arg(long, requires = "database_url")]
     database_ca_file: Option<PathBuf>,
-    /// On the first start, copy this SQLite database (such as
-    /// <data-dir>/spawnbox.db) into the empty `--database-url` database.
     #[arg(long, requires = "database_url")]
     import_sqlite: Option<PathBuf>,
-    /// Address the preview proxy listens on. It routes by host name, so
-    /// point a wildcard DNS name at it.
     #[arg(long, default_value = "127.0.0.1:8081")]
     preview_listen: SocketAddr,
-    /// PEM certificate chain for HTTPS on `--preview-listen`, usually a
-    /// wildcard certificate. Re-read when it changes.
     #[arg(long, requires = "preview_tls_key")]
     preview_tls_cert: Option<PathBuf>,
-    /// PEM private key for `--preview-tls-cert`.
     #[arg(long, requires = "preview_tls_cert")]
     preview_tls_key: Option<PathBuf>,
-    /// Address of the forward listener for trusted HTTP gateways. Off
-    /// unless set. Gateways send `X-Spawnbox-Key` and `X-Spawnbox-Target`.
     #[arg(long)]
     forward_listen: Option<SocketAddr>,
-    /// PEM certificate chain for HTTPS on `--forward-listen`.
     #[arg(long, requires_all = ["forward_listen", "forward_tls_key"])]
     forward_tls_cert: Option<PathBuf>,
-    /// PEM private key for `--forward-tls-cert`.
     #[arg(long, requires = "forward_tls_cert")]
     forward_tls_key: Option<PathBuf>,
-    /// Wakes for forwarded requests that run at once on this host.
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=256))]
     forward_max_wakes: u32,
-    /// Seconds a forwarded request waits for a wake slot before `503
-    /// wake_busy`.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(0..=300))]
     forward_wake_queue_s: u64,
-    /// Forwarded requests and upgraded connections per sandbox before
-    /// `503 too_many_requests`.
     #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
     forward_max_in_flight: u32,
-    /// The longest `X-Spawnbox-Timeout-Ms` a gateway may ask for, in
-    /// seconds.
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     forward_max_response_s: u64,
-    /// After an endpoint switch, how long the old target keeps taking
-    /// requests before its drain starts, so every host has read the switch.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(0..=60))]
     endpoint_propagation_s: u64,
-    /// Preview URL of a port; `{label}` becomes `<port>-<sandbox>`. With an
-    /// https:// URL, token cookies are marked Secure.
     #[arg(long, default_value = "http://{label}.localhost:8081", value_parser = parse_preview_url)]
     preview_url: String,
-    /// Delete events older than this many seconds. 0 keeps them forever.
     #[arg(long, default_value_t = 7 * 86_400)]
     events_retention_s: u64,
-    /// Bytes of each stream's last output kept in `exec.finished`.
     #[arg(long, default_value_t = 64 * 1024, value_parser = clap::value_parser!(u32).range(0..=1024 * 1024))]
     events_output_bytes: u32,
-    /// OTLP/HTTP collector that events are also sent to as log records,
-    /// and creates and execs as traces, such as http://localhost:4318. Headers come from
-    /// OTEL_EXPORTER_OTLP_HEADERS.
     #[arg(long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
     otlp_endpoint: Option<String>,
-    /// Address that serves Prometheus metrics at `/metrics`, with no
-    /// authentication. Off if not set. Keep it on a private network.
     #[arg(long)]
     metrics_listen: Option<SocketAddr>,
-    /// Percent of host memory that running sandboxes may reserve together,
-    /// by their `memory_mib`. Over 100 lets sandboxes that do not use all
-    /// their memory share it. A create past it gets `503 no_capacity`.
     #[arg(long, default_value_t = 150, value_parser = clap::value_parser!(u16).range(10..=1000))]
     memory_overcommit_pct: u16,
-    /// Pauses the longest-idle sandboxes to disk when free host memory
-    /// drops below this percent of host memory, or when processes stall
-    /// waiting for memory (PSI) for over this percent of the last 10
-    /// seconds. Creates are refused meanwhile. 0 turns it off.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(0..=50))]
     memory_pressure_pct: u8,
-    /// Lets the kernel merge equal memory pages across Firecracker VMs
-    /// (KSM). Saves memory, but one sandbox may learn what another holds
-    /// by timing; use it only when all sandboxes trust each other.
     #[arg(long)]
     ksm: bool,
-    /// Keeps each Firecracker vCPU on one host CPU, a VM's vCPUs on one L3
-    /// cache, and VMs on the least used L3 caches. vCPUs that move between CPUs lose their caches, which made
-    /// guest work take up to 45% longer on a bare-metal host. Under nested
-    /// virtualization they can also crash once many VMs share each CPU.
     #[arg(long, value_enum, default_value_t = PinArg::On)]
     pin_vcpus: PinArg,
-    /// Firecracker's disk IO engine. `async` uses io_uring, which needs
-    /// Linux 5.10.51 or later and which Firecracker calls a developer
-    /// preview. Snapshots keep the engine they were taken with, so turning
-    /// it on or off makes all builds outdated: templates are built again,
-    /// and snapshot templates can no longer be used. Paused sandboxes keep
-    /// their engine.
     #[arg(long, value_enum, default_value_t = DiskIoEngineArg::Sync)]
     disk_io_engine: DiskIoEngineArg,
-    /// Backs Firecracker sandboxes' memory with 2 MiB pages from the
-    /// host's hugetlbfs pool (`vm.nr_hugepages`), which makes memory heavy
-    /// work faster. Each sandbox takes its whole memory size from the pool
-    /// when it starts; once the pool is full, sandboxes use normal pages.
-    /// Pausing such a sandbox saves all its memory, not only the changes.
     #[arg(long)]
     huge_pages: bool,
-    /// Percent of host memory that warm VMs may use: VMs restored ahead of
-    /// time so creates are faster. 0 turns warm pools off.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(0..=50))]
     warm_pool_memory_pct: u8,
-    /// Warm VMs always kept for `base` with the server's egress policy.
-    /// Other templates get warm VMs when they are used.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=64))]
     warm_pool_min: u32,
-    /// Object store for ready builds: `s3://bucket/prefix` (endpoint,
-    /// region and credentials come from the `AWS_*` environment variables)
-    /// or `file:///path`. Builds are saved there and fetched instead of
-    /// built again when their inputs match.
     #[arg(long, env = "SPAWNBOX_BUILD_STORE")]
     build_store: Option<String>,
-    /// Disk the local builds directory may use. Past it, idle builds that
-    /// are in the build store are removed locally and fetched again when
-    /// used. 0 means no limit. Needs --build-store.
     #[arg(long, default_value_t = 0, requires = "build_store")]
     build_cache_gib: u64,
-    /// Run as a fleet primary: workers join and report on this address,
-    /// over mutual TLS. Keep it on a private network.
     #[arg(long, conflicts_with = "primary")]
     fleet_listen: Option<SocketAddr>,
-    /// Run as a fleet worker of the primary at this URL, which is its
-    /// `--fleet-listen` address: `https://host:port`. A worker serves only
-    /// `--node-listen`; clients call the primary. With primaries that fail
-    /// over, list each one, separated by commas.
     #[arg(long, requires_all = ["node_listen", "advertise"], value_parser = parse_primaries)]
     primary: Option<String>,
-    /// One-time token from `POST /v1/nodes/tokens` on the primary. Needed
-    /// only for the first start.
     #[arg(long, env = "SPAWNBOX_JOIN_TOKEN", requires = "primary")]
     join_token: Option<String>,
-    /// `ca_sha256` from the same reply. Needed only for the first start.
     #[arg(long, requires = "primary")]
     primary_ca_sha256: Option<String>,
-    /// Address a worker takes the primary's calls on, over mutual TLS.
     #[arg(long, requires = "primary")]
     node_listen: Option<SocketAddr>,
-    /// URL the primary reaches `--node-listen` at: `https://host:port`.
     #[arg(long, requires = "primary", value_parser = parse_node_url)]
     advertise: Option<String>,
-    /// Add and remove workers on their own. When the fleet needs a worker,
-    /// or has one too many, run this program (an absolute path) or POST
-    /// to this URL. Needs --fleet-listen.
     #[arg(long, requires = "fleet_listen")]
     autoscale_hook: Option<String>,
-    /// Key to sign webhook calls with: `X-Spawnbox-Signature: sha256=` and
-    /// the hex HMAC-SHA256 of the body.
     #[arg(long, env = "SPAWNBOX_AUTOSCALE_SECRET")]
     autoscale_secret: Option<String>,
-    /// Fewest workers the autoscaler keeps, not counting the primary.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=1000))]
     autoscale_min_workers: u32,
-    /// Most workers the autoscaler keeps, not counting the primary.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=1000))]
     autoscale_max_workers: u32,
-    /// Add a worker when the fleet uses this percent of its slots or
-    /// memory...
     #[arg(long, default_value_t = 70, value_parser = clap::value_parser!(u8).range(1..=100))]
     autoscale_up_pct: u8,
-    /// ...for this many seconds.
     #[arg(long, default_value_t = 120)]
     autoscale_up_after_s: u32,
-    /// Remove a worker when the fleet uses this percent or less...
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(0..=99))]
     autoscale_down_pct: u8,
-    /// ...for this many seconds.
     #[arg(long, default_value_t = 1200)]
     autoscale_down_after_s: u32,
 }
 
-/// Stops the start if the env of some sandboxes cannot be read, as that
-/// usually means the wrong secrets key.
 fn check_unreadable(
     unreadable: &[String],
     key_file: &std::path::Path,
@@ -452,7 +280,6 @@ fn check_unreadable(
     Ok(())
 }
 
-/// The autoscaler's settings, if `--autoscale-hook` is set.
 fn autoscale_settings(args: &Args) -> Result<Option<fleet::autoscale::Settings>> {
     let Some(hook) = &args.autoscale_hook else {
         return Ok(None);
@@ -476,7 +303,6 @@ fn autoscale_settings(args: &Args) -> Result<Option<fleet::autoscale::Settings>>
     }))
 }
 
-/// One URL, or the leader's and standbys' URLs separated by commas.
 pub fn parse_primaries(text: &str) -> Result<String, String> {
     fleet::Primaries::parse(text)?;
     Ok(text.to_owned())
@@ -512,17 +338,14 @@ pub struct App {
     pub db: Db,
     pub preview_url: String,
     pub role: Role,
-    /// Signs and checks browser session tokens.
     pub sessions: crate::session::Sessions,
     pub gateway: crate::gateway::Gateway,
-    /// `--endpoint-propagation-s`
     pub endpoint_propagation: Duration,
 }
 
 pub type AppState = Arc<App>;
 
 impl App {
-    /// Records a change to tenants, keys, secrets or templates.
     fn admin_event(&self, kind: &'static str, origin: &Origin, tenant: Option<&str>, attrs: Value) {
         if let Role::Primary(primary) = &self.role {
             primary.bump();
@@ -531,7 +354,6 @@ impl App {
     }
 }
 
-/// Never the value.
 fn secret_attrs(view: &SecretView) -> Value {
     json!({
         "name": view.spec.name,
@@ -542,13 +364,10 @@ fn secret_attrs(view: &SecretView) -> Value {
 }
 
 pub async fn serve(args: Args) -> Result<()> {
-    // Checked before the host is set up.
     autoscale_settings(&args)?;
     if !nix::unistd::geteuid().is_root() {
         bail!("run as root: it creates jails, cgroups, network namespaces and firewall rules");
     }
-    // Before any VM starts: other hosts may start this host's persistent
-    // sandboxes once the fence time passed, so its VMs must not outlive it.
     let fences = args.self_fence || args.fleet_listen.is_some() || args.database_url.is_some();
     let guard = match crate::guard::Guard::start(
         &spawn_node::firecracker::cgroups(),
@@ -582,8 +401,6 @@ pub async fn serve(args: Args) -> Result<()> {
         let target = crate::leader::target(url, args.database_ca_file.as_deref())?;
         let host = crate::leader::host_id(&data)?;
         let leading = crate::leader::lead(target, host.clone()).await?;
-        // Another host led: its persistent sandboxes may still run there
-        // until it fences itself.
         let failover = leading.previous.is_some_and(|previous| previous != host);
         lease = Some((failover, leading.lost));
         if let Some(path) = &args.import_sqlite {
@@ -683,7 +500,6 @@ pub async fn serve(args: Args) -> Result<()> {
         }
     };
     eprintln!("sandboxes run in {}", backend.name());
-    // Leftovers from a server that crashed.
     if let Some(runsc) = &runsc {
         runsc.remove_all().await;
     }
@@ -711,7 +527,6 @@ pub async fn serve(args: Args) -> Result<()> {
     }
     let _ = net::remove_stale_namespaces().await;
     host.remove_all().await;
-    // Every VM is stopped; the guard need not kill them.
     if let Some(guard) = &guard {
         guard.disarm();
     }
@@ -734,8 +549,6 @@ async fn run(
         Some((failover, lost)) => (failover, Some(lost)),
         None => (false, None),
     };
-    // The OTLP exporter's and the autoscale webhook's HTTPS clients use the
-    // process-wide crypto provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut autoscale = autoscale_settings(args)?;
     let role = if let Some(url) = &args.primary {
@@ -766,7 +579,6 @@ async fn run(
         Role::Single
     };
     let sessions = match role {
-        // Set from the primary's key at each fleet sync.
         Role::Worker(_) => crate::session::Sessions::default(),
         _ => crate::session::Sessions::load(&data.join("session.key"))
             .context("open the session key")?,
@@ -774,8 +586,6 @@ async fn run(
     if db.is_postgres() {
         crate::leader::push_shared(&db, data, &sbox).context("store the shared files")?;
     }
-    // Every host of a fleet uses the primary's egress CA, so sandboxes can
-    // move between them.
     let ca = match &role {
         Role::Worker(w) => match w.egress_ca().await {
             Ok(theirs) => {
@@ -801,7 +611,6 @@ async fn run(
     };
     let hub = Hub::start(db.clone(), otlp, usize::try_from(args.events_output_bytes)?);
     let meter = Arc::new(Meter::new(db.clone()));
-    // After a failover the old leader's sandboxes wait for the fence time.
     let inherited = if failover {
         db.unfinished_persistent()?
     } else {
@@ -866,7 +675,6 @@ async fn run(
                         down,
                         ..
                     } = &activity
-                        // Template builds are not metered.
                         && sandbox.starts_with("sbx_")
                     {
                         meter.egress(tenant, sandbox, up.saturating_add(*down), now_ms());
@@ -892,8 +700,6 @@ async fn run(
         }
         None => None,
     };
-    // A standby taking over serves at once: workers take creates while it
-    // builds its own copy of `base`. A new fleet waits for its first build.
     let wait_for_base = args.database_url.is_none()
         || !db
             .builds_in(&[crate::db::build_state::READY])?
@@ -1037,7 +843,6 @@ async fn run(
             () = lease_lost => true,
         };
         if fence {
-            // Another primary may lead now, so stop taking calls at once.
             eprintln!("lost the leader lease; stopping persistent sandboxes");
             let task = tokio::spawn(async move {
                 on_shutdown.sandboxes.fence_all("lease_lost").await;
@@ -1050,9 +855,7 @@ async fn run(
         }
         eprintln!("stopping all sandboxes");
         on_shutdown.templates.close();
-        // Ends open exec streams, so the server can finish.
         on_shutdown.sandboxes.stop_all().await;
-        // Ends event follow streams.
         on_shutdown.sandboxes.hub.stop_feeds();
     };
     let mut background = vec![reaper];
@@ -1173,8 +976,6 @@ async fn run(
     served.context("serve HTTP")
 }
 
-/// Makes the old leader's persistent sandboxes cold once `wait` has
-/// passed: it stops them when it loses its lease.
 fn inherit(
     app: AppState,
     sandboxes: Vec<(String, String, i64)>,
@@ -1209,16 +1010,13 @@ fn inherit(
     })
 }
 
-/// What the metrics listener needs to know about this host.
 #[derive(Clone)]
 struct MetricsHost {
     max_sandboxes: u32,
     data_dir: PathBuf,
-    /// Seconds since the Unix epoch.
     started: f64,
 }
 
-/// The registry plus gauges read now, in the Prometheus text format.
 async fn metrics_text(
     State(app): State<AppState>,
     axum::Extension(host): axum::Extension<MetricsHost>,
@@ -1323,14 +1121,11 @@ async fn metrics_text(
         .into_response()
 }
 
-/// `MemTotal` from `/proc/meminfo`.
 fn host_memory_mib() -> Result<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").context("read /proc/meminfo")?;
     parse_mem_total(&info).context("no MemTotal in /proc/meminfo")
 }
 
-/// Bytes free for an unprivileged user, and the size, of the file system
-/// that holds `dir`.
 fn data_dir_bytes(dir: &std::path::Path) -> nix::Result<(u64, u64)> {
     let fs = nix::sys::statvfs::statvfs(dir)?;
     let block = fs.fragment_size();
@@ -1486,9 +1281,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Finds the caller's key, checks its scope, and hides other tenants'
-/// sandboxes from tenant keys. Handlers get the `Caller` and the call's
-/// `Origin` for events.
 async fn auth(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Some(id) = tenancy::sandbox_in_path(req.uri().path())
         && !req.uri().path().ends_with(":migrate")
@@ -1508,8 +1300,6 @@ async fn auth(State(app): State<AppState>, mut req: Request, next: Next) -> Resp
         let Some(mut again) = again else {
             return reply;
         };
-        // The worker turned the paused sandbox cold but cannot start it:
-        // once its report arrives, start it again and send the call there.
         let (reply, cold) = cold_reply(reply).await;
         if !cold || !primary::reported_cold(&app, &id).await {
             return reply;
@@ -1542,11 +1332,8 @@ async fn auth(State(app): State<AppState>, mut req: Request, next: Next) -> Resp
     next.run(req).await
 }
 
-/// Largest request body kept to send a call to a worker a second time.
 const REPLAY_BODY: usize = 1 << 20;
 
-/// Splits a call that wakes sandbox `id` into two copies, so it can be sent
-/// again; other calls, upgrades and large or streamed bodies get no copy.
 async fn replayable(id: &str, req: Request) -> Result<(Request, Option<Request>), ApiError> {
     let headers = req.headers();
     let length = match headers.get(header::CONTENT_LENGTH) {
@@ -1568,8 +1355,6 @@ async fn replayable(id: &str, req: Request) -> Result<(Request, Option<Request>)
     Ok((Request::from_parts(parts, Body::from(bytes)), Some(again)))
 }
 
-/// Whether a worker's reply says the sandbox is cold there; the reply is
-/// returned whole either way.
 async fn cold_reply(reply: Response) -> (Response, bool) {
     if reply.status() != StatusCode::SERVICE_UNAVAILABLE {
         return (reply, false);
@@ -1583,7 +1368,6 @@ async fn cold_reply(reply: Response) -> (Response, bool) {
     (Response::from_parts(parts, Body::from(bytes)), cold)
 }
 
-/// Whether a call for sandbox `id` needs its VM, so starts it if cold.
 fn wakes(method: &axum::http::Method, uri: &axum::http::Uri, id: &str) -> bool {
     let Some(rest) = uri
         .path()
@@ -1592,7 +1376,6 @@ fn wakes(method: &axum::http::Method, uri: &axum::http::Uri, id: &str) -> bool {
     else {
         return false;
     };
-    // A readiness call wakes only when it waits.
     let waits = || {
         uri.query().is_some_and(|query| {
             query
@@ -1607,10 +1390,8 @@ fn wakes(method: &axum::http::Method, uri: &axum::http::Uri, id: &str) -> bool {
             .any(|under| rest.starts_with(under))
 }
 
-/// Worker node and ID of a sandbox that another host runs.
 type RemoteSandbox = (String, String);
 
-/// Also returns the sandbox the call is for, if another host runs it.
 fn authorize(
     app: &App,
     req: &Request,
@@ -1631,8 +1412,6 @@ fn authorize(
     }
     let mut remote = None;
     if let Some(id) = tenancy::sandbox_in_path(path) {
-        // Handlers see the percent-decoded ID, so an encoded one could name
-        // another tenant's sandbox past this check. Real IDs never need it.
         if id.contains('%') {
             return Err(ApiError::not_found());
         }
@@ -1646,8 +1425,6 @@ fn authorize(
         {
             return Err(ApiError::not_found());
         }
-        // Events of every host are kept here, and the primary moves
-        // sandboxes.
         if !path.ends_with("/events")
             && !path.ends_with(":migrate")
             && let Some(node) = row.and_then(primary::remote_node)
@@ -1673,7 +1450,6 @@ fn authorize(
     Ok((caller, origin, remote))
 }
 
-/// The caller behind the request's bearer key, if it is active.
 pub fn caller(db: &Db, headers: &HeaderMap) -> Result<Option<Caller>, ApiError> {
     let key = headers
         .get(header::AUTHORIZATION)
@@ -1687,9 +1463,6 @@ pub fn caller(db: &Db, headers: &HeaderMap) -> Result<Option<Caller>, ApiError> 
         .transpose()
 }
 
-/// A browser session token stands in for an API key only to open that
-/// sandbox's terminal. Browsers cannot set headers on a WebSocket, so it
-/// may come as `?session_token=`.
 fn session_caller(app: &App, req: &Request) -> Result<Option<Caller>, ApiError> {
     let path = req.uri().path();
     let Some(id) = tenancy::sandbox_in_path(path) else {
@@ -1727,8 +1500,6 @@ struct SessionTokenRequest {
 }
 
 impl SessionTokenRequest {
-    /// The token's audience: the terminal, or the private preview on one
-    /// port.
     fn audience(&self) -> Result<String, ApiError> {
         match (self.audience.as_deref(), self.port) {
             (Some("terminal"), None) => Ok(crate::session::TERMINAL.to_owned()),
@@ -1746,7 +1517,6 @@ impl SessionTokenRequest {
     }
 }
 
-/// `POST /v1/sandboxes/{id}/session-tokens`.
 async fn session_token(
     State(app): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -1781,8 +1551,6 @@ pub(crate) struct TenantQuery {
     pub tenant: Option<String>,
 }
 
-/// The tenant a call works in (`None`: org-wide). Fails with 404 if it does
-/// not exist or the caller may not see it.
 pub(crate) fn namespace(
     app: &App,
     caller: &Caller,
@@ -1797,8 +1565,6 @@ pub(crate) fn namespace(
     Ok(ns)
 }
 
-/// Parses a JSON body into the spec's error format on failure. An empty body
-/// counts as `{}`.
 pub fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
     let body: &[u8] = if body.iter().all(u8::is_ascii_whitespace) {
         b"{}"
@@ -1876,7 +1642,6 @@ async fn create(
     created
 }
 
-/// Creates a sandbox on this host.
 pub async fn create_here(
     app: AppState,
     tenant: Tenant,
@@ -1957,7 +1722,6 @@ struct ReadyQuery {
     wait_s: Option<u64>,
 }
 
-/// `GET /v1/sandboxes/{id}/ports/{port}/ready`
 async fn port_ready(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -1983,8 +1747,6 @@ async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Runs `work` in its own task. A client that disconnects drops the handler,
-/// which would otherwise stop a create or delete halfway and leak its VM.
 pub async fn finish<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -1993,8 +1755,6 @@ pub async fn finish<T: Send + 'static>(
         .map_err(|error| ApiError::new(Code::Internal, format!("task failed: {error}")))?
 }
 
-/// `POST /v1/sandboxes/{id}:pause`, `:resume`, `:snapshot` and `:fork`.
-/// The router sees the action as part of the id.
 async fn pause_or_resume(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -2086,8 +1846,6 @@ async fn exec(
     }
 }
 
-/// Clones with `git` inside the sandbox. The egress proxy adds attached
-/// `git_https` secrets, so credentials never enter the VM.
 async fn git_clone(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -2148,8 +1906,6 @@ fn exit_json(exit: &ExecExit) -> Value {
     })
 }
 
-/// Keeps up to `MAX_JSON_OUTPUT` bytes of each stream and reports the rest
-/// as truncated.
 async fn collect(mut events: Streaming<ExecEvent>, mut log: ExecLog) -> Result<Value, ApiError> {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let (mut stdout_cut, mut stderr_cut) = (false, false);
@@ -2196,9 +1952,6 @@ async fn collect(mut events: Streaming<ExecEvent>, mut log: ExecLog) -> Result<V
     Ok(body)
 }
 
-/// SSE events: `stdout` and `stderr` with `{"text": ...}`, then one `exit`,
-/// or one `error` if the guest connection fails. Closing the connection
-/// kills the command.
 fn stream_events(mut events: Streaming<ExecEvent>, busy: Busy, mut log: ExecLog) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
     tokio::spawn(async move {
@@ -2590,7 +2343,6 @@ async fn get_tenant(
     Ok(Json(body))
 }
 
-/// New quotas and egress apply to sandboxes created or resumed afterwards.
 async fn update_tenant(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -2660,7 +2412,6 @@ fn key_json(key: &db::Key) -> Result<Value, ApiError> {
     }))
 }
 
-/// The key's secret is in the response once and never again.
 async fn create_key(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -2728,7 +2479,6 @@ struct FileQuery {
 }
 
 impl FileQuery {
-    /// The path and user for the guest. An empty user means `user`.
     fn target(&self) -> Result<PathRequest, ApiError> {
         let path = self
             .path
@@ -2765,7 +2515,6 @@ fn file_json(name_key: &str, info: &FileInfo) -> Value {
     })
 }
 
-/// A file's bytes, or a JSON listing for a directory.
 async fn read_file(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -2796,7 +2545,6 @@ async fn read_file(
     let Some(ReadPart::Info(info)) = first.and_then(|c| c.chunk) else {
         return Err(ApiError::internal("guest sent no file info"));
     };
-    // Busy until the whole file was sent.
     let body = stream.filter_map(move |item| match (&busy, item) {
         (
             _,
@@ -2817,8 +2565,6 @@ async fn read_file(
         .into_response())
 }
 
-/// Streams the request body into a file. The file is replaced only once the
-/// whole body arrived; a broken upload leaves the old file as it was.
 async fn write_file(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -2837,12 +2583,10 @@ async fn write_file(
         user: target.user,
     };
     let _ = tx.send(message(WritePart::Header(header))).await;
-    // Returns the hash of everything sent once it committed.
     let mut pump = tokio::spawn(async move {
         let mut hash = Sha256::new();
         let mut data = body.into_data_stream();
         while let Some(frame) = data.next().await {
-            // Without a commit the guest throws the partial file away.
             let Ok(mut bytes) = frame else { return None };
             hash.update(&bytes);
             while !bytes.is_empty() {
@@ -2869,7 +2613,6 @@ async fn write_file(
             return Err(guest_error(status));
         }
     };
-    // The guest committed, so the pump has already sent everything.
     let sha256 = (&mut pump).await.ok().flatten().map(|digest| {
         digest
             .iter()
@@ -2928,8 +2671,6 @@ struct EventQuery {
     follow: bool,
 }
 
-/// `GET /v1/events`: stored events, oldest first, or a live SSE stream with
-/// `follow=true`. Tenant keys see only their tenant's events.
 async fn list_events(
     State(app): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -2941,7 +2682,6 @@ async fn list_events(
     events_response(&app, &headers, query, tenant, sandbox)
 }
 
-/// `GET /v1/sandboxes/{id}/events`, also for deleted sandboxes.
 async fn sandbox_events(
     State(app): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -2958,7 +2698,6 @@ async fn sandbox_events(
     events_response(&app, &headers, query, None, Some(sandbox.id))
 }
 
-/// Like `namespace`, but a deleted tenant's events stay readable by org keys.
 fn event_namespace(caller: &Caller, requested: Option<&str>) -> Result<Option<String>, ApiError> {
     let ns = caller.namespace(requested)?;
     if ns.as_deref().is_some_and(|t| !tenancy::is_tenant_id(t)) {
@@ -3035,7 +2774,6 @@ fn events_response(
     .into_response())
 }
 
-/// Unix ms of an optional RFC 3339 query parameter.
 fn parse_time(name: &str, text: Option<&str>) -> Result<Option<i64>, ApiError> {
     text.map(|text| {
         OffsetDateTime::parse(text, &Rfc3339)
@@ -3054,8 +2792,6 @@ struct UsageQuery {
     group_by: Option<String>,
 }
 
-/// `GET /v1/usage`: hourly usage per tenant, or per sandbox with
-/// `group_by=sandbox`. Tenant keys see only their tenant's.
 async fn usage(
     State(app): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -3070,7 +2806,6 @@ async fn usage(
     let now = now_ms();
     let from = hour_start(parse_time("from", query.from.as_deref())?.unwrap_or(month_start(now)));
     let to = parse_time("to", query.to.as_deref())?.unwrap_or(now);
-    // Up to the end of the hour holding `to`, unless it starts one.
     let to = hour_start(to.saturating_add(HOUR_MS - 1));
     if to < from {
         return Err(ApiError::invalid("to must not be before from"));

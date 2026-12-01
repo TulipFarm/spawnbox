@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Runs every `spawnbox` CLI command against a real server and checks the
-# results. Needs an installed server (deploy/install.sh) and an org key.
-#
-#   SPAWNBOX_API_KEY=sbx_org_... scripts/cli-smoke.sh [path/to/spawnbox]
-#
-# It creates sandboxes, a template, a secret, a tenant and a key named
-# `cli-smoke-*`, and deletes them at the end.
 set -euo pipefail
 
 sb="${1:-spawnbox}"
@@ -25,7 +18,7 @@ trap cleanup EXIT
 
 pass() { printf 'ok    %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*" >&2; exit 1; }
-expect() { # expect NAME WANT GOT
+expect() {
   [[ "$3" == *"$2"* ]] || fail "$1: want '$2', got '$3'"
   pass "$1"
 }

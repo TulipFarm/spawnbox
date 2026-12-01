@@ -1,5 +1,3 @@
-//! The `/services` API of a sandbox: state, restarts and logs.
-
 use std::convert::Infallible;
 
 use axum::Json;
@@ -18,7 +16,6 @@ use crate::model::{ApiError, Code};
 use crate::server::AppState;
 use crate::utf8::Utf8Stream;
 
-/// `GET /v1/sandboxes/{id}/services`
 pub async fn list(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -28,8 +25,6 @@ pub async fn list(
     Ok(Json(json!({ "services": services })))
 }
 
-/// `POST /v1/sandboxes/{id}/services/{name}:restart`. The router sees the
-/// action as part of the name.
 pub async fn action(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
@@ -51,9 +46,6 @@ pub struct LogsQuery {
     follow: bool,
 }
 
-/// `GET /v1/sandboxes/{id}/services/{name}/logs`: the service's recent
-/// output as text, or with `?follow=true` as SSE `output` events with
-/// `{"text": ...}` that go on with new output.
 pub async fn logs(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,

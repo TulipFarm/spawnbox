@@ -1,4 +1,3 @@
-// Content for /use-cases. Every request, field and event name must exist in the README's API reference.
 import type logos from "../logos.json";
 
 export type LogoName = keyof typeof logos;

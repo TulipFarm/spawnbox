@@ -1,5 +1,3 @@
-//! Persistent volumes.
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -7,15 +5,12 @@ use nix::mount::{MsFlags, mount};
 use spawn_proto::guest::v1::VolumeMount;
 use tonic::Status;
 
-/// The VM disk for a volume slot. The host attaches the read-write slots
-/// as vdc to vdf and the read-only slots as vdg to vdj.
 fn disk(slot: u32, read_only: bool) -> Option<PathBuf> {
     let first = if read_only { b'g' } else { b'c' };
     let letter = first.checked_add(u8::try_from(slot).ok().filter(|s| *s < 4)?)?;
     Some(PathBuf::from(format!("/dev/vd{}", char::from(letter))))
 }
 
-/// How long a VM waits for the host to swap a volume in.
 const SWAP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn mount_all(volumes: Vec<VolumeMount>) -> Result<(), Status> {
@@ -81,9 +76,6 @@ async fn mount_disk(volume: &VolumeMount, path: &Path) -> Result<(), Status> {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // A read-only disk cannot replay a journal. `noinit_itable` stops a
-    // background thread from writing the whole disk, which would fill the
-    // host's sparse file.
     let (flags, data) = if volume.read_only {
         (MsFlags::MS_RDONLY.union(MsFlags::MS_NOATIME), "noload")
     } else {

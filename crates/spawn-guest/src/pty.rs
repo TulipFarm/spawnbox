@@ -1,6 +1,3 @@
-//! Interactive terminals: a process on a pseudo-terminal, streamed to the
-//! host.
-
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
@@ -24,10 +21,7 @@ use crate::exec;
 
 pub type OutputSender = mpsc::Sender<Result<PtyOutput, Status>>;
 
-/// How long a hung-up process has to exit before it is killed.
 const HANGUP_GRACE: Duration = Duration::from_secs(2);
-/// How long to keep reading output after the process exits. A background
-/// job may hold the terminal open forever.
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 const MAX_SIZE: u32 = 1000;
 
@@ -43,8 +37,6 @@ pub fn start(req: PtyStart) -> Result<Session, Status> {
     let pty = openpty(Some(&size), None).map_err(|e| Status::internal(format!("openpty: {e}")))?;
     fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
         .map_err(|e| Status::internal(format!("set the terminal non-blocking: {e}")))?;
-    // openpty does not set close-on-exec, so without this every later
-    // process would inherit this terminal and could read or type into it.
     for fd in [&pty.master, &pty.slave] {
         fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
             .map_err(|e| Status::internal(format!("set close-on-exec: {e}")))?;
@@ -73,12 +65,9 @@ pub fn start(req: PtyStart) -> Result<Session, Status> {
         .stdout(io(&pty.slave)?)
         .stderr(io(&pty.slave)?)
         .kill_on_drop(true);
-    // SAFETY: runs in the forked child before exec and only calls
-    // async-signal-safe functions (setsid, ioctl).
+    // SAFETY: runs in the forked child before exec and only calls async-signal-safe functions (setsid, ioctl).
     unsafe {
         cmd.pre_exec(|| {
-            // A new session whose controlling terminal is the PTY, so job
-            // control and ^C work. Its process group id is the child's pid.
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -91,12 +80,9 @@ pub fn start(req: PtyStart) -> Result<Session, Status> {
     let child = cmd
         .spawn()
         .map_err(|e| Status::failed_precondition(format!("cannot start terminal: {e}")))?;
-    // The parent must not keep the terminal's other end open, or reads
-    // never see the process go away.
     drop(cmd);
     drop(pty.slave);
-    // SAFETY: an OwnedFd is open until dropped and always returns the
-    // same descriptor.
+    // SAFETY: an OwnedFd is open until dropped and always returns the same descriptor.
     let master = unsafe { AsyncFd::register(pty.master) }
         .map_err(|e| Status::internal(format!("watch terminal: {e}")))?;
     Ok(Session {
@@ -106,8 +92,6 @@ pub fn start(req: PtyStart) -> Result<Session, Status> {
     })
 }
 
-/// Streams output until the process exits, then sends its exit status.
-/// Input and resizes come from `input`; when it ends, the terminal hangs up.
 pub async fn run(mut session: Session, input: Streaming<PtyInput>, tx: OutputSender) {
     let (hangup_tx, mut hangup) = oneshot::channel();
     let writer = tokio::spawn(forward_input(Arc::clone(&session.master), input, hangup_tx));
@@ -133,7 +117,6 @@ pub async fn run(mut session: Session, input: Streaming<PtyInput>, tx: OutputSen
                         return;
                     }
                 }
-                // EIO once every process closed the terminal.
                 _ => output_open = false,
             },
             status = session.child.wait() => break status,
@@ -171,7 +154,6 @@ pub async fn run(mut session: Session, input: Streaming<PtyInput>, tx: OutputSen
             () = &mut drain => break,
         }
     }
-    // Background jobs of the session die with it.
     signal(pgid, Signal::SIGKILL);
 
     let exit = match status {
@@ -232,8 +214,7 @@ fn winsize(cols: u32, rows: u32) -> Winsize {
 
 fn resize(master: &AsyncFd<OwnedFd>, cols: u32, rows: u32) {
     let size = winsize(cols, rows);
-    // SAFETY: TIOCSWINSZ reads one `winsize` from the pointer, which is
-    // valid for the call; the fd is an open terminal.
+    // SAFETY: TIOCSWINSZ reads one `winsize` from the pointer, which is valid for the call; the fd is an open terminal.
     unsafe {
         libc::ioctl(
             master.get_ref().as_raw_fd(),

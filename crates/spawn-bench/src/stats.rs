@@ -1,4 +1,3 @@
-/// Nearest-rank percentile. `p` is 0..=100.
 pub fn percentile(samples: &[f64], p: f64) -> Option<f64> {
     if samples.is_empty() || !(0.0..=100.0).contains(&p) {
         return None;

@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Prepares a dedicated Ubuntu 24.04 x86_64 host with /dev/kvm for the Better-Auth benchmark.
-# Run it as a sudo-capable user on a machine used for nothing else.
 set -euo pipefail
 
 SPAWNBOX_VERSION=${SPAWNBOX_VERSION:-v0.1.13}
-HUGE_PAGES=${HUGE_PAGES:-16384} # 2 MiB pages: 16384 is 32 GiB, room for four 8 GiB sandboxes
+HUGE_PAGES=${HUGE_PAGES:-16384}
 BENCH_REPO=${BENCH_REPO:-https://github.com/TulipFarm/hpc-sandbox-benchmarks}
 BENCH_REF=${BENCH_REF:-add-spawnbox-provider}
 BENCH_DIR=${BENCH_DIR:-$HOME/hpc-sandbox-benchmarks}

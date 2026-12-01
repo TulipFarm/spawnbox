@@ -1,5 +1,3 @@
-//! Egress policies: which host names a sandbox may connect to.
-
 use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
@@ -10,12 +8,8 @@ const MAX_MBPS: u32 = 100_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Any host, except platform blocks and `deny`. With a `deny` list,
-    /// only named TCP connections and DNS.
     AllowAll,
-    /// Only hosts in `allow` and not in `deny`, by name, on ports 80 and 443.
     Allowlist,
-    /// Nothing.
     DenyAll,
 }
 
@@ -27,11 +21,8 @@ pub struct Policy {
     pub allow: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
-    /// Most megabits per second a sandbox may send. The lowest limit of all
-    /// policies that apply wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_egress_mbps: Option<u32>,
-    /// Most megabits per second a sandbox may receive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ingress_mbps: Option<u32>,
 }
@@ -47,7 +38,6 @@ impl Policy {
         }
     }
 
-    /// Checks the patterns and lowercases them.
     pub fn check(&mut self) -> Result<(), String> {
         if self.mode != Mode::Allowlist && !self.allow.is_empty() {
             return Err("egress.allow only applies to mode allowlist".into());
@@ -75,11 +65,6 @@ impl Policy {
         Ok(())
     }
 
-    /// Whether this policy lets a connection to `host` through. `host` is
-    /// `None` when the connection carries no name (not HTTP, or TLS without
-    /// SNI); only `allow_all` without a `deny` list lets those through,
-    /// since a `deny` list is checked by name. An address written as a
-    /// name, such as `1.2.3.4` or `0x5db8d70e`, counts as no name.
     pub fn allows(&self, host: Option<&str>) -> bool {
         match (self.mode, host.filter(|h| !is_address(h))) {
             (Mode::DenyAll, _) => false,
@@ -93,8 +78,6 @@ impl Policy {
     }
 }
 
-/// The lowest send and receive limits of `policies`, in megabits per
-/// second.
 pub fn rates<'a>(policies: impl IntoIterator<Item = &'a Policy>) -> (Option<u32>, Option<u32>) {
     let lowest = |a: Option<u32>, b: Option<u32>| match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -108,7 +91,6 @@ pub fn rates<'a>(policies: impl IntoIterator<Item = &'a Policy>) -> (Option<u32>
     })
 }
 
-/// The stricter of two modes.
 pub fn strictest(a: Mode, b: Mode) -> Mode {
     let rank = |mode| match mode {
         Mode::AllowAll => 0,
@@ -118,8 +100,6 @@ pub fn strictest(a: Mode, b: Mode) -> Mode {
     if rank(a) >= rank(b) { a } else { b }
 }
 
-/// `pattern` matches `host` exactly, or `*.example.com` matches any name
-/// below `example.com`. Both are lowercase.
 pub fn matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
         Some(domain) => host
@@ -133,7 +113,6 @@ pub fn matches_any(patterns: &[String], host: &str) -> bool {
     patterns.iter().any(|p| matches(p, host))
 }
 
-/// A lowercase host pattern, or why it is not one.
 pub fn check_pattern(pattern: &str) -> Result<String, String> {
     let (wildcard, name) = match pattern.strip_prefix("*.") {
         Some(rest) => (true, rest),
@@ -148,10 +127,6 @@ pub fn check_pattern(pattern: &str) -> Result<String, String> {
     Ok(if wildcard { format!("*.{name}") } else { name })
 }
 
-/// Whether a resolver would read `host` as an address rather than look it
-/// up: a name whose last label is a number, in decimal, octal or hex
-/// (`1.2.3.4`, `1572395022`, `0x5db8d70e`), or an IPv6 address. No
-/// top-level domain is a number.
 pub fn is_address(host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host);
     let last = host.rsplit('.').next().unwrap_or(host);
@@ -162,8 +137,6 @@ pub fn is_address(host: &str) -> bool {
     hex || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())) || host.contains(':')
 }
 
-/// Lowercases a DNS name and drops a trailing dot. `None` if it is not a
-/// valid name.
 pub fn normalize_host(host: &str) -> Option<String> {
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     let valid = !host.is_empty()
@@ -180,8 +153,6 @@ pub fn normalize_host(host: &str) -> Option<String> {
     valid.then_some(host)
 }
 
-/// Addresses no sandbox may reach: this-network, private, shared, loopback,
-/// link-local (cloud metadata), benchmark, multicast and reserved.
 pub fn is_blocked(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     ip.is_unspecified()

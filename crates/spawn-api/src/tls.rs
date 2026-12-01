@@ -1,6 +1,3 @@
-//! HTTPS for the API and preview listeners. Certificate files are re-read
-//! when they change, so a renewal needs no restart.
-
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,19 +16,15 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-/// A slow or silent client gives up its handshake after this.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RELOAD_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct Files {
-    /// PEM certificate chain, leaf first.
     pub cert: PathBuf,
-    /// PEM private key.
     pub key: PathBuf,
 }
 
-/// A TCP listener, with TLS when certificate files are given.
 pub enum Bound {
     Plain(TcpListener),
     Tls(Listener),
@@ -75,8 +68,6 @@ impl Bound {
     }
 }
 
-/// Accepts TCP connections and runs each TLS handshake in its own task, so
-/// one slow client cannot hold up the others.
 pub struct Listener {
     accepted: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     local: SocketAddr,
@@ -94,7 +85,6 @@ impl Listener {
         Self::accept_loop(tcp, Arc::new(config), Some(certs))
     }
 
-    /// With a fixed config, such as fleet mutual TLS.
     pub async fn bind(addr: SocketAddr, config: Arc<ServerConfig>) -> Result<Self> {
         let tcp = TcpListener::bind(addr)
             .await
@@ -124,7 +114,6 @@ impl Listener {
                     accepted = tcp.accept() => match accepted {
                         Ok(accepted) => accepted,
                         Err(error) => {
-                            // Out of file descriptors, most likely.
                             eprintln!("accept on {local}: {error}");
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
@@ -145,7 +134,6 @@ impl Listener {
     }
 }
 
-/// Handlers on a fleet listener get the client's certificate as `Peer`.
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Listener>>
     for crate::fleet::pki::Peer
 {
@@ -168,7 +156,6 @@ impl axum::serve::Listener for Listener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.accepted.recv().await {
             Some(accepted) => accepted,
-            // The accept task ended: no more connections.
             None => std::future::pending().await,
         }
     }
@@ -178,7 +165,6 @@ impl axum::serve::Listener for Listener {
     }
 }
 
-/// When and how big each file was, to notice changes.
 type Stamp = [(Option<SystemTime>, u64); 2];
 
 #[derive(Debug)]
@@ -197,8 +183,6 @@ impl Reloading {
         })
     }
 
-    /// Keeps the old certificate if the new files are not valid, for
-    /// example while they are being written.
     fn reload_if_changed(&self) {
         let stamp = stamp(&self.files);
         if self.current.read().is_ok_and(|current| current.1 == stamp) {

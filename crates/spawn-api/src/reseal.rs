@@ -1,7 +1,3 @@
-//! Brings env stored by earlier versions to the current format: the
-//! sandbox's env and its services' env sealed together as one blob. Runs at
-//! start, before any sandbox is loaded.
-
 use std::collections::BTreeMap;
 
 use anyhow::Result;
@@ -13,17 +9,13 @@ use crate::db::{Db, StartEnv};
 use crate::model::Service;
 use crate::secretbox::{SandboxEnv, SecretBox};
 
-/// The key of the sealed blob in a stored saved state.
 pub const SEALED: &str = "sealed";
 
-/// Rows rewritten, and the sandboxes whose env could not be read, such as
-/// ones sealed under another key.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Resealed {
     pub start_records: usize,
     pub saved: usize,
     pub unreadable: Vec<String>,
-    /// Whether the SQLite file was rebuilt, which happens once.
     pub vacuumed: bool,
 }
 
@@ -62,16 +54,12 @@ pub fn reseal(db: &Db, sbox: &SecretBox) -> Result<Resealed> {
     if done.start_records + done.saved > 0 {
         db.truncate_log()?;
     }
-    // A paused persistent sandbox has both a start record and saved state.
     done.unreadable.sort();
     done.unreadable.dedup();
     done.vacuumed = db.vacuum_once()?;
     Ok(done)
 }
 
-/// `Some(None)` if `json` is current, `None` if it cannot be read.
-/// Earlier versions stored env in plain, or sealed the env map and the
-/// services apart, in `env_sealed` and `services_sealed`.
 pub(crate) fn reseal_saved(
     sbox: &SecretBox,
     tenant: &str,
@@ -205,7 +193,6 @@ pub(crate) mod tests {
         let sbox = SecretBox::new(&[7; 32]).unwrap();
         legacy_start(&db, &sbox, "sbx_start");
         let want = plain();
-        // Stored in plain, before env was sealed.
         db.insert_sandbox(&row("sbx_plain")).unwrap().unwrap();
         let plain_json = serde_json::json!({
             "env": want.env, "ports": {}, "secrets": [], "vcpus": 1, "memory_mib": 256,
@@ -213,7 +200,6 @@ pub(crate) mod tests {
         })
         .to_string();
         db.set_saved("sbx_plain", 1, &plain_json).unwrap();
-        // Env and services sealed apart.
         db.insert_sandbox(&row("sbx_split")).unwrap().unwrap();
         let env = sbox
             .seal(
@@ -233,7 +219,6 @@ pub(crate) mod tests {
         })
         .to_string();
         db.set_saved("sbx_split", 1, &split_json).unwrap();
-        // Sealed under a key this host does not have.
         db.insert_sandbox(&row("sbx_foreign")).unwrap().unwrap();
         let foreign = SecretBox::new(&[9; 32]).unwrap();
         let env = foreign
@@ -286,7 +271,6 @@ pub(crate) mod tests {
         let again = reseal(&db, &sbox).unwrap();
         assert_eq!((again.start_records, again.saved), (0, 0));
 
-        // Paused, so it has saved state as well as its start record.
         let sealed = sbox.seal_sandbox_env("acme", "sbx_start", &want).unwrap();
         let paused = serde_json::json!({ SEALED: B64.encode(sealed) }).to_string();
         db.set_saved("sbx_start", 1, &paused).unwrap();
@@ -297,8 +281,6 @@ pub(crate) mod tests {
                 .any(|(id, ..)| id == "sbx_start")
         );
 
-        // Under another key, none of it can be read, sealed rows included,
-        // and each sandbox is named once.
         let other = SecretBox::new(&[3; 32]).unwrap();
         let lost = reseal(&db, &other).unwrap().unreadable;
         assert_eq!(lost, ["sbx_foreign", "sbx_plain", "sbx_split", "sbx_start"]);
@@ -320,7 +302,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A new empty directory for one test.
     pub(crate) fn scratch_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("spawnbox-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -328,8 +309,6 @@ pub(crate) mod tests {
         dir
     }
 
-    /// A paused persistent sandbox of tenant `acme` whose start record holds
-    /// `plain()` sealed in the current format.
     pub(crate) fn persistent(db: &Db, sbox: &SecretBox, id: &str) {
         let env = sbox.seal_sandbox_env("acme", id, &plain()).unwrap();
         db.insert_persistent(&row(id), &start(id, env), None)
@@ -337,7 +316,6 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// Whether `canary` is in the database's files, the log included.
     pub(crate) fn on_disk(path: &std::path::Path, canary: &str) -> bool {
         ["", "-wal", "-shm"].iter().any(|suffix| {
             let mut file = path.as_os_str().to_owned();
@@ -383,7 +361,6 @@ pub(crate) mod tests {
                 .unwrap();
         }
         drop(db);
-        // An earlier version: its schema, and no secure_delete.
         let old = rusqlite::Connection::open(&path).unwrap();
         old.execute_batch(
             "PRAGMA secure_delete = OFF;
@@ -408,7 +385,6 @@ pub(crate) mod tests {
         });
         old.execute("UPDATE sandboxes SET saved = ?1", [json.to_string()])
             .unwrap();
-        // Resumed, and ended and removed.
         old.execute_batch(
             "UPDATE sandboxes SET saved = NULL WHERE id LIKE 'sbx_1%';
              DELETE FROM sandboxes WHERE id LIKE 'sbx_2%';

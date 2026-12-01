@@ -1,4 +1,3 @@
-/// Parses Firecracker's reply to `CONNECT <port>`: `OK <host_port>`.
 pub fn parse_ok(line: &[u8]) -> Result<u32, String> {
     let text = std::str::from_utf8(line).map_err(|_| "reply is not UTF-8".to_owned())?;
     text.trim_end()

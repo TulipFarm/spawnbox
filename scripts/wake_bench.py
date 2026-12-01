@@ -41,14 +41,12 @@ http.createServer((req, res) => {
 """
 PORT = 3000
 
-
 def percentile(samples, p):
     """Nearest rank, as in spawn-bench. `p` is 0..=100."""
     if not samples or not 0 <= p <= 100:
         return None
     ordered = sorted(samples)
     return ordered[max(math.ceil(p / 100 * len(ordered)), 1) - 1]
-
 
 def summarize(samples):
     ok = [s["ms"] for s in samples if s["ok"]]
@@ -57,7 +55,6 @@ def summarize(samples):
         out.update({f"p{p}": round(percentile(ok, p), 1) for p in (50, 95, 99)})
         out.update(min=round(min(ok), 1), max=round(max(ok), 1), mean=round(sum(ok) / len(ok), 1))
     return out
-
 
 def meminfo(text):
     """MiB values of /proc/meminfo."""
@@ -69,17 +66,14 @@ def meminfo(text):
             out[name] = int(parts[0]) / 1024
     return out
 
-
 def used_pct(mem):
     return 100 * (mem["MemTotal"] - mem["MemAvailable"]) / mem["MemTotal"]
-
 
 def next_would_cross(mem, per_sandbox_mib, stop_pct):
     """Whether one more sandbox of `per_sandbox_mib` takes used memory to
     `stop_pct` or more."""
     used = mem["MemTotal"] - mem["MemAvailable"] + per_sandbox_mib
     return 100 * used / mem["MemTotal"] >= stop_pct
-
 
 def disk_mib(path):
     """Allocated MiB under `path` that belong to it alone. Sparse files count
@@ -96,7 +90,6 @@ def disk_mib(path):
                 total += st.st_blocks * 512
     return round(total / 2**20, 1)
 
-
 def app_template(name, vcpus, memory_mib):
     code = base64.b64encode(APP.encode()).decode()
     return {
@@ -104,7 +97,6 @@ def app_template(name, vcpus, memory_mib):
         "setup": [f"mkdir -p /opt/app && echo {code} | base64 -d > /opt/app/server.js && node --check /opt/app/server.js"],
         "resources": {"vcpus": vcpus, "memory_mib": memory_mib, "disk_gib": 4},
     }
-
 
 class Http:
     def __init__(self, url, key):
@@ -127,7 +119,6 @@ class Http:
             return resp.status, json.loads(raw) if raw else None
         except json.JSONDecodeError:
             return resp.status, raw.decode(errors="replace")
-
 
 class Bench:
     def __init__(self, args):
@@ -208,7 +199,6 @@ class Bench:
         if self.host_pattern is None:
             _, ports = self.api.call("GET", f"/sandboxes/{sid}/ports")
             url = urllib.parse.urlsplit(ports["ports"][0]["url"])
-            # The host label spells the ID with a dash: 3000-sbx-abc.
             self.host_pattern = url.netloc.replace(sid.replace("_", "-"), "{id}")
             if "{id}" not in self.host_pattern:
                 raise SystemExit(f"cannot find the sandbox ID in preview URL {url.netloc}")
@@ -290,7 +280,6 @@ class Bench:
         ids, measured, stop = [], None, "density_max"
         while len(ids) < a.density_max:
             mem = self.mem()
-            # Until a step is measured, assume the full reservation is used.
             if next_would_cross(mem, measured or a.memory_mib, a.mem_stop_pct):
                 stop = f"next sandbox would cross {a.mem_stop_pct}% host memory"
                 break
@@ -415,7 +404,6 @@ class Bench:
                           "cleanup": self.result["cleanup"]}, indent=1))
         return 1 if self.result["cleanup"]["still_listed"] else 0
 
-
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--api", required=True, help="API base URL, for example http://10.0.0.5:8080")
@@ -447,7 +435,6 @@ def parse_args(argv):
         p.error("--key or SPAWNBOX_API_KEY is required")
     args.phases = args.phases.split(",")
     return args
-
 
 if __name__ == "__main__":
     sys.exit(Bench(parse_args(sys.argv[1:])).run())

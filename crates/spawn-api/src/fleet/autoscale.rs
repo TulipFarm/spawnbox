@@ -1,13 +1,3 @@
-//! Adds and removes workers through the operator's hook (a program or a
-//! webhook), so any cloud or tool can start and stop the machines. When the
-//! fleet is busy, the primary makes a join token and asks the hook for a
-//! machine that joins with it. If the hook fails, or a new leader does not
-//! know whether it ran, the same request (same ID and token) is sent again,
-//! so the hook can use the ID to start at most one machine. When the fleet
-//! is idle, the primary retires the least used worker (see `retire`), and
-//! once it is empty asks the hook to stop that machine. A create that finds
-//! no room asks for a worker at once.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -33,16 +23,11 @@ use crate::runtime::now_ms;
 use crate::server::{App, AppState};
 
 const TICK: Duration = Duration::from_secs(10);
-/// A new machine has this long to boot, install and join.
 const JOIN_TTL_MS: i64 = 30 * 60_000;
-/// Wait this long after a hook fails before running it again.
 const RETRY_MS: i64 = 5 * 60_000;
-/// A worker down this long is taken to be gone, so it no longer counts
-/// toward `max_workers`. If it comes back it counts again.
 const GONE_AFTER_MS: i64 = 10 * 60_000;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(60);
-/// Most hook output lines written to the log.
 const MAX_LOG_LINES: usize = 50;
 pub const SIGNATURE_HEADER: &str = "x-spawnbox-signature";
 
@@ -51,17 +36,11 @@ const DOWN: &str = "scale_down";
 
 #[derive(Debug)]
 pub enum Hook {
-    /// Run with the action as its argument, the request as JSON on stdin
-    /// and in `SPAWNBOX_*` variables.
     Command(PathBuf),
-    /// POST the request as JSON, signed with HMAC-SHA256 when there is a
-    /// secret.
     Webhook { url: String, secret: Option<String> },
 }
 
 impl Hook {
-    /// An absolute path to a program, or an `https://` URL. `http://` is
-    /// allowed only to this host, because a scale-up holds a join token.
     pub fn parse(text: &str, secret: Option<String>) -> Result<Self, String> {
         if text.starts_with("https://") || text.starts_with("http://") {
             let url = reqwest::Url::parse(text).map_err(|e| format!("{text}: {e}"))?;
@@ -97,17 +76,12 @@ pub struct Settings {
     pub hook: Hook,
     pub min_workers: usize,
     pub max_workers: usize,
-    /// Fleet load (0 to 1) at or over which a worker is added...
     pub up_ratio: f64,
-    /// ...when it stays there this long.
     pub up_after_ms: i64,
-    /// Fleet load at or under which a worker is removed...
     pub down_ratio: f64,
-    /// ...when it stays there this long.
     pub down_after_ms: i64,
 }
 
-/// When the load went high or low and stayed there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Trend {
     high_since: Option<i64>,
@@ -130,31 +104,23 @@ impl Trend {
     }
 }
 
-/// The fleet as the autoscaler sees it.
 #[derive(Clone, Copy, Debug, Default)]
 struct Fleet {
     load: Option<f64>,
-    /// Workers that are ready and not draining.
     active: usize,
-    /// Workers not removed or retiring, and the ones asked for.
     total: usize,
-    /// Scale-ups still waiting for their worker to join.
     pending_up: usize,
     scaling_down: bool,
-    /// A create found no room since the last tick.
     refused: bool,
 }
 
 #[derive(Debug, PartialEq)]
 enum Decision {
     Wait,
-    /// Ask for this many workers.
     Up(String, usize),
     Down(String),
 }
 
-/// Below the minimum, asks for all missing workers at once. Otherwise one
-/// step at a time: no new request while a worker is still to join.
 fn decide(s: &Settings, f: &Fleet, t: &Trend, now: i64) -> Decision {
     let missing = s.min_workers.saturating_sub(f.active + f.pending_up);
     if missing > 0 {
@@ -180,8 +146,6 @@ fn decide(s: &Settings, f: &Fleet, t: &Trend, now: i64) -> Decision {
         None
     };
     if let Some(reason) = need {
-        // A retiring worker never takes sandboxes again, so a worker is
-        // added even while one is being removed.
         if f.total < s.max_workers {
             return Decision::Up(reason, 1);
         }
@@ -197,13 +161,10 @@ fn decide(s: &Settings, f: &Fleet, t: &Trend, now: i64) -> Decision {
     Decision::Wait
 }
 
-/// True if `node`'s machine may still be running.
 fn may_run(node: &NodeRow, now: i64) -> bool {
     node.state != node_state::DOWN || node.last_seen.is_none_or(|seen| now - seen < GONE_AFTER_MS)
 }
 
-/// Part of the slots, the memory in use or the memory reserved over
-/// `hosts`, whichever is more, from 0 to 1. `None` if no host reports them.
 fn fleet_load(hosts: &[Capacity]) -> Option<f64> {
     let (mut used, mut slots, mut mem_used, mut mem_total) = (0u64, 0u64, 0u64, 0u64);
     let (mut reserved, mut limit) = (0u64, 0u64);
@@ -242,8 +203,6 @@ pub struct Autoscaler {
 }
 
 impl Autoscaler {
-    /// A create found no room: ask for a worker without waiting for the
-    /// load to stay high.
     pub fn refused(&self) {
         self.refused.store(true, Ordering::SeqCst);
         self.wake.notify_one();
@@ -254,17 +213,13 @@ impl Autoscaler {
     }
 }
 
-/// What one tick leaves for the next.
 #[derive(Default)]
 struct Memory {
     trend: Trend,
-    /// Requests whose hook failed, and when to try again.
     retry_at: HashMap<String, i64>,
-    /// Scale-ups whose hook ran in this process. Others are sent again.
     sent: HashSet<String>,
 }
 
-/// Starts the autoscaler on a primary.
 pub fn start(app: AppState, settings: Settings) -> Result<tokio::task::JoinHandle<()>> {
     let p = primary::primary(&app).map_err(|e| anyhow!(e.message))?;
     eprintln!(
@@ -316,7 +271,6 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
                 if let Some(node) = request.node.as_deref() {
                     end(app, &request, Some(node), "joined", "autoscale.done");
                 } else if request.expires_at.is_some_and(|at| at <= now) {
-                    // The hook may have started a machine that never joined.
                     if due {
                         if stop_unjoined(s, &request).await {
                             let why = "no worker joined before the join token expired";
@@ -352,7 +306,6 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
                         }
                     }
                     Some(r) if r.ended_at.is_none() => {}
-                    // From before retirements: retire it now.
                     _ => {
                         primary::start_retirement(
                             app,
@@ -370,8 +323,6 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
         }
     }
 
-    // A retirement by the autoscaler whose request was not stored, after a
-    // crash or a database error, gets one so its machine is stopped.
     let open_retirements = app.db.retirements(true)?;
     let downs: HashSet<String> = app
         .db
@@ -427,8 +378,6 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
     Ok(())
 }
 
-/// Part of the slots or memory in use over the primary and its ready
-/// workers that are not draining, from 0 to 1.
 pub fn current_load(app: &App, p: &Primary) -> Result<Option<f64>> {
     let live: HashMap<String, Capacity> = p.capacities().into_iter().collect();
     let mut hosts = vec![local_capacity(app)];
@@ -444,7 +393,6 @@ pub fn current_load(app: &App, p: &Primary) -> Result<Option<f64>> {
     Ok(fleet_load(&hosts))
 }
 
-/// Workers by state, with draining and retiring ones counted apart.
 fn worker_counts(app: &App) -> Result<BTreeMap<&'static str, usize>> {
     let retiring: HashSet<String> = app
         .db
@@ -515,7 +463,6 @@ fn token_label(id: &str) -> String {
     format!("scale_up:{id}")
 }
 
-/// Makes a join token and asks the hook for a machine.
 async fn scale_up(
     app: &App,
     p: &Primary,
@@ -554,7 +501,6 @@ async fn scale_up(
     Ok(())
 }
 
-/// Asks the hook for the machine of an open scale-up, with its token.
 async fn send_up(
     app: &App,
     p: &Primary,
@@ -624,8 +570,6 @@ async fn send_up(
     }
 }
 
-/// Retires `node`. Its machine is stopped on a later tick, once it is
-/// empty.
 fn scale_down(app: &AppState, node: &str, reason: &str, now: i64) -> Result<()> {
     let retired = primary::start_retirement(
         app,
@@ -645,8 +589,6 @@ fn scale_down(app: &AppState, node: &str, reason: &str, now: i64) -> Result<()> 
     Ok(())
 }
 
-/// Asks the hook to stop the machine of a worker that is ready to
-/// terminate, then removes the node. False if the hook failed.
 async fn remove_worker(app: &App, s: &Settings, request: &ScaleRequest, node: &NodeRow) -> bool {
     let joined_for = app.db.scale_up_of(&node.id).ok().flatten();
     let body = json!({
@@ -680,8 +622,6 @@ async fn remove_worker(app: &App, s: &Settings, request: &ScaleRequest, node: &N
         eprintln!("autoscale: remove {}: {}", node.id, error.message);
         return false;
     }
-    // The hook stopped the machine: its persistent sandboxes can start
-    // elsewhere.
     let fenced = app
         .db
         .set_node_fenced(&node.id, "autoscaler", now_ms())
@@ -694,8 +634,6 @@ async fn remove_worker(app: &App, s: &Settings, request: &ScaleRequest, node: &N
     true
 }
 
-/// Asks the hook to stop the machine started for a scale-up that no worker
-/// joined: a `scale_down` with only `scale_up` set.
 async fn stop_unjoined(s: &Settings, request: &ScaleRequest) -> bool {
     let body = json!({
         "action": DOWN,
@@ -750,7 +688,6 @@ async fn run_command(
         .spawn()
         .map_err(|e| format!("start {}: {e}", path.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
-        // The program may not read its input.
         let _ = stdin.write_all(body).await;
     }
     let output = tokio::time::timeout(COMMAND_TIMEOUT, child.wait_with_output())
@@ -769,7 +706,6 @@ async fn run_command(
     Err(format!("{} {last}", output.status).trim_end().to_owned())
 }
 
-/// `sha256=` and the hex HMAC-SHA256 of `body` with `secret`.
 fn signature(secret: &str, body: &[u8]) -> String {
     let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()), body);
     format!("sha256={}", hex(tag.as_ref()))
@@ -806,8 +742,6 @@ fn request_view(r: &ScaleRequest) -> Value {
     })
 }
 
-/// `GET /v1/nodes/autoscale`: the fleet's load and workers, and the
-/// autoscaler's settings and requests if it runs.
 pub async fn status(State(app): State<AppState>) -> Result<Json<Value>, ApiError> {
     let p = primary::primary(&app)?;
     let requests: Vec<Value> = app
@@ -874,7 +808,6 @@ mod tests {
         }
     }
 
-    /// The decision after `load` holds from time 0 to `now`.
     fn after(s: &Settings, f: &Fleet, now: i64) -> Decision {
         let mut trend = Trend::default();
         trend.update(f.load, s, 0);
@@ -1056,7 +989,6 @@ mod tests {
 
     #[test]
     fn signs_webhook_bodies() {
-        // Same as `printf '{}' | openssl dgst -sha256 -hmac key`.
         assert_eq!(
             signature("key", b"{}"),
             "sha256=a777724d943eb48dc69bca8a4a6d57a04db3f9ec7e1de4e581e860265bdf3032"

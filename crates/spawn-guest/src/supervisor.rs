@@ -1,9 +1,3 @@
-//! Services: programs that the guest keeps running.
-//!
-//! The supervisor runs in PID 1, so services outlive a restart of the
-//! agent. It serves the `Services` gRPC service on a Unix socket that only
-//! root can open; the agent forwards the host's calls to it.
-
 mod health;
 mod log;
 
@@ -38,7 +32,6 @@ use self::health::Check;
 use self::log::Log;
 use crate::reaper::Reaper;
 
-/// Where the agent reaches the supervisor.
 pub const SOCKET: &str = "/run/spawn/services.sock";
 
 pub const STARTING: &str = "starting";
@@ -47,7 +40,6 @@ pub const UNHEALTHY: &str = "unhealthy";
 pub const BACKOFF: &str = "backoff";
 pub const STOPPED: &str = "stopped";
 
-/// Events kept for watchers that reconnect.
 const BACKLOG: usize = 256;
 
 const DEFAULT_INTERVAL_S: u32 = 10;
@@ -56,20 +48,13 @@ const DEFAULT_FAILURES: u32 = 3;
 #[derive(Clone)]
 pub struct Config {
     pub log_dir: PathBuf,
-    /// Bytes of output kept per service.
     pub log_max: u64,
     pub backoff_min: Duration,
     pub backoff_max: Duration,
-    /// A process that ran this long starts the next backoff from the
-    /// minimum again.
     pub reset_after: Duration,
-    /// From SIGTERM to SIGKILL.
     pub stop_grace: Duration,
-    /// How long one second of `interval_s` is. Shorter in tests.
     pub second: Duration,
-    /// Run each service as its user. Tests run as themselves.
     pub as_user: bool,
-    /// Run the shell as a login shell, which reads the user's profile.
     pub login: bool,
 }
 
@@ -95,7 +80,6 @@ pub struct Supervisor(Arc<Shared>);
 struct Shared {
     config: Config,
     reaper: Arc<Reaper>,
-    /// Held while services start or stop, so one `Start` runs at a time.
     services: tokio::sync::Mutex<BTreeMap<String, Handle>>,
     status: Mutex<BTreeMap<String, ServiceStatus>>,
     logs: Mutex<HashMap<String, Arc<Log>>>,
@@ -120,17 +104,14 @@ enum Control {
     Stop,
 }
 
-/// How a run of a service's process ended.
 enum Ended {
     Exited(ExitStatus),
     Unhealthy(ExitStatus),
     Restarted(ExitStatus),
     Stopped(ExitStatus),
-    /// It could not be started.
     NotStarted,
 }
 
-/// What a dropped exit channel counts as.
 const KILLED: i32 = libc::SIGKILL;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -159,16 +140,12 @@ fn event(name: &str, kind: &str) -> ServiceEvent {
     }
 }
 
-/// Sends `signal` to every process of the group that `pid` leads.
 fn signal_group(pid: u32, signal: Signal) {
     if let Ok(pid) = i32::try_from(pid) {
         let _ = killpg(Pid::from_raw(pid), signal);
     }
 }
 
-/// A service's process group, killed when dropped: after its process
-/// ends, children it left behind would hold its port, and if its
-/// supervisor panics, the next one must not start a second copy.
 struct Group(u32);
 
 impl Drop for Group {
@@ -177,8 +154,6 @@ impl Drop for Group {
     }
 }
 
-/// The name of a service whose supervisor panics once, after its process
-/// started.
 #[cfg(test)]
 static PANIC_AFTER_SPAWN: Mutex<Option<String>> = Mutex::new(None);
 
@@ -241,8 +216,6 @@ impl Supervisor {
         }))
     }
 
-    /// Makes the running services match `specs`. Returns the last event
-    /// before it.
     pub async fn start(&self, specs: Vec<ServiceSpec>) -> Result<u64, Status> {
         check(&specs)?;
         let mut services = self.0.services.lock().await;
@@ -330,7 +303,6 @@ impl Supervisor {
             .map_err(|_| Status::unavailable(format!("service {name} is stopping")))
     }
 
-    /// The service's recent output, and a receiver of new output.
     pub fn logs(&self, name: &str) -> Result<(Vec<u8>, broadcast::Receiver<Vec<u8>>), Status> {
         let log = lock(&self.0.logs)
             .get(name)
@@ -339,15 +311,12 @@ impl Supervisor {
         Ok(log.read())
     }
 
-    /// Kept events after `after` (`None`: from now), a receiver of new
-    /// ones, and the sequence number they come after.
     pub fn watch(
         &self,
         after: Option<u64>,
     ) -> (Vec<ServiceEvent>, broadcast::Receiver<ServiceEvent>, u64) {
         let events = lock(&self.0.events);
         let rx = self.0.live.subscribe();
-        // A sequence number from before a reboot of the guest is too high.
         let after = after.unwrap_or(events.seq).min(events.seq);
         let past: Vec<ServiceEvent> = events
             .backlog
@@ -378,8 +347,6 @@ impl Shared {
         }
     }
 
-    /// Runs [`Self::supervise`], and runs it again after a backoff if it
-    /// panics, so a bug cannot leave a service that is never restarted.
     async fn keep(
         self: Arc<Self>,
         spec: ServiceSpec,
@@ -418,7 +385,6 @@ impl Shared {
         }
     }
 
-    /// Keeps one service running until it is told to stop.
     async fn supervise(
         self: Arc<Self>,
         spec: ServiceSpec,
@@ -538,7 +504,6 @@ impl Shared {
         }
     }
 
-    /// Starts the service's process, with its output going to `log`.
     fn spawn(
         &self,
         spec: &ServiceSpec,
@@ -568,7 +533,6 @@ impl Shared {
             .stdin(Stdio::null())
             .stdout(Stdio::from(write.try_clone()?))
             .stderr(Stdio::from(write))
-            // Its own group, so stopping it stops everything it started.
             .process_group(0);
         let (tx, rx) = oneshot::channel();
         let pid = self.reaper.spawn(cmd, move |status| {
@@ -587,8 +551,6 @@ impl Shared {
         Ok((pid, rx))
     }
 
-    /// Watches one process, with health checks, until it ends or is told
-    /// to restart or stop.
     async fn run(
         &self,
         spec: &ServiceSpec,
@@ -624,8 +586,6 @@ impl Shared {
         let mut passed = false;
         let mut failed = 0;
         loop {
-            // Until the first pass, checks come every second, and the
-            // service has `interval_s * failures` to pass one.
             let wait = if passed {
                 interval
             } else {
@@ -670,7 +630,6 @@ impl Shared {
         }
     }
 
-    /// SIGTERM to the process group, then SIGKILL after the grace period.
     async fn stop(&self, pid: u32, exit: &mut oneshot::Receiver<ExitStatus>) -> ExitStatus {
         signal_group(pid, Signal::SIGTERM);
         if let Ok(status) = tokio::time::timeout(self.config.stop_grace, &mut *exit).await {
@@ -681,7 +640,6 @@ impl Shared {
     }
 }
 
-/// Serves the supervisor on `path` until the process ends.
 pub async fn serve(supervisor: Supervisor, path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -780,8 +738,6 @@ impl Services for Supervisor {
                     Ok(event) if event.seq > last => event,
                     Ok(_) => continue,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // The watcher reconnects after its last event and
-                        // gets the rest from the backlog.
                         let _ = tx.send(Err(Status::aborted("watcher fell behind"))).await;
                         return;
                     }

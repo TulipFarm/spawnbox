@@ -1,21 +1,13 @@
-//! Prometheus metrics in the text format, served on `--metrics-listen`.
-//!
-//! Counters and histograms are kept in one process-wide registry as events
-//! happen. Gauges (sandboxes, slots, memory, warm pools) are read when
-//! Prometheus scrapes. Every metric is about the host that serves it.
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::model::ApiError;
 
-/// Upper bounds of the histogram buckets, in seconds.
 const BUCKETS: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
 ];
 
-/// Name, type and help of every metric, in the order they are written.
 const METRICS: &[(&str, &str, &str)] = &[
     (
         "spawnbox_create_seconds",
@@ -152,7 +144,6 @@ const METRICS: &[(&str, &str, &str)] = &[
 pub type Labels = Vec<(&'static str, String)>;
 
 struct Histogram {
-    /// Count per bucket (not cumulative), then the +Inf bucket.
     counts: [u64; BUCKETS.len() + 1],
     sum: f64,
 }
@@ -183,7 +174,6 @@ impl Metrics {
         *registry.counters.entry((name, labels)).or_default() += 1;
     }
 
-    /// Counts a call by its `result` label: `ok`, or its error code.
     pub fn inc_result<T>(&self, name: &'static str, outcome: &Result<T, ApiError>) {
         let result = match outcome {
             Ok(_) => "ok",
@@ -209,8 +199,6 @@ impl Metrics {
         histogram.sum += seconds;
     }
 
-    /// The text exposition of the registry and `samples`, read now. Each
-    /// sample is a metric name, labels and value.
     pub fn render(&self, samples: &[(&'static str, Labels, f64)]) -> String {
         let registry = self.registry();
         let mut out = String::new();
@@ -252,7 +240,6 @@ impl Metrics {
     }
 }
 
-/// `{a="1",b="2"}`, with `le` last if given; empty with no labels.
 fn labels_text(labels: &Labels, le: Option<&str>) -> String {
     let mut parts: Vec<String> = labels
         .iter()
@@ -349,8 +336,6 @@ mod tests {
         assert!(out.contains("spawnbox_creates_total{result=\"no_capacity\"} 1\n"));
     }
 
-    /// Every metric the alert rules use is one the server exports, or the
-    /// one the backup script writes.
     #[test]
     fn alert_rules_use_known_metrics() {
         let rules = include_str!("../../../deploy/prometheus/spawnbox-alerts.yml");

@@ -1,10 +1,3 @@
-//! `GET /v1/sandboxes/{id}/pty`: an interactive terminal over a WebSocket.
-//!
-//! Binary frames carry terminal bytes both ways. Text frames are JSON:
-//! `{"type":"resize","cols","rows"}` or `{"type":"input","data"}` from the
-//! client, and one `{"type":"exit",...}` or `{"type":"error","message"}`
-//! from the server before it closes.
-
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use std::time::Instant;
 
@@ -35,7 +28,6 @@ pub struct PtyQuery {
     user: Option<String>,
     cwd: Option<String>,
     cmd: Option<String>,
-    /// Read by the auth layer.
     #[serde(rename = "session_token")]
     _session_token: Option<String>,
 }
@@ -97,7 +89,6 @@ pub async fn open(
         cols: query.cols.unwrap_or(80),
         rows: query.rows.unwrap_or(24),
     };
-    // Sent before the call, which returns once the guest started the shell.
     let _ = tx
         .send(PtyInput {
             input: Some(Input::Start(start)),
@@ -115,7 +106,6 @@ pub async fn open(
         .into_inner();
     let sandboxes = app.sandboxes.clone();
     Ok(ws.on_upgrade(move |socket| async move {
-        // The sandbox is busy while the terminal is open.
         let _busy = busy;
         let _running = sandboxes.hub.begin(&id, &origin);
         let started = Instant::now();
@@ -129,7 +119,6 @@ pub async fn open(
     }))
 }
 
-/// Returns how the terminal ended, for `pty.closed`.
 async fn bridge(
     mut socket: WebSocket,
     input: mpsc::Sender<PtyInput>,
@@ -154,7 +143,6 @@ async fn bridge(
                         }
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    // The client left: hang up the terminal.
                     Some(Ok(Message::Close(_)) | Err(_)) | None => {
                         drop(input);
                         drain(&mut output).await;
@@ -204,8 +192,6 @@ async fn bridge(
     }
 }
 
-/// Waits briefly for the hung-up shell to exit, so the guest can reap it
-/// before the call is cancelled.
 async fn drain(output: &mut Streaming<PtyOutput>) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Ok(Some(_)) = output.message().await {}

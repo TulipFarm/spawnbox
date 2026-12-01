@@ -1,6 +1,3 @@
-//! Pauses idle sandboxes to disk when the host runs short of memory, so the
-//! kernel never has to kill a VM.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,14 +7,11 @@ use crate::events::Origin;
 use crate::fleet::{memory_available_mib, memory_total_mib};
 use crate::model::{ApiError, Code};
 
-/// PSI is an average over 10 seconds: it stays high for a while after a
-/// pause has helped.
 const STALL_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct State {
     pressured: AtomicBool,
-    /// A pause for memory is running.
     relieving: Arc<AtomicBool>,
     last: Mutex<Option<Instant>>,
 }
@@ -26,17 +20,13 @@ pub(super) struct State {
 struct Reading {
     available_mib: u64,
     total_mib: u64,
-    /// Percent of the last 10 seconds some process waited for memory.
     stall_pct: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Verdict {
     Fine,
-    /// Free memory is below the limit: pause at once.
     Short,
-    /// Processes wait for memory: pause, but not faster than PSI can show
-    /// the result.
     Stalled,
 }
 
@@ -53,7 +43,6 @@ fn judge(reading: Reading, pct: u8) -> Verdict {
     }
 }
 
-/// `avg10` of the `some` line of `/proc/pressure/memory`.
 fn parse_stall(text: &str) -> Option<f64> {
     text.lines()
         .find_map(|line| line.strip_prefix("some "))?
@@ -84,7 +73,6 @@ impl Drop for Relieving {
 }
 
 impl Sandboxes {
-    /// Whether creates and resumes are refused because memory is short.
     pub fn under_pressure(&self) -> bool {
         self.pressure.pressured.load(Ordering::SeqCst)
     }
@@ -96,8 +84,6 @@ impl Sandboxes {
         )
     }
 
-    /// Checks host memory. When it is short, pauses the running sandbox
-    /// that has had no call for the longest, one at a time.
     pub fn relieve_pressure(&self) {
         if self.closing.load(Ordering::SeqCst) {
             return;

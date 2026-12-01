@@ -13,14 +13,11 @@ use tonic::Status;
 
 pub type EventSender = mpsc::Sender<Result<ExecEvent, Status>>;
 
-/// How long to keep reading output after the command exits. A background job
-/// that inherited stdout can keep the pipe open forever.
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 const DEFAULT_USER: &str = "user";
 const DEFAULT_CWD: &str = "/workspace";
 
-/// The account a command runs as. Empty means `user`.
 pub fn user(name: &str) -> Result<User, Status> {
     let name = if name.is_empty() { DEFAULT_USER } else { name };
     User::from_name(name)
@@ -28,7 +25,6 @@ pub fn user(name: &str) -> Result<User, Status> {
         .ok_or_else(|| Status::invalid_argument(format!("no such user: {name}")))
 }
 
-/// bash, or `sh` in images without it.
 pub fn shell() -> &'static str {
     if std::path::Path::new("/bin/bash").exists() {
         "/bin/bash"
@@ -37,7 +33,6 @@ pub fn shell() -> &'static str {
     }
 }
 
-/// The working directory of a command. Empty means /workspace.
 pub fn cwd(cwd: &str) -> &str {
     if cwd.is_empty() { DEFAULT_CWD } else { cwd }
 }
@@ -52,7 +47,6 @@ pub fn start(req: ExecRequest) -> Result<(Child, Instant), Status> {
     let mut cmd = Command::new(shell());
     cmd.arg("-lc")
         .arg(&req.cmd)
-        // Also drops supplementary groups when switching away from root.
         .uid(user.uid.as_raw())
         .gid(user.gid.as_raw())
         .env("HOME", &user.dir)
@@ -67,14 +61,12 @@ pub fn start(req: ExecRequest) -> Result<(Child, Instant), Status> {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Own process group, so a timeout or disconnect kills the whole tree.
         .process_group(0)
         .kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .map_err(|e| Status::failed_precondition(format!("cannot start command: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
-        // A command that exits without reading all of it is fine.
         tokio::spawn(async move {
             let _ = stdin.write_all(&req.stdin).await;
         });
@@ -82,10 +74,6 @@ pub fn start(req: ExecRequest) -> Result<(Child, Instant), Status> {
     Ok((child, Instant::now()))
 }
 
-/// Streams the command's output, then its exit status, then closes the
-/// stream. Output readers feed `run` through their own channel so that only
-/// `run` holds `tx`: a background job that keeps the pipes open cannot keep
-/// the stream open after the exit status.
 pub async fn run(mut child: Child, started: Instant, timeout_ms: u32, tx: EventSender) {
     let (out_tx, mut out_rx) = mpsc::channel(16);
     if let Some(out) = child.stdout.take() {
@@ -132,8 +120,6 @@ pub async fn run(mut child: Child, started: Instant, timeout_ms: u32, tx: EventS
         }
     };
 
-    // Output written just before the exit is still in the pipes. A
-    // background job may hold them open forever; stop after a grace period.
     let drain = tokio::time::sleep(OUTPUT_DRAIN_GRACE);
     tokio::pin!(drain);
     while output_open {
@@ -171,8 +157,6 @@ pub async fn run(mut child: Child, started: Instant, timeout_ms: u32, tx: EventS
         .await;
 }
 
-/// Reads a pipe until it closes. Once nobody listens, it keeps reading and
-/// drops the output, so a background job never gets SIGPIPE for writing.
 async fn forward(
     mut out: impl AsyncRead + Unpin,
     tx: mpsc::Sender<Event>,

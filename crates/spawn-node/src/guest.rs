@@ -26,24 +26,16 @@ use tonic::{Status, Streaming};
 use crate::handshake;
 use crate::netplan::GUEST_IP;
 
-/// The largest gRPC message the host takes from a guest agent. This is
-/// tonic's default, set here so that it cannot grow unnoticed: the guest is
-/// not trusted.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The most stdout and stderr, together, that [`exec`] keeps in memory.
 pub const MAX_EXEC_OUTPUT: usize = 10 * 1024 * 1024;
 
-/// How the host reaches a guest's agent.
 #[derive(Clone, Debug)]
 pub enum Dialer {
-    /// Firecracker's vsock Unix socket.
     Vsock(PathBuf),
-    /// TCP to the guest from inside this network namespace (gVisor).
     Tcp(PathBuf),
 }
 
-/// A stream to the agent; the connector returns one type for both dialers.
 enum Stream {
     Unix(UnixStream),
     Tcp(TcpStream),
@@ -58,14 +50,11 @@ impl Dialer {
     }
 }
 
-/// Opens a host-side stream to the guest agent through Firecracker's vsock
-/// Unix socket.
 async fn dial_vsock(uds: PathBuf) -> io::Result<UnixStream> {
     let mut stream = UnixStream::connect(&uds).await?;
     stream
         .write_all(format!("CONNECT {GUEST_VSOCK_PORT}\n").as_bytes())
         .await?;
-    // Read byte by byte so no gRPC bytes after the newline are consumed.
     let mut line = Vec::new();
     let mut byte = [0];
     while stream.read(&mut byte).await? == 1 && byte[0] != b'\n' && line.len() < 64 {
@@ -75,9 +64,6 @@ async fn dial_vsock(uds: PathBuf) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-/// Connects to the agent from inside the namespace at `netns`. The socket is
-/// made on a new thread that joins the namespace and then ends, so no other
-/// work runs there.
 async fn dial_tcp(netns: PathBuf) -> io::Result<TcpStream> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -142,10 +128,8 @@ impl tokio::io::AsyncWrite for Stream {
     }
 }
 
-/// Retries until the guest agent answers, because it may still be booting.
 pub async fn connect(dialer: &Dialer, timeout: Duration) -> Result<Channel> {
     let deadline = Instant::now() + timeout;
-    // A refused TCP connection costs a thread; vsock retries are cheap.
     let pause = match dialer {
         Dialer::Vsock(_) => Duration::from_millis(1),
         Dialer::Tcp(_) => Duration::from_millis(5),
@@ -166,8 +150,6 @@ pub async fn connect(dialer: &Dialer, timeout: Duration) -> Result<Channel> {
     }
 }
 
-/// A guest whose protocol this host does not accept, usually from a build
-/// made by a much older version.
 #[derive(Debug)]
 pub struct IncompatibleGuest(pub ProtocolVersion);
 
@@ -184,14 +166,11 @@ impl std::fmt::Display for IncompatibleGuest {
 impl std::error::Error for IncompatibleGuest {}
 
 impl IncompatibleGuest {
-    /// True if `error` or one of its causes is this.
     pub fn is(error: &anyhow::Error) -> bool {
         error.chain().any(|e| e.is::<Self>())
     }
 }
 
-/// The agent's version and the guest's protocol version. Fails with
-/// `IncompatibleGuest` if this host does not accept the guest.
 pub async fn hello(channel: &Channel) -> Result<(String, ProtocolVersion)> {
     let reply = HealthClient::new(channel.clone())
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
@@ -217,8 +196,6 @@ pub async fn apply(channel: &Channel, request: ApplyRequest) -> Result<()> {
     Ok(())
 }
 
-/// Mounts attached volumes in the guest, each at its path. In a VM the
-/// guest waits until each disk shows the volume's size.
 pub async fn mount(channel: &Channel, volumes: &[(crate::Attach, String)]) -> Result<()> {
     if volumes.is_empty() {
         return Ok(());
@@ -242,7 +219,6 @@ pub async fn mount(channel: &Channel, volumes: &[(crate::Attach, String)]) -> Re
     Ok(())
 }
 
-/// Flushes and freezes the guest's writable disk. Stop the VM right after.
 pub async fn seal(channel: &Channel) -> Result<()> {
     ImageClient::new(channel.clone())
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
@@ -251,8 +227,6 @@ pub async fn seal(channel: &Channel) -> Result<()> {
     Ok(())
 }
 
-/// Pulls an image and unpacks it at `dest` in the guest, writing its
-/// progress to `log`. Returns the image's digest.
 pub async fn unpack(
     channel: &Channel,
     reference: &str,
@@ -288,8 +262,6 @@ pub struct Output {
     pub first_output: Option<Duration>,
 }
 
-/// Starts a command and returns its event stream. Dropping the stream kills
-/// the command.
 pub async fn exec_stream(
     channel: &Channel,
     request: ExecRequest,
@@ -301,7 +273,6 @@ pub async fn exec_stream(
         .into_inner())
 }
 
-/// Runs a command as `user` and fails unless it exits with 0.
 pub async fn exec(channel: &Channel, cmd: &str) -> Result<Output> {
     let started = Instant::now();
     let request = ExecRequest {
@@ -317,7 +288,6 @@ pub async fn exec(channel: &Channel, cmd: &str) -> Result<Output> {
                 .first_output
                 .get_or_insert_with(|| started.elapsed());
         }
-        // Dropping the stream on error kills the command.
         collected.push(event).with_context(|| format!("`{cmd}`"))?;
     }
     let exit = collected
@@ -335,8 +305,6 @@ pub async fn exec(channel: &Channel, cmd: &str) -> Result<Output> {
     })
 }
 
-/// The events of one [`exec`], with at most [`MAX_EXEC_OUTPUT`] bytes of
-/// output.
 #[derive(Default)]
 struct Collected {
     stdout: Vec<u8>,

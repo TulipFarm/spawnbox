@@ -1,8 +1,3 @@
-//! The DNS forwarder. nftables redirects every DNS query a sandbox sends,
-//! over UDP or TCP, to it. It checks the name against the sandbox's egress
-//! policy, sends allowed queries to the upstream resolver, and reports each
-//! query.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,17 +12,14 @@ use crate::policy::normalize_host;
 use crate::proxy::{Activity, Inner, Registration};
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
-/// A TCP client that sends nothing for this long is closed.
 const TCP_IDLE: Duration = Duration::from_secs(10);
 const MAX_MESSAGE: usize = 65_535;
-/// Answers kept in an event.
 const MAX_ANSWERS: usize = 16;
 
 const HEADER_LEN: usize = 12;
 const SERVFAIL: u8 = 2;
 const REFUSED: u8 = 5;
 
-/// The question of a query: its name, type and where the question ends.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Question {
     pub name: String,
@@ -35,7 +27,6 @@ pub struct Question {
     end: usize,
 }
 
-/// Reads the first question. `None` if `msg` is not a query with one.
 pub fn question(msg: &[u8]) -> Option<Question> {
     if msg.len() < HEADER_LEN || msg[2] & 0x80 != 0 || u16::from_be_bytes([msg[4], msg[5]]) != 1 {
         return None;
@@ -48,7 +39,6 @@ pub fn question(msg: &[u8]) -> Option<Question> {
         if len == 0 {
             break;
         }
-        // Questions do not use compression.
         if len > 63 {
             return None;
         }
@@ -64,17 +54,14 @@ pub fn question(msg: &[u8]) -> Option<Question> {
     })
 }
 
-/// A reply to `query` with no answers and `rcode`.
 fn reply(query: &[u8], question: &Question, rcode: u8) -> Vec<u8> {
     let mut out = query[..question.end].to_vec();
-    // QR and RA set; opcode and RD kept.
     out[2] = 0x80 | (query[2] & 0x79);
     out[3] = 0x80 | rcode;
     out[6..12].fill(0);
     out
 }
 
-/// The response code and the A and AAAA addresses of a response.
 pub fn answers(msg: &[u8]) -> Option<(u8, Vec<IpAddr>)> {
     if msg.len() < HEADER_LEN {
         return None;
@@ -110,7 +97,6 @@ pub fn answers(msg: &[u8]) -> Option<(u8, Vec<IpAddr>)> {
     Some((rcode, ips))
 }
 
-/// Where the name at `at` ends.
 fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
     loop {
         let len = *msg.get(at)?;
@@ -154,8 +140,6 @@ pub fn rcode_name(rcode: u8) -> String {
     }
 }
 
-/// Listens on `port` for UDP and TCP. The host firewall lets only sandbox
-/// interfaces reach it.
 pub async fn start(
     inner: Arc<Inner>,
     port: u16,
@@ -238,7 +222,6 @@ async fn tcp_client(
     }
 }
 
-/// One length-prefixed message, or `None` at the end of the stream.
 async fn read_framed(stream: &mut TcpStream) -> Result<Option<Vec<u8>>> {
     let mut len = [0; 2];
     match stream.read_exact(&mut len).await {
@@ -258,8 +241,6 @@ async fn write_framed(stream: &mut TcpStream, msg: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The reply to send, if any. Queries from unknown addresses and messages
-/// that are not queries get none.
 async fn answer(
     inner: &Inner,
     peer: Ipv4Addr,
@@ -324,7 +305,6 @@ async fn ask_udp(query: &[u8], upstream: SocketAddr) -> Result<Vec<u8>> {
     let wait = async {
         loop {
             let n = socket.recv(&mut buf).await?;
-            // Another reply with a stale ID is not ours.
             if n >= 2 && buf[..2] == query[..2] {
                 return anyhow::Ok(buf[..n].to_vec());
             }
@@ -353,7 +333,6 @@ async fn ask_tcp(query: &[u8], upstream: SocketAddr) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
-    /// A query for `example.com` type A with ID 0x1234 and RD set.
     fn query() -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         q.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
@@ -386,7 +365,6 @@ mod tests {
         r[2] = 0x81;
         r[3] = 0x80;
         r[7] = 2;
-        // CNAME, then A, both named by a pointer to the question.
         r.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 12]);
         r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 215, 14]);
         let (rcode, ips) = answers(&r).unwrap();

@@ -1,9 +1,3 @@
-//! A Firecracker pause can save only the guest memory written since the VM
-//! was loaded (`vm.diff`), which is much less to write than all of it. The
-//! memory it was loaded from is kept next to it as `vm.base`. Before the
-//! sandbox resumes or moves, `finish_paused` writes them together into
-//! `vm.mem`, a full snapshot again.
-
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsFd;
@@ -18,15 +12,11 @@ use nix::unistd::{Whence, lseek};
 pub(crate) const DIFF: &str = "vm.diff";
 pub(crate) const BASE: &str = "vm.base";
 const MEMORY: &str = "vm.mem";
-/// `vm.base` with `vm.diff` partly or fully written over it.
 const MERGING: &str = "vm.mem.merging";
-/// A copy of a shared `vm.base`, until it is complete.
 const COPYING: &str = "vm.mem.copying";
 
 static BUSY: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
 
-/// Makes `dir/vm.mem` from `vm.base` and `vm.diff` if a pause left them.
-/// Blocks; safe to call at the same time, and again after a crash.
 pub fn finish_paused(dir: &Path) -> Result<()> {
     let lock = Arc::clone(
         BUSY.lock()
@@ -49,8 +39,6 @@ fn merge(dir: &Path) -> Result<()> {
         return Ok(());
     }
     if !merging.exists() {
-        // Only this sandbox had the memory it resumed from: write over it.
-        // A template's memory is shared with other sandboxes: copy it.
         if std::fs::metadata(&base)?.nlink() == 1 {
             std::fs::rename(&base, &merging)?;
         } else {
@@ -80,7 +68,6 @@ fn merge(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes the data of sparse file `diff` over `dest` at the same offsets.
 fn overlay(diff: &Path, dest: &Path) -> Result<()> {
     let src = File::open(diff)?;
     let dst = OpenOptions::new().write(true).open(dest)?;

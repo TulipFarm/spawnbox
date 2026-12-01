@@ -16,11 +16,17 @@
      evidence of a successful VM boot.
    - Never run untrusted sandbox workloads on a personal or production machine.
 4. **Unsafe code is gated.** Workspace lints deny `unsafe_op_in_unsafe_fn` and
-   `clippy::undocumented_unsafe_blocks`. Every `unsafe` block must carry a `// SAFETY:` comment.
-5. **Pinned toolchain & lockfile.** Use the Rust toolchain pinned in
+   `clippy::undocumented_unsafe_blocks`. Every `unsafe` block must carry a single-line `// SAFETY:`
+   comment.
+5. **No code comments.** Non-directive comments are banned across `.rs`, `.sh`, `.py`, `.ts`,
+   `.js`, and `.mjs` files and enforced by `python3 scripts/check-comments.py` against
+   `scripts/comment-ratchet.json`. Only shebangs (`#!`), compiler/linter directives
+   (`// SAFETY:`, `# shellcheck`, `# noqa`, `# type: ignore`, `@ts-expect-error`, etc.) are
+   permitted. Record non-obvious architectural decisions and invariants in `docs/adr/`.
+6. **Pinned toolchain & lockfile.** Use the Rust toolchain pinned in
    [`rust-toolchain.toml`](rust-toolchain.toml) (`1.100.0`). Commit `Cargo.lock` with dependency
    changes; avoid prereleases unless explicitly requested.
-6. **One test process at a time.** Do not run concurrent test suites against shared local state.
+7. **One test process at a time.** Do not run concurrent test suites against shared local state.
 
 ## Repository Layout
 
@@ -42,6 +48,7 @@
 
 ```sh
 cargo fmt --all -- --check
+python3 scripts/check-comments.py
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```

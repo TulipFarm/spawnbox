@@ -1,10 +1,3 @@
-//! Warm pools: VMs restored ahead of time with their vCPUs paused, so a
-//! create only has to resume one.
-//!
-//! This is the bookkeeping only. The runtime restores, resumes and stops
-//! the VMs. `K` tells pools apart besides the build, `V` is a warm VM and
-//! `S` is the build it was restored from.
-
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -12,14 +5,10 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-/// Creates in this window set a pool's target.
 pub const DEMAND_WINDOW: Duration = Duration::from_secs(30);
-/// Warm VMs being restored at once, over all pools.
 const MAX_FILLING: usize = 2;
 
-/// A build that warm VMs are restored from.
 pub trait Source {
-    /// A replaced or removed build. Its warm VMs are stopped.
     fn is_retired(&self) -> bool;
 }
 
@@ -33,7 +22,6 @@ struct Pool<V, S> {
     template: String,
     source: Weak<S>,
     memory_mib: u64,
-    /// Kept at least this many, besides demand.
     min: usize,
     ready: VecDeque<V>,
     filling: usize,
@@ -57,7 +45,6 @@ impl<V, S: Source> Pool<V, S> {
     }
 }
 
-/// What a pool looks like now.
 #[derive(Debug, Serialize)]
 pub struct PoolView {
     pub template: String,
@@ -70,7 +57,6 @@ pub struct PoolView {
     pub misses: u64,
 }
 
-/// A pool that should keep `min` warm VMs.
 pub struct Want<K, S> {
     pub key: Key<K>,
     pub template: String,
@@ -79,11 +65,8 @@ pub struct Want<K, S> {
     pub min: usize,
 }
 
-/// Work for the runtime after `plan`.
 pub struct Plan<K, V, S> {
-    /// Restore one warm VM of each, then call `filled`.
     pub fill: Vec<(Key<K>, Arc<S>)>,
-    /// Stop these.
     pub stop: Vec<V>,
 }
 
@@ -98,8 +81,6 @@ struct Inner<K, V, S> {
 }
 
 impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
-    /// `budget_mib` is the memory all warm VMs may have together. 0 turns
-    /// warm pools off.
     pub fn new(budget_mib: u64) -> Self {
         Self {
             budget_mib,
@@ -144,7 +125,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         pool
     }
 
-    /// Keeps at least `min` warm VMs of `key`.
     #[cfg(test)]
     pub fn ensure(
         &self,
@@ -161,8 +141,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         Self::pool(&mut inner, key, template, source, memory_mib).min = min;
     }
 
-    /// Sets the minimum of every pool: the ones in `wants`, and 0 for the
-    /// rest.
     pub fn set_minimums(&self, wants: &[Want<K, S>]) {
         if !self.enabled() {
             return;
@@ -183,7 +161,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         }
     }
 
-    /// Counts a create and takes a warm VM for it, if one is ready.
     pub fn claim(
         &self,
         key: &Key<K>,
@@ -207,8 +184,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         vm
     }
 
-    /// Returns a claimed VM that was not used, for example because the
-    /// create was over quota. Returns it back if its pool is gone.
     pub fn put_back(&self, key: &Key<K>, vm: V) -> Option<V> {
         let mut inner = self.inner();
         if inner.closed {
@@ -223,8 +198,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         }
     }
 
-    /// Drops old demand and decides what to restore and stop. `free_slots`
-    /// is how many slots warm VMs may take now.
     pub fn plan(&self, free_slots: usize, now: Instant) -> Plan<K, V, S> {
         let mut plan = Plan {
             fill: Vec::new(),
@@ -255,7 +228,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         let mut used: u64 = inner.pools.values().map(Pool::memory).sum();
         let mut filling: usize = inner.pools.values().map(|p| p.filling).sum();
         let mut slots = free_slots;
-        // Pools with the fewest warm VMs first, then the ones missing most.
         let mut wanting: Vec<(usize, usize, Key<K>)> = inner
             .pools
             .iter()
@@ -270,8 +242,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
             let Some(memory_mib) = inner.pools.get(&key).map(|p| p.memory_mib) else {
                 continue;
             };
-            // An empty pool may take memory from the pool with the most
-            // ready VMs, so one busy template cannot starve the others.
             if have == 0 && used.saturating_add(memory_mib) > self.budget_mib {
                 let largest = inner
                     .pools
@@ -309,8 +279,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         plan
     }
 
-    /// Ends a restore that `plan` asked for. Returns the VM if it should be
-    /// stopped instead of kept.
     pub fn filled(&self, key: &Key<K>, vm: Option<V>) -> Option<V> {
         let mut inner = self.inner();
         let closed = inner.closed;
@@ -324,9 +292,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         None
     }
 
-    /// Takes a warm VM from a pool other than `except`, to free its slot.
-    /// Picks the pool with the most ready VMs above its target, then the
-    /// one with the most ready VMs.
     pub fn evict(&self, except: Option<&Key<K>>) -> Option<V> {
         let mut inner = self.inner();
         let key = inner
@@ -341,7 +306,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
         inner.pools.get_mut(&key)?.ready.pop_back()
     }
 
-    /// Stops filling and returns every warm VM.
     pub fn close(&self) -> Vec<V> {
         let mut inner = self.inner();
         inner.closed = true;
@@ -352,8 +316,6 @@ impl<K: Clone + Eq + Hash, V, S: Source> Warm<K, V, S> {
             .collect()
     }
 
-    /// Memory of ready and filling warm VMs, and each pool. `name` names a
-    /// pool's `kind`.
     pub fn view(&self, name: impl Fn(&K) -> &'static str) -> (u64, Vec<PoolView>) {
         let inner = self.inner();
         let used = inner.pools.values().map(Pool::memory).sum();
@@ -400,7 +362,6 @@ mod tests {
         }
     }
 
-    /// Restores everything the plan asks for, numbering VMs from `next`.
     fn fill(warm: &Pools, slots: usize, now: Instant, next: &mut u32) -> usize {
         let plan = warm.plan(slots, now);
         let count = plan.fill.len();
@@ -424,14 +385,12 @@ mod tests {
         assert_eq!(warm.claim(&key("b1"), "base", &build, 1024, now), Some(1));
         assert_eq!(warm.claim(&key("b1"), "base", &build, 1024, now), None);
         assert_eq!(warm.claim(&key("b1"), "base", &build, 1024, now), None);
-        // Three creates in the window: three warm VMs, two at a time.
         assert_eq!(fill(&warm, 10, now, &mut next), 2);
         assert_eq!(fill(&warm, 10, now, &mut next), 1);
         let (_, pools) = warm.view(|k| *k);
         assert_eq!((pools[0].ready, pools[0].target), (3, 3));
         assert_eq!((pools[0].hits, pools[0].misses), (1, 2));
 
-        // Demand ends: back to the minimum.
         let later = now + DEMAND_WINDOW + Duration::from_secs(1);
         let plan = warm.plan(10, later);
         assert_eq!(plan.stop, vec![2, 3]);
@@ -487,7 +446,6 @@ mod tests {
         assert_eq!(fill(&warm, 1, now, &mut next), 1);
         assert_eq!(fill(&warm, 0, now, &mut next), 0);
         assert_eq!(fill(&warm, 10, now, &mut next), 1);
-        // 2 GiB budget, 1 GiB each.
         assert_eq!(fill(&warm, 10, now, &mut next), 0);
         assert_eq!(warm.view(|k| *k).0, 2048);
     }
@@ -537,13 +495,11 @@ mod tests {
         next += 1;
         assert!(warm.filled(&first, Some(next)).is_none());
         build.0.store(true, Ordering::SeqCst);
-        // Finished after the build was replaced: stopped right away.
         assert_eq!(warm.filled(&second, Some(9)), Some(9));
         assert_eq!(warm.plan(10, now).stop, vec![1]);
         assert!(warm.view(|k| *k).1.is_empty());
         assert_eq!(warm.put_back(&key("b1"), 5), Some(5));
 
-        // A dropped build too.
         let gone = Arc::new(Build::default());
         warm.ensure(&key("b2"), "base", &gone, 1024, 1);
         assert_eq!(fill(&warm, 10, now, &mut next), 1);

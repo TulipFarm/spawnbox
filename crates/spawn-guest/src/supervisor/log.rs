@@ -1,5 +1,3 @@
-//! A service's recent output, kept in a file of bounded size.
-
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +7,6 @@ use tokio::sync::broadcast;
 
 pub struct Log {
     path: PathBuf,
-    /// Bytes kept. The file may grow by a quarter more before it is cut.
     max: u64,
     writing: Mutex<()>,
     live: broadcast::Sender<Vec<u8>>,
@@ -65,7 +62,6 @@ impl Log {
         Ok(tail)
     }
 
-    /// The last `max` bytes, and a receiver of what is written after them.
     pub fn read(&self) -> (Vec<u8>, broadcast::Receiver<Vec<u8>>) {
         let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let tail = self.tail().unwrap_or_else(|error| {

@@ -27,35 +27,26 @@ const METADATA_CMD: &str = "curl -s --max-time 3 -o /dev/null http://169.254.169
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Path to the Firecracker binary.
     #[arg(long)]
     firecracker: PathBuf,
-    /// Path to the jailer binary from the same Firecracker release.
     #[arg(long)]
     jailer: PathBuf,
-    /// Path to the uncompressed guest kernel (vmlinux).
     #[arg(long)]
     kernel: PathBuf,
-    /// Path to the ext4 base disk with spawn-guest installed.
     #[arg(long)]
     rootfs: PathBuf,
-    /// Directory for builds, jails and logs.
     #[arg(long)]
     work_dir: PathBuf,
-    /// Number of timed restores.
     #[arg(long, default_value_t = 20)]
     runs: u32,
-    /// Number of clones restored at the same time for the checks.
     #[arg(long, default_value_t = 10)]
     clones: u32,
     #[arg(long, default_value_t = 2)]
     vcpus: u8,
     #[arg(long, default_value_t = 1024)]
     memory_mib: u32,
-    /// Logical size of each VM's writable disk.
     #[arg(long, default_value_t = 20)]
     upper_disk_gib: u32,
-    /// DNS resolver that guest DNS requests are sent to.
     #[arg(long, default_value_t = Ipv4Addr::new(1, 1, 1, 1))]
     dns: Ipv4Addr,
 }
@@ -149,20 +140,16 @@ async fn run_checks(args: &Args, host: Host, work: &Path) -> Result<Value> {
     }
     .await;
 
-    // Anything left by a failed step: VMs were killed when dropped.
     let _ = net::remove_stale_namespaces().await;
     host.remove_all().await;
     result
 }
 
-/// What every restore needs.
 struct Ctx {
     node: Node,
     build: Build,
 }
 
-/// Milliseconds per step. `prepare` and `disk_copy` are measured from the
-/// start; the rest from starting the jailer, after preparation.
 #[derive(Default)]
 struct Steps {
     prepare: f64,
@@ -295,8 +282,6 @@ async fn check_clones(ctx: &Arc<Ctx>, first_index: u32, count: u32) -> Result<Va
         "metadata_blocked": all(|p| p.metadata == "blocked"),
         "host_blocked": all(|p| p.host == "blocked"),
     });
-    // Every check must hold for every clone. Random bytes before `Apply` are
-    // reported but not required: that depends on the kernel's VMGenID support.
     let pass = report.as_object().is_some_and(|fields| {
         fields
             .iter()

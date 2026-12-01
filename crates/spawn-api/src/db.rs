@@ -1,6 +1,3 @@
-//! State in SQLite, or Postgres for primaries that fail over: tenants, API keys, sandbox records, templates and their
-//! builds, secrets, events and usage.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,8 +13,6 @@ use crate::ids::NewKey;
 use crate::metering::{Key as UsageKey, Totals};
 use crate::tenancy::{Isolation, Quotas, Tenant, Usage};
 
-/// Each entry upgrades the schema by one version. Never edit a shipped entry;
-/// add a new one.
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE api_keys (
         id TEXT PRIMARY KEY,
@@ -216,8 +211,6 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX start_records_build ON start_records (build);",
     "ALTER TABLE start_records ADD COLUMN services BLOB NOT NULL DEFAULT X'';",
-    // Earlier versions read `saved` and would drop env stored in the
-    // current format, so the rename makes them stop at start instead.
     "ALTER TABLE sandboxes RENAME COLUMN saved TO saved_state;
     CREATE TABLE upkeep (task TEXT PRIMARY KEY);
     INSERT INTO upkeep (task) VALUES ('vacuum');",
@@ -238,8 +231,6 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE sandboxes ADD COLUMN first_start INTEGER NOT NULL DEFAULT 0;",
 ];
 
-/// The same schema for Postgres, as of the last SQLite migration, and its
-/// later upgrades. Text sorts byte by byte, as in SQLite.
 const PG_MIGRATIONS: &[&str] = &[
     r#"
     CREATE TABLE api_keys (
@@ -452,8 +443,6 @@ const PG_MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX start_records_build ON start_records (build);"#,
     "ALTER TABLE start_records ADD COLUMN services BYTEA NOT NULL DEFAULT '';",
-    // As in SQLite. Earlier versions also write their own, lower schema
-    // version at start; the trigger turns that into an error.
     r#"
     ALTER TABLE sandboxes RENAME COLUMN saved TO saved_state;
     CREATE TABLE upkeep (task TEXT COLLATE "C" PRIMARY KEY);
@@ -493,8 +482,6 @@ pub mod state {
     pub const PAUSED: &str = "paused";
     pub const FAILED: &str = "failed";
     pub const DELETED: &str = "deleted";
-    /// A persistent sandbox with no VM and no snapshot. The next call
-    /// starts it again from its start record.
     pub const COLD: &str = "cold";
     pub const ALL: [&str; 6] = [STARTING, RUNNING, PAUSED, FAILED, DELETED, COLD];
 }
@@ -504,17 +491,13 @@ pub mod build_state {
     pub const BUILDING: &str = "building";
     pub const READY: &str = "ready";
     pub const FAILED: &str = "failed";
-    /// Made with another kernel, base disk or Firecracker. Its files are gone.
     pub const OUTDATED: &str = "outdated";
-    /// Replaced by a newer build or its template was deleted. Its files are
-    /// gone or about to be.
     pub const REMOVED: &str = "removed";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template {
     pub name: String,
-    /// JSON of `model::TemplateSpec`.
     pub spec: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -522,11 +505,9 @@ pub struct Template {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
-    /// Higher is newer.
     pub seq: i64,
     pub id: String,
     pub template: String,
-    /// The template's spec when the build was queued.
     pub spec: String,
     pub fingerprint: String,
     pub state: String,
@@ -534,32 +515,22 @@ pub struct Build {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub error: Option<String>,
-    /// Content address in the build store: same inputs, spec and egress
-    /// policy give the same key. Set when the build starts.
     pub store_key: Option<String>,
-    /// When its files were last confirmed in the build store.
     pub uploaded_at: Option<i64>,
-    /// Its guest's protocol version, `major.minor`, if known.
     pub guest: Option<String>,
-    /// Built again for persistent sandboxes whose own build was gone. It
-    /// is never its template's current build.
     pub root: bool,
 }
 
-/// An API key without its hash.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Key {
     pub id: String,
-    /// `None` for org keys.
     pub tenant: Option<String>,
-    /// JSON list of `tenancy::Scope`. `None` means all its kind allows.
     pub scopes: Option<String>,
     pub name: Option<String>,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
 }
 
-/// Why a tenant cannot be deleted.
 #[derive(Debug, PartialEq, Eq)]
 pub enum InUse {
     Sandboxes(i64),
@@ -568,8 +539,6 @@ pub enum InUse {
     Volumes(i64),
 }
 
-/// A stable name for one sandbox port. `generation` grows by 1 at each
-/// switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub tenant: String,
@@ -587,19 +556,13 @@ pub struct Volume {
     pub tenant: String,
     pub name: String,
     pub size_gib: u32,
-    /// The host with its file. `None`: this host, or no host yet when
-    /// `backend` is `None`.
     pub node: Option<String>,
-    /// The backend that first used it: `firecracker` or `gvisor`. `None`
-    /// until a sandbox first mounts it, when its file is created.
     pub backend: Option<String>,
     pub created_at: i64,
 }
 
-/// A volume mounted in a sandbox. Its slot is its place in the list.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeRef {
-    /// The volume's ID.
     pub volume: String,
     pub name: String,
     pub path: String,
@@ -607,7 +570,6 @@ pub struct VolumeRef {
     pub size_gib: u32,
 }
 
-/// A sandbox that has a volume mounted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeUser {
     pub sandbox: String,
@@ -622,95 +584,72 @@ pub struct Sandbox {
     pub template: String,
     pub build: Option<String>,
     pub labels: BTreeMap<String, String>,
-    /// Names of the attached secrets.
     pub secrets: Vec<String>,
     pub egress: Policy,
     pub created_at: i64,
-    /// Out of date while paused.
     pub expires_at: i64,
-    /// 0 means never.
     pub idle_pause_s: u64,
     pub paused_at: Option<i64>,
-    /// The worker it runs on. `None`: this host.
     pub node: Option<String>,
     pub vcpus: u32,
     pub memory_mib: u32,
-    /// Absent in reports from older workers.
     #[serde(default)]
     pub volumes: Vec<VolumeRef>,
     #[serde(default)]
     pub persistent: bool,
-    /// Bumped by each cold start. Updates from an older VM are ignored.
     #[serde(default)]
     pub generation: i64,
     #[serde(default)]
     pub cold_starts: i64,
     #[serde(default)]
     pub last_cold_start_at: Option<i64>,
-    /// Admitted and not started yet: its first start creates it, and is
-    /// not a cold start.
     #[serde(default)]
     pub first_start: bool,
 }
 
-/// What starting a persistent sandbox again needs, kept until it ends.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StartRecord {
     pub sandbox: String,
     pub tenant: String,
     pub template: String,
     pub build: String,
-    /// JSON of the build's `model::TemplateSpec`.
     pub spec: String,
     pub vcpus: u32,
     pub memory_mib: u32,
     pub egress: Policy,
-    /// Names only.
     pub secrets: Vec<String>,
     pub volumes: Vec<VolumeRef>,
-    /// JSON of the published ports.
     pub ports: String,
     pub idle_pause_s: u64,
-    /// The sandbox's own env and its services, sealed with
-    /// `SecretBox::seal_sandbox_env`.
     pub env: Vec<u8>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-/// A start record's sealed env.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartEnv {
     pub sandbox: String,
     pub tenant: String,
     pub env: Vec<u8>,
-    /// The services, as an earlier format sealed them apart from `env`.
-    /// Empty in the current one.
     pub services: Vec<u8>,
 }
 
-/// Why a sandbox was not added.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// The volume of this name is taken.
     Volume(String),
-    /// The tenant has this many persistent sandboxes.
     Persistent(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Secret {
     pub name: String,
-    /// JSON of `model::SecretSpec`.
     pub spec: String,
-    /// Encrypted.
     pub value: Vec<u8>,
     pub version: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-/// Refuses a database that a later version upgraded.
 fn newer_than_binary(version: i64, known: usize) -> Result<()> {
     if version > i64::try_from(known).unwrap_or(i64::MAX) {
         return Err(Error::Connection(format!(
@@ -733,9 +672,6 @@ fn same_as_binary(version: i64, known: usize) -> Result<()> {
     Ok(())
 }
 
-/// One connection behind a lock. Queries are small, so they run directly
-/// on the async threads. One connection also keeps check-then-write steps
-/// whole, as only one primary writes at a time.
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Conn>>);
 
@@ -744,8 +680,6 @@ impl Db {
         Self::init_sqlite(rusqlite::Connection::open(path)?)
     }
 
-    /// Connects and brings the schema up to date. Primaries that share the
-    /// database wait for each other's upgrades.
     pub fn open_postgres(target: PgTarget) -> Result<Self> {
         let mut conn = Conn::Postgres(sql::Pg::connect(target)?);
         let tx = conn.transaction()?;
@@ -771,8 +705,6 @@ impl Db {
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
-    /// Opens an existing SQLite database read-only, without migrating it.
-    /// Fails unless its schema is the version this binary writes.
     pub fn open_sqlite_read_only(path: &Path) -> Result<Self> {
         let conn = rusqlite::Connection::open_with_flags(
             path,
@@ -783,9 +715,6 @@ impl Db {
         Ok(Self(Arc::new(Mutex::new(Conn::Sqlite(conn)))))
     }
 
-    /// Connects in read-only transactions, without migrating or taking the
-    /// upgrade lock. Fails unless the schema is the version this binary
-    /// writes.
     pub fn open_postgres_read_only(target: PgTarget) -> Result<Self> {
         let mut conn = Conn::Postgres(sql::Pg::connect(target)?);
         conn.execute_batch("SET default_transaction_read_only = on")?;
@@ -810,8 +739,6 @@ impl Db {
         self.conn().is_postgres()
     }
 
-    /// In memory, or in a fresh Postgres schema when
-    /// `SPAWNBOX_TEST_DATABASE_URL` is set.
     #[cfg(test)]
     pub fn memory() -> Result<Self> {
         match std::env::var("SPAWNBOX_TEST_DATABASE_URL") {
@@ -820,7 +747,6 @@ impl Db {
         }
     }
 
-    /// A fresh schema, and how to reach it.
     #[cfg(test)]
     pub fn test_postgres(url: &str) -> Result<(Self, PgTarget)> {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -844,8 +770,6 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        // Freed space is zeroed, so env that was rewritten sealed leaves no
-        // plain copy behind.
         conn.pragma_update(None, "secure_delete", true)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         newer_than_binary(version, MIGRATIONS.len())?;
@@ -867,7 +791,6 @@ impl Db {
     }
 
     fn conn(&self) -> MutexGuard<'_, Conn> {
-        // A panic while holding the lock cannot leave SQLite half-written.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -892,7 +815,6 @@ impl Db {
         )
     }
 
-    /// The active key with this hash.
     pub fn find_key(&self, hash: &[u8]) -> Result<Option<Key>> {
         self.conn()
             .query_row(
@@ -905,7 +827,6 @@ impl Db {
             .optional()
     }
 
-    /// The key with this ID, if it is not revoked.
     pub fn active_key(&self, id: &str) -> Result<Option<Key>> {
         self.conn()
             .query_row(
@@ -916,7 +837,6 @@ impl Db {
             .optional()
     }
 
-    /// Every key, revoked ones too, oldest first.
     pub fn list_keys(&self) -> Result<Vec<Key>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -925,8 +845,6 @@ impl Db {
         stmt.query_map((), key_from_row)?.collect()
     }
 
-    /// Returns false if no such key exists. Revoking twice keeps the first
-    /// time.
     pub fn revoke_key(&self, id: &str, now: i64) -> Result<bool> {
         let conn = self.conn();
         let exists = conn
@@ -940,7 +858,6 @@ impl Db {
         Ok(exists)
     }
 
-    /// Returns false if the ID is taken.
     pub fn insert_tenant(&self, tenant: &Tenant) -> Result<bool> {
         let added = self.conn().execute(
             "INSERT INTO tenants (id, name, quotas, egress, created_at, updated_at, isolation)
@@ -992,8 +909,6 @@ impl Db {
         stmt.query_map((), tenant_from_row)?.collect()
     }
 
-    /// Deletes a tenant that owns nothing and revokes its keys. `Ok(None)`
-    /// if it does not exist.
     pub fn delete_tenant(&self, id: &str, now: i64) -> Result<Option<Result<(), InUse>>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1032,9 +947,6 @@ impl Db {
         Ok(Some(Ok(())))
     }
 
-    /// Adds a sandbox, unless one of its volumes is taken: mounted
-    /// read-write by another sandbox, or read-only by another when this one
-    /// writes. Then returns the volume's name.
     pub fn insert_sandbox(&self, sandbox: &Sandbox) -> Result<Result<(), String>> {
         Ok(self
             .insert(sandbox, None)?
@@ -1044,8 +956,6 @@ impl Db {
             }))
     }
 
-    /// Adds a persistent sandbox and its start record at once, unless a
-    /// volume is taken or its tenant already has `limit` of them.
     pub fn insert_persistent(
         &self,
         sandbox: &Sandbox,
@@ -1166,7 +1076,6 @@ impl Db {
             .optional()
     }
 
-    /// Every start record's sealed env.
     pub fn start_record_envs(&self) -> Result<Vec<StartEnv>> {
         let conn = self.conn();
         let mut stmt = conn
@@ -1182,8 +1091,6 @@ impl Db {
         .collect()
     }
 
-    /// Replaces a start record's env if it still holds `old`. `false` if
-    /// it changed or is gone.
     pub fn replace_start_env(
         &self,
         sandbox: &str,
@@ -1204,7 +1111,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Writes the column an earlier format sealed the services in.
     #[cfg(test)]
     pub fn set_legacy_start_services(&self, sandbox: &str, services: &[u8]) -> Result<()> {
         self.conn().execute(
@@ -1214,8 +1120,6 @@ impl Db {
         Ok(())
     }
 
-    /// Empties SQLite's write-ahead log, which may hold rows as they were
-    /// before a rewrite. Postgres keeps old row versions until it vacuums.
     pub fn truncate_log(&self) -> Result<()> {
         let conn = self.conn();
         if !conn.is_postgres() {
@@ -1224,9 +1128,6 @@ impl Db {
         Ok(())
     }
 
-    /// Rebuilds an SQLite file once after the upgrade that sealed env:
-    /// pages that earlier versions freed may still hold it in plain.
-    /// Whether it ran.
     pub fn vacuum_once(&self) -> Result<bool> {
         let conn = self.conn();
         if conn.is_postgres() {
@@ -1245,8 +1146,6 @@ impl Db {
         Ok(true)
     }
 
-    /// The saved state of this host's sandboxes that have one, with their
-    /// tenant.
     pub fn saved_states(&self) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -1257,7 +1156,6 @@ impl Db {
             .collect()
     }
 
-    /// Replaces a sandbox's saved state if it is still `old`.
     pub fn replace_saved(&self, id: &str, old: &str, saved: &str) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE sandboxes SET saved_state = ?2 WHERE id = ?1 AND saved_state = ?3 AND node IS NULL",
@@ -1266,7 +1164,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Records a persistent sandbox's published ports, for its next start.
     pub fn set_start_ports(&self, sandbox: &str, ports: &str, now: i64) -> Result<()> {
         self.conn().execute(
             "UPDATE start_records SET ports = ?2, updated_at = ?3 WHERE sandbox = ?1",
@@ -1275,8 +1172,6 @@ impl Db {
         Ok(())
     }
 
-    /// Makes a persistent sandbox start from build `to` instead of `from`.
-    /// False if its start record names another build by now.
     pub fn set_start_build(&self, sandbox: &str, from: &str, to: &str, now: i64) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1295,7 +1190,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Builds that a persistent sandbox that has not ended starts from.
     pub fn build_roots(&self) -> Result<HashSet<String>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -1305,7 +1199,6 @@ impl Db {
         stmt.query_map((), |r| r.get(0))?.collect()
     }
 
-    /// True while a start record of a live sandbox names build `id`.
     pub fn is_build_root(&self, id: &str) -> Result<bool> {
         self.conn()
             .prepare(
@@ -1315,9 +1208,6 @@ impl Db {
             .exists([id])
     }
 
-    /// Claims a cold sandbox of this host to start it on `node`, or here
-    /// if `None`: it becomes `starting` with the next generation, which is
-    /// returned. `None` if it is not cold.
     pub fn claim_cold(
         &self,
         id: &str,
@@ -1338,8 +1228,6 @@ impl Db {
             .optional()
     }
 
-    /// Ends a claim with the sandbox running. `false` if the claim was
-    /// lost: the sandbox was deleted, or the claim expired.
     pub fn finish_cold_start(
         &self,
         id: &str,
@@ -1361,9 +1249,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Deletes persistent sandbox `id` and its start record if it was
-    /// admitted, is cold and never started. `false` if a start claimed it,
-    /// it started or it is gone.
     pub fn delete_unstarted(&self, id: &str) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1380,8 +1265,6 @@ impl Db {
         Ok(deleted > 0)
     }
 
-    /// Sandboxes admitted for a first start before `before` that no claim
-    /// has taken.
     pub fn unstarted_before(&self, before: i64) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -1393,7 +1276,6 @@ impl Db {
         stmt.query_map([before], |r| r.get(0))?.collect()
     }
 
-    /// Gives up a claim: the sandbox is cold again, and this host's.
     pub fn abandon_claim(
         &self,
         id: &str,
@@ -1410,8 +1292,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Adds or replaces this host's copy of a persistent sandbox that the
-    /// primary starts here, as cold at `sandbox.generation`.
     pub fn replace_persistent(&self, sandbox: &Sandbox, start: &StartRecord) -> Result<()> {
         {
             let conn = self.conn();
@@ -1425,8 +1305,6 @@ impl Db {
             .map_err(|_| Error::Connection(format!("{}: a volume is taken", sandbox.id)))
     }
 
-    /// Stops reporting this host's copy of a sandbox and drops its start
-    /// record: the primary runs a newer copy, or none.
     pub fn drop_copy(&self, id: &str) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1439,8 +1317,6 @@ impl Db {
         tx.commit()
     }
 
-    /// Makes a persistent sandbox of this host cold, unless it ended or a
-    /// newer VM runs it.
     pub fn set_cold(&self, id: &str, generation: i64) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE sandboxes
@@ -1453,9 +1329,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Marks deleted a cold sandbox, or one being started again under a
-    /// claim. A start that finishes later loses its claim. A first create
-    /// is not deleted here.
     pub fn delete_cold(&self, id: &str, now: i64) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1473,8 +1346,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Makes cold the persistent sandboxes whose VMs were lost when the
-    /// server stopped. Returns their IDs and tenants.
     pub fn cool_unfinished(&self) -> Result<Vec<(String, String)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -1488,9 +1359,6 @@ impl Db {
             .collect()
     }
 
-    /// Persistent sandboxes this host's database says run, start or are
-    /// paused here: after a failover, the old leader's. Returns their IDs,
-    /// tenants and generations.
     pub fn unfinished_persistent(&self) -> Result<Vec<(String, String, i64)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -1503,7 +1371,6 @@ impl Db {
             .collect()
     }
 
-    /// Adds an endpoint. `false` if the tenant has one by that name.
     pub fn insert_endpoint(&self, endpoint: &Endpoint) -> Result<bool> {
         let added = self.conn().execute(
             "INSERT INTO endpoints
@@ -1535,7 +1402,6 @@ impl Db {
             .optional()
     }
 
-    /// One tenant's endpoints, or every tenant's, by name.
     pub fn list_endpoints(&self, tenant: Option<&str>) -> Result<Vec<Endpoint>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -1546,9 +1412,6 @@ impl Db {
         stmt.query_map([tenant], endpoint_from_row)?.collect()
     }
 
-    /// Points an endpoint at a new target, only if it is still at
-    /// generation `expect`. Returns the endpoint after the switch, or
-    /// `None` if another switch came first or it is gone.
     pub fn switch_endpoint(
         &self,
         tenant: &str,
@@ -1570,7 +1433,6 @@ impl Db {
         self.get_endpoint(tenant, name)
     }
 
-    /// Removes an endpoint. Returns whether there was one.
     pub fn delete_endpoint(&self, tenant: &str, name: &str) -> Result<bool> {
         let deleted = self.conn().execute(
             "DELETE FROM endpoints WHERE tenant = ?1 AND name = ?2",
@@ -1579,7 +1441,6 @@ impl Db {
         Ok(deleted == 1)
     }
 
-    /// Adds a volume. `false` if the tenant has one by that name.
     pub fn insert_volume(&self, volume: &Volume) -> Result<bool> {
         let added = self.conn().execute(
             "INSERT INTO volumes (id, tenant, name, size_gib, node, backend, created_at)
@@ -1598,12 +1459,9 @@ impl Db {
         Ok(added == 1)
     }
 
-    /// Writes a volume as the primary has it, on a worker. A deleted one is
-    /// not brought back.
     pub fn put_volume(&self, volume: &Volume) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        // A volume deleted and made again under the same name.
         tx.execute(
             "UPDATE volumes SET deleted_at = ?4
              WHERE tenant = ?1 AND name = ?2 AND id != ?3 AND deleted_at IS NULL",
@@ -1651,7 +1509,6 @@ impl Db {
             .optional()
     }
 
-    /// One tenant's volumes, or every tenant's, by name.
     pub fn list_volumes(&self, tenant: Option<&str>) -> Result<Vec<Volume>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -1662,7 +1519,6 @@ impl Db {
         stmt.query_map([tenant], volume_from_row)?.collect()
     }
 
-    /// Records where a volume's file is. `node` `None`: this host.
     pub fn set_volume_home(&self, id: &str, node: Option<&str>, backend: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE volumes SET node = ?2, backend = ?3 WHERE id = ?1 AND deleted_at IS NULL",
@@ -1671,8 +1527,6 @@ impl Db {
         Ok(())
     }
 
-    /// Marks a volume deleted unless a sandbox that has not ended uses it.
-    /// `Ok(Err(users))` if one does.
     pub fn delete_volume(&self, id: &str, now: i64) -> Result<Result<(), Vec<VolumeUser>>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1692,9 +1546,6 @@ impl Db {
         volume_users(&self.conn(), id, "")
     }
 
-    /// The sandboxes that may have volume `id` open now: its users that are
-    /// not cold. A cold sandbox mounts its volumes only when it starts, and
-    /// a start takes the fleet's volume lock, so its volumes can move.
     pub fn volume_holders(&self, id: &str) -> Result<Vec<VolumeUser>> {
         let conn = self.conn();
         let cold: HashSet<String> = conn
@@ -1710,7 +1561,6 @@ impl Db {
         Ok(users)
     }
 
-    /// GiB of `tenant`'s volumes.
     pub fn volume_gib(&self, tenant: &str) -> Result<u64> {
         self.conn().query_row(
             "SELECT COALESCE(SUM(size_gib), 0) FROM volumes
@@ -1720,7 +1570,6 @@ impl Db {
         )
     }
 
-    /// Volumes, deleted or not, that existed after `since`: for metering.
     pub fn volumes_since(&self, since: i64) -> Result<Vec<(Volume, Option<i64>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -1731,9 +1580,6 @@ impl Db {
             .collect()
     }
 
-    /// Records a pause, with what resuming needs.
-    /// Updates of a sandbox's state take the generation of the VM they are
-    /// about, and do nothing once a newer VM runs it.
     pub fn set_paused(&self, id: &str, generation: i64, paused_at: i64, saved: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE sandboxes SET state = 'paused', paused_at = ?2, saved_state = ?3
@@ -1743,7 +1589,6 @@ impl Db {
         Ok(())
     }
 
-    /// Updates what a paused sandbox needs to resume.
     pub fn set_saved(&self, id: &str, generation: i64, saved: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE sandboxes SET saved_state = ?2 WHERE id = ?1 AND generation = ?3 AND node IS NULL",
@@ -1762,7 +1607,6 @@ impl Db {
         Ok(())
     }
 
-    /// Paused sandboxes with what resuming needs.
     pub fn paused_sandboxes(&self) -> Result<Vec<(Sandbox, Option<String>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -1775,11 +1619,6 @@ impl Db {
         .collect()
     }
 
-    /// Moves a sandbox of this host to `state`. `failed` and `deleted`
-    /// record the time and drop its start record. `generation` as for
-    /// `set_paused`.
-    /// Ends a create: `starting` becomes `running`. `false` if the row
-    /// left `starting`, as after a delete.
     pub fn start_running(&self, id: &str, generation: i64) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE sandboxes SET state = 'running'
@@ -1814,9 +1653,6 @@ impl Db {
             .optional()
     }
 
-    /// One page, oldest first, of one tenant's or every tenant's
-    /// sandboxes. Without `state`, deleted sandboxes are left out. Returns
-    /// the cursor for the next page.
     pub fn list_sandboxes(
         &self,
         tenant: Option<&str>,
@@ -1845,8 +1681,6 @@ impl Db {
         Ok((page, None))
     }
 
-    /// Marks deleted the sandboxes whose VMs were lost when the server
-    /// stopped. Returns their IDs and tenants.
     pub fn delete_unfinished(&self, now: i64) -> Result<Vec<(String, String)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -1858,7 +1692,6 @@ impl Db {
             .collect()
     }
 
-    /// Creates or replaces a template. Returns whether it is new.
     pub fn put_template(&self, name: &str, spec: &str, now: i64) -> Result<bool> {
         let conn = self.conn();
         let updated = conn.execute(
@@ -1892,7 +1725,6 @@ impl Db {
         stmt.query_map((), template_from_row)?.collect()
     }
 
-    /// How many sandboxes each (tenant, template name) created since `since`.
     pub fn template_uses(&self, since: i64) -> Result<Vec<(String, String, u64)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -1906,8 +1738,6 @@ impl Db {
         .collect()
     }
 
-    /// Deletes a template and marks its unfinished and ready builds removed.
-    /// Returns whether it existed.
     pub fn delete_template(&self, name: &str, now: i64) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1921,7 +1751,6 @@ impl Db {
         Ok(deleted > 0)
     }
 
-    /// Adds a queued build and returns it.
     pub fn insert_build(
         &self,
         id: &str,
@@ -1933,8 +1762,6 @@ impl Db {
         self.insert_build_as(id, template, spec, fingerprint, now, false)
     }
 
-    /// Like `insert_build`; a `root` build is made for persistent
-    /// sandboxes only.
     pub fn insert_build_as(
         &self,
         id: &str,
@@ -1980,7 +1807,6 @@ impl Db {
             .optional()
     }
 
-    /// Builds in any of `states`, oldest first.
     pub fn builds_in(&self, states: &[&str]) -> Result<Vec<Build>> {
         if states.is_empty() {
             return Ok(Vec::new());
@@ -1997,8 +1823,6 @@ impl Db {
         .collect()
     }
 
-    /// Moves a build to `state`. `building` records the start, and every
-    /// later state the end.
     pub fn set_build_state(
         &self,
         id: &str,
@@ -2022,9 +1846,6 @@ impl Db {
         Ok(())
     }
 
-    /// Builds that were running when the server stopped start over.
-    /// Moves a queued build to `building`. False if it is not queued any
-    /// more, for example because its template was deleted.
     pub fn start_build(
         &self,
         id: &str,
@@ -2057,7 +1878,6 @@ impl Db {
         Ok(())
     }
 
-    /// Marks a build failed unless it already finished.
     pub fn fail_build(&self, id: &str, now: i64, error: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE builds SET state = 'failed', finished_at = ?2, error = ?3
@@ -2076,7 +1896,6 @@ impl Db {
 }
 
 impl Db {
-    /// Adds a secret at version 1. Returns false if the name is taken.
     pub fn insert_secret(&self, name: &str, spec: &str, value: &[u8], now: i64) -> Result<bool> {
         let added = self.conn().execute(
             "INSERT INTO secrets (name, spec, value, version, created_at, updated_at)
@@ -2086,8 +1905,6 @@ impl Db {
         Ok(added > 0)
     }
 
-    /// Replaces a secret's spec and value if it is still at `version`, and
-    /// bumps the version. Returns whether it changed.
     pub fn update_secret(
         &self,
         name: &str,
@@ -2122,7 +1939,6 @@ impl Db {
         stmt.query_map((), secret_from_row)?.collect()
     }
 
-    /// Writes a secret exactly as the primary has it.
     pub fn put_secret_copy(&self, secret: &Secret) -> Result<()> {
         self.conn().execute(
             "INSERT INTO secrets (name, spec, value, version, created_at, updated_at)
@@ -2141,7 +1957,6 @@ impl Db {
         Ok(())
     }
 
-    /// Returns whether it existed.
     pub fn delete_secret(&self, name: &str) -> Result<bool> {
         Ok(self
             .conn()
@@ -2150,9 +1965,7 @@ impl Db {
     }
 }
 
-/// Events.
 impl Db {
-    /// Stores events in one transaction. Returns their IDs in order.
     pub fn insert_events(&self, events: &[NewEvent]) -> Result<Vec<i64>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -2181,8 +1994,6 @@ impl Db {
         Ok(ids)
     }
 
-    /// Up to `limit` events after ID `after` that match, oldest first, and
-    /// whether there are more.
     pub fn list_events(
         &self,
         filter: &Filter,
@@ -2234,13 +2045,11 @@ impl Db {
         Ok((events, more))
     }
 
-    /// The newest event's ID, or 0.
     pub fn latest_event_id(&self) -> Result<i64> {
         self.conn()
             .query_row("SELECT COALESCE(MAX(id), 0) FROM events", (), |r| r.get(0))
     }
 
-    /// Deletes up to `batch` events older than `before`. Returns how many.
     pub fn prune_events(&self, before: i64, batch: usize) -> Result<usize> {
         self.conn().execute(
             "DELETE FROM events WHERE id IN
@@ -2250,7 +2059,6 @@ impl Db {
     }
 }
 
-/// Usage of one tenant (and sandbox, if grouped by it) in one hour.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageRow {
     pub hour: i64,
@@ -2260,7 +2068,6 @@ pub struct UsageRow {
 }
 
 impl Db {
-    /// Adds to the hourly usage rows in one transaction.
     pub fn add_usage(&self, rows: &HashMap<UsageKey, Totals>) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -2290,9 +2097,6 @@ impl Db {
         tx.commit()
     }
 
-    /// Usage in hours from `from` up to `to` (Unix ms), of one tenant or
-    /// all, per tenant and hour or also per sandbox. Ordered by hour,
-    /// tenant and sandbox.
     pub fn list_usage(
         &self,
         tenant: Option<&str>,
@@ -2334,7 +2138,6 @@ impl Db {
         .collect()
     }
 
-    /// `tenant`'s stored egress bytes in hours from `since` (Unix ms).
     pub fn egress_since(&self, tenant: &str, since: i64) -> Result<u64> {
         let bytes: i64 = self.conn().query_row(
             "SELECT COALESCE(SUM(egress_bytes), 0) FROM usage_hourly
@@ -2346,63 +2149,45 @@ impl Db {
     }
 }
 
-/// A worker host, as the primary knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRow {
     pub id: String,
-    /// Its internal listener, `https://host:port`.
     pub url: String,
     pub state: String,
-    /// Changes every time the worker starts.
     pub boot: Option<String>,
-    /// Of the last heartbeat taken from `boot`.
     pub seq: i64,
-    /// JSON of the last heartbeat, without its sandboxes.
     pub report: Option<String>,
     pub last_seen: Option<i64>,
     pub created_at: i64,
     pub removed_at: Option<i64>,
-    /// Gets no new sandboxes.
     pub draining: bool,
-    /// `node_kind::WORKER` or `node_kind::EDGE`.
     pub kind: String,
 }
 
 pub mod node_kind {
-    /// Runs sandboxes.
     pub const WORKER: &str = "worker";
-    /// Only routes calls; runs no sandboxes.
     pub const EDGE: &str = "edge";
 }
 
-/// A worker the autoscaler asked for, or is removing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScaleRequest {
     pub id: String,
-    /// `scale_up` or `scale_down`.
     pub action: String,
-    /// For a scale-up, the worker that joined with its token.
     pub node: Option<String>,
     pub reason: String,
     pub created_at: i64,
-    /// When a scale-up's join token expires.
     pub expires_at: Option<i64>,
     pub ended_at: Option<i64>,
     pub outcome: Option<String>,
 }
 
-/// A worker being emptied so that its machine can be stopped. At most one
-/// per node; it cannot be undone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Retirement {
     pub node: String,
     pub id: String,
-    /// `retire_origin::API` or `retire_origin::AUTOSCALER`.
     pub origin: String,
-    /// Move its sandboxes away, not wait for them to end.
     pub migrate: bool,
     pub reason: String,
-    /// One of `retire_state`.
     pub state: String,
     pub created_at: i64,
     pub ready_at: Option<i64>,
@@ -2417,9 +2202,7 @@ pub mod retire_origin {
 
 pub mod retire_state {
     pub const DRAINING: &str = "draining";
-    /// A full pass to move its sandboxes or volumes left some behind.
     pub const BLOCKED: &str = "blocked";
-    /// Empty: its machine can be stopped.
     pub const READY: &str = "ready_to_terminate";
     pub const REMOVED: &str = "removed";
 }
@@ -2442,8 +2225,6 @@ fn retirement_from_row(row: &Row) -> Result<Retirement> {
     })
 }
 
-/// Whether a node's copy of a persistent sandbox, at `generation`, must be
-/// destroyed, given the primary's row: its node, state and generation.
 pub fn is_stale(row: Option<&(Option<String>, String, i64)>, node: &str, generation: i64) -> bool {
     let Some((owner, state, current)) = row else {
         return true;
@@ -2451,14 +2232,11 @@ pub fn is_stale(row: Option<&(Option<String>, String, i64)>, node: &str, generat
     if owner.as_deref() != Some(node) || matches!(state.as_str(), state::DELETED | state::FAILED) {
         return true;
     }
-    // A start here at a newer generation is under way; the old copy is
-    // what it replaces.
     generation > *current || (generation < *current && state != state::STARTING)
 }
 
 pub mod node_state {
     pub const READY: &str = "ready";
-    /// No heartbeat for a while: no new sandboxes go there.
     pub const SUSPECT: &str = "suspect";
     pub const DOWN: &str = "down";
     pub const REMOVED: &str = "removed";
@@ -2483,7 +2261,6 @@ fn node_from_row(row: &Row) -> Result<NodeRow> {
     })
 }
 
-/// Fleet: nodes, join tokens and the primary's copies of worker sandboxes.
 impl Db {
     pub fn insert_join_token(&self, hash: &[u8], now: i64, expires_at: i64) -> Result<()> {
         let conn = self.conn();
@@ -2495,7 +2272,6 @@ impl Db {
         Ok(())
     }
 
-    /// Saves a scale-up request and the join token its new worker uses.
     pub fn insert_scale_up(
         &self,
         id: &str,
@@ -2530,8 +2306,6 @@ impl Db {
         Ok(())
     }
 
-    /// Scale requests, newest first: only those not ended, or the last
-    /// `limit` of all.
     pub fn scale_requests(&self, open: bool, limit: u32) -> Result<Vec<ScaleRequest>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -2556,7 +2330,6 @@ impl Db {
         .collect()
     }
 
-    /// The sealed join token of scale-up `id`.
     pub fn scale_up_token(&self, id: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .conn()
@@ -2569,7 +2342,6 @@ impl Db {
             .flatten())
     }
 
-    /// The scale-up that `node` joined for, if any.
     pub fn scale_up_of(&self, node: &str) -> Result<Option<String>> {
         self.conn()
             .query_row(
@@ -2582,7 +2354,6 @@ impl Db {
             .optional()
     }
 
-    /// Ends a scale request. `node` records the worker a scale-up got.
     pub fn end_scale_request(
         &self,
         id: &str,
@@ -2598,8 +2369,6 @@ impl Db {
         Ok(())
     }
 
-    /// Uses up the join token and adds the node, in one transaction.
-    /// Returns false if the token is unknown, used or expired.
     pub fn join_node(&self, token_hash: &[u8], node: &NodeRow) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -2644,7 +2413,6 @@ impl Db {
             .optional()
     }
 
-    /// Every sandbox row, per state.
     pub fn count_sandboxes(&self) -> Result<Vec<(String, i64)>> {
         let conn = self.conn();
         let mut stmt =
@@ -2653,8 +2421,6 @@ impl Db {
             .collect()
     }
 
-    /// Nodes that are not removed, oldest first.
-    /// Sandboxes on this host that have not ended, per state.
     pub fn count_local_sandboxes(&self) -> Result<Vec<(String, i64)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -2674,9 +2440,6 @@ impl Db {
         stmt.query_map((), node_from_row)?.collect()
     }
 
-    /// Records a heartbeat. Returns false if the node is removed. The URL
-    /// may change, as with a new IP address; fleet TLS still checks the
-    /// node's name.
     pub fn node_seen(&self, seen: &NodeRow) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE nodes SET url = ?2, boot = ?3, seq = ?4, report = ?5, last_seen = ?6,
@@ -2702,8 +2465,6 @@ impl Db {
         Ok(())
     }
 
-    /// Returns false if no such node is active, or it is retiring and
-    /// `draining` is false.
     pub fn set_node_draining(&self, id: &str, draining: bool) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE nodes SET draining = ?2 WHERE id = ?1 AND state != 'removed'
@@ -2714,9 +2475,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Starts retiring `r.node` and stops new sandboxes going there, in one
-    /// transaction. If it is already retiring, returns that retirement
-    /// instead. `None` if there is no such active worker.
     pub fn retire_node(&self, r: &Retirement) -> Result<Option<Retirement>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -2756,7 +2514,6 @@ impl Db {
         Ok(Some(row))
     }
 
-    /// Every retirement, or only those not ended.
     pub fn retirements(&self, open: bool) -> Result<Vec<Retirement>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -2776,7 +2533,6 @@ impl Db {
             .optional()
     }
 
-    /// Updates an open retirement. `ready_to_terminate` is never left.
     pub fn set_retirement(
         &self,
         node: &str,
@@ -2802,8 +2558,6 @@ impl Db {
         Ok(())
     }
 
-    /// Returns false if no such node is active.
-    /// Also ends its retirement.
     pub fn remove_node(&self, id: &str, now: i64) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -2817,13 +2571,10 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Ends the retirement of a node that is gone.
     pub fn end_retirement_of(&self, node: &str, now: i64) -> Result<()> {
         Self::end_retirement(&self.conn(), node, now)
     }
 
-    /// Records an edge's routes call. Returns false if it is not an active
-    /// edge.
     pub fn edge_seen(&self, id: &str, now: i64) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE nodes SET last_seen = ?2, state = 'ready'
@@ -2833,7 +2584,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// IDs of edges that are not removed.
     pub fn edge_ids(&self) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -2842,8 +2592,6 @@ impl Db {
         stmt.query_map((), |r| r.get(0))?.collect()
     }
 
-    /// Sandbox and worker of each sandbox that has not ended and runs on a
-    /// worker that is not down or removed.
     pub fn edge_routes(&self) -> Result<Vec<(String, String)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -2856,8 +2604,6 @@ impl Db {
             .collect()
     }
 
-    /// Sandboxes of this host to report: all that have not ended, and those
-    /// that ended since `ended_since`, so the primary learns how.
     pub fn local_report(&self, ended_since: i64) -> Result<Vec<Sandbox>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -2868,11 +2614,6 @@ impl Db {
         stmt.query_map([ended_since], sandbox_from_row)?.collect()
     }
 
-    /// Writes what `node` reports about one of its sandboxes. A row that
-    /// ended or that belongs to another host is never changed. A persistent
-    /// one changes only for its current generation, and never out of
-    /// `cold` or `starting`; reported cold, it is this host's again.
-    /// Returns whether the row changed.
     pub fn put_mirror(&self, node: &str, sandbox: &Sandbox, now: i64) -> Result<bool> {
         let ended = matches!(sandbox.state.as_str(), state::FAILED | state::DELETED).then_some(now);
         let mut conn = self.conn();
@@ -2931,8 +2672,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Of the persistent sandboxes `node` reports with their generations,
-    /// those whose copy there must be destroyed.
     pub fn stale_copies(&self, node: &str, reported: &[(&str, i64)]) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(
@@ -2951,9 +2690,6 @@ impl Db {
         Ok(out)
     }
 
-    /// Makes cold the persistent sandboxes that `node` runs, is starting
-    /// or has paused: their copies there are known to be gone. Returns
-    /// their IDs and tenants.
     pub fn cool_node(&self, node: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -2967,9 +2703,6 @@ impl Db {
             .collect()
     }
 
-    /// Makes cold persistent sandbox `id`, which `node` ran or had paused at
-    /// `generation` and has stopped for a drain. `false` if the row changed
-    /// since: then the node's reports decide.
     pub fn cool_on_node(&self, id: &str, node: &str, generation: i64) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE sandboxes
@@ -2982,7 +2715,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// How many live volumes each worker is the home of.
     pub fn node_volume_counts(&self) -> Result<HashMap<String, usize>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -2995,9 +2727,6 @@ impl Db {
         .collect()
     }
 
-    /// Makes cold the persistent sandboxes that `node`, which reports all
-    /// it runs, no longer has. Ones started there since `started_before`
-    /// may not be in its report yet.
     pub fn cool_missing(
         &self,
         node: &str,
@@ -3032,10 +2761,6 @@ impl Db {
         Ok(gone)
     }
 
-    /// Ends claims to start a sandbox on `node` that ran out, from what it
-    /// reports: `(id, generation, state)`. A copy at the claimed generation
-    /// that runs or is paused keeps running; otherwise the sandbox is cold
-    /// and this host's again. Returns those made cold.
     pub fn settle_claims(
         &self,
         node: &str,
@@ -3086,9 +2811,6 @@ impl Db {
         Ok(cooled)
     }
 
-    /// Records that `node`, down or removed, is known to run nothing: by
-    /// `by`, an operator or the autoscaler. `false` if it is not down or
-    /// removed.
     pub fn set_node_fenced(&self, node: &str, by: &str, now: i64) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE nodes SET fenced_at = ?3, fenced_by = ?2
@@ -3098,8 +2820,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Down or removed workers that still hold persistent sandboxes, and
-    /// who said each is fenced, if anyone did.
     pub fn unfenced_nodes(&self) -> Result<Vec<(NodeRow, Option<String>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -3114,7 +2834,6 @@ impl Db {
             .collect()
     }
 
-    /// Moves `node`'s sandbox to `state`, unless it has ended.
     pub fn set_mirror_state(&self, node: &str, id: &str, state: &str, now: i64) -> Result<()> {
         let ended = matches!(state, state::FAILED | state::DELETED).then_some(now);
         self.conn().execute(
@@ -3125,10 +2844,6 @@ impl Db {
         Ok(())
     }
 
-    /// Marks deleted `node`'s sandboxes that have not ended, except those
-    /// in `keep`, persistent ones and those created at or after
-    /// `created_before`. Returns
-    /// their IDs and tenants.
     pub fn end_mirrors(
         &self,
         node: &str,
@@ -3163,7 +2878,6 @@ impl Db {
         Ok(gone)
     }
 
-    /// How many sandboxes that have not ended each worker runs.
     pub fn node_sandbox_counts(&self) -> Result<HashMap<String, usize>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -3176,7 +2890,6 @@ impl Db {
         .collect()
     }
 
-    /// What `tenant`'s sandboxes that start or run on workers hold.
     pub fn mirror_usage(&self, tenant: &str) -> Result<Usage> {
         self.conn().query_row(
             "SELECT count(*), COALESCE(SUM(vcpus), 0), COALESCE(SUM(memory_mib), 0)
@@ -3194,8 +2907,6 @@ impl Db {
         )
     }
 
-    /// How many sandboxes of `tenant` have not ended, per host (`None`:
-    /// this one).
     pub fn tenant_spread(&self, tenant: &str) -> Result<HashMap<Option<String>, u32>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -3206,9 +2917,6 @@ impl Db {
             .collect()
     }
 
-    /// Makes `sandbox` a paused sandbox of this host, as a migration's
-    /// target does. Returns the row's node before, for `undo_take_over`:
-    /// `None` if there was no row.
     pub fn take_over(
         &self,
         sandbox: &Sandbox,
@@ -3262,7 +2970,6 @@ impl Db {
         Ok(prior)
     }
 
-    /// Gives a row back after a `take_over` whose migration failed.
     pub fn undo_take_over(&self, id: &str, prior: Option<Option<String>>) -> Result<()> {
         let conn = self.conn();
         match prior {
@@ -3275,8 +2982,6 @@ impl Db {
         Ok(())
     }
 
-    /// Marks a sandbox of this host as run by `node` now. On the primary
-    /// this makes the row a mirror; on a worker it only stops reports.
     pub fn hand_off(&self, id: &str, node: &str) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE sandboxes SET node = ?2, saved_state = NULL WHERE id = ?1 AND node IS NULL",
@@ -3285,7 +2990,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Points `from`'s copy of a sandbox at `to`.
     pub fn reassign(&self, id: &str, from: &str, to: &str) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE sandboxes SET node = ?3 WHERE id = ?1 AND node = ?2",
@@ -3294,7 +2998,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Sandboxes that run or are paused on `node`.
     pub fn node_sandboxes(&self, node: &str) -> Result<Vec<Sandbox>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -3304,8 +3007,6 @@ impl Db {
         stmt.query_map([node], sandbox_from_row)?.collect()
     }
 
-    /// Of `ids`, which `node` reports, those this primary knows on another
-    /// host.
     pub fn misplaced(&self, node: &str, ids: &[&str]) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut stmt = conn
@@ -3319,7 +3020,6 @@ impl Db {
         Ok(out)
     }
 
-    /// Every key with its hash, for workers.
     pub fn list_key_hashes(&self) -> Result<Vec<(Key, Vec<u8>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
@@ -3329,7 +3029,6 @@ impl Db {
             .collect()
     }
 
-    /// Makes tenants and keys exactly the given ones, in one transaction.
     pub fn replace_tenants_and_keys(
         &self,
         tenants: &[Tenant],
@@ -3372,8 +3071,6 @@ impl Db {
         tx.commit()
     }
 
-    /// Stores a worker's events once each. Returns the ones that were new,
-    /// with their IDs here.
     pub fn insert_remote_events(&self, node: &str, events: &[Event]) -> Result<Vec<Event>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -3411,7 +3108,6 @@ impl Db {
         Ok(stored)
     }
 
-    /// The newest event ID of `node` stored here, or 0.
     pub fn remote_event_cursor(&self, node: &str) -> Result<i64> {
         self.conn().query_row(
             "SELECT COALESCE(MAX(source_id), 0) FROM events WHERE source_node = ?1",
@@ -3420,7 +3116,6 @@ impl Db {
         )
     }
 
-    /// This host's hourly usage rows from hour `from` (Unix ms).
     pub fn usage_rows(&self, from: i64) -> Result<Vec<(UsageKey, Totals)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -3445,8 +3140,6 @@ impl Db {
         .collect()
     }
 
-    /// Takes a worker's hourly totals. Totals only grow, so the larger
-    /// value wins and a late batch changes nothing.
     pub fn merge_node_usage(&self, node: &str, rows: &[(UsageKey, Totals)]) -> Result<()> {
         let mut conn = self.conn();
         let max = if conn.is_postgres() {
@@ -3483,7 +3176,6 @@ impl Db {
     }
 }
 
-/// Tables `import_sqlite` copies, in an order that keeps references valid.
 const IMPORT_TABLES: &[&str] = &[
     "tenants",
     "api_keys",
@@ -3503,11 +3195,7 @@ const IMPORT_TABLES: &[&str] = &[
     "endpoints",
 ];
 
-/// Postgres only: files that every primary of the database uses, and the
-/// first copy of an SQLite database.
 impl Db {
-    /// Every shared file: its path under the data directory, and its
-    /// sealed bytes.
     pub fn shared_files(&self) -> Result<Vec<(String, Vec<u8>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT name, data FROM shared_files ORDER BY name")?;
@@ -3515,7 +3203,6 @@ impl Db {
             .collect()
     }
 
-    /// Keeps the first copy of each file. Returns whether this one was kept.
     pub fn add_shared_file(&self, name: &str, data: &[u8], now: i64) -> Result<bool> {
         Ok(self.conn().execute(
             "INSERT INTO shared_files (name, data, updated_at) VALUES (?1, ?2, ?3)
@@ -3524,9 +3211,6 @@ impl Db {
         )? > 0)
     }
 
-    /// Copies every row of the SQLite database at `path` into this empty
-    /// one. `None` if this one already has keys, sandboxes, templates or
-    /// workers, so nothing was copied; else the number of rows.
     pub fn import_sqlite(&self, path: &Path) -> Result<Option<usize>> {
         let source = rusqlite::Connection::open_with_flags(
             path,
@@ -3570,7 +3254,6 @@ impl Db {
                 copied += 1;
             }
         }
-        // New rows continue after the copied ones.
         for (table, column) in [("sandboxes", "seq"), ("builds", "seq"), ("events", "id")] {
             tx.query_row(
                 &format!(
@@ -3590,9 +3273,6 @@ fn to_json(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-/// What a finished start sets, with the time as `?4`. A first start
-/// creates the sandbox and is not a cold start. Its time still keeps
-/// `cool_missing` from cooling it on an older report.
 const FINISH_START: &str = "first_start = 0,
     created_at = CASE WHEN first_start = 1 THEN ?4 ELSE created_at END,
     cold_starts = cold_starts + CASE WHEN first_start = 0 THEN 1 ELSE 0 END,
@@ -3693,8 +3373,6 @@ fn build_from_row(row: &Row) -> Result<Build> {
     })
 }
 
-/// A JSON column that must parse: a start record must not start a
-/// sandbox with less than it was made with.
 fn json_column<T: serde::de::DeserializeOwned>(row: &Row, i: usize) -> Result<T> {
     serde_json::from_str(&row.get::<_, String>(i)?)
         .map_err(|e| sql::Error::Type(format!("column {i}: {e}")))
@@ -3761,15 +3439,11 @@ fn volume_from_row(row: &Row) -> Result<Volume> {
     })
 }
 
-/// `NULL` for no volumes, so rows from before volumes look the same.
 fn volumes_json(volumes: &[VolumeRef]) -> Option<String> {
     (!volumes.is_empty()).then(|| to_json(&volumes))
 }
 
-/// Sandboxes, other than `except`, that have volume `id` mounted and have
-/// not ended.
 fn volume_users(conn: &Conn, id: &str, except: &str) -> Result<Vec<VolumeUser>> {
-    // The text match only narrows the rows; the JSON decides.
     let rows = conn.query_all(
         "SELECT id, volumes FROM sandboxes
          WHERE volumes LIKE '%' || ?1 || '%' AND state NOT IN ('deleted', 'failed')
@@ -3794,7 +3468,6 @@ fn volume_users(conn: &Conn, id: &str, except: &str) -> Result<Vec<VolumeUser>> 
     Ok(users)
 }
 
-/// The volume's name if `volume` cannot be mounted next to its users.
 fn volume_taken(conn: &Conn, volume: &VolumeRef, except: &str) -> Result<Option<String>> {
     let users = volume_users(conn, &volume.volume, except)?;
     let taken = users
@@ -3803,7 +3476,6 @@ fn volume_taken(conn: &Conn, volume: &VolumeRef, except: &str) -> Result<Option<
     Ok(taken.then(|| volume.name.clone()))
 }
 
-// The runtime module is Linux only; the database also builds on macOS for development.
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3901,7 +3573,6 @@ pub(crate) mod tests {
             .unwrap(),
             Err(Refused::Persistent(2))
         );
-        // Refused, so nothing was written.
         assert_eq!(db.get_start_record("c").unwrap(), None);
         assert_eq!(
             db.get_start_record("a").unwrap(),
@@ -3917,7 +3588,6 @@ pub(crate) mod tests {
             (record.ports.as_str(), record.updated_at),
             (r#"{"3000":{}}"#, 5)
         );
-        // Resuming leaves it.
         db.set_paused("a", 1, 7, "{}").unwrap();
         db.set_resumed("a", 1, i64::MAX).unwrap();
         assert!(db.get_start_record("a").unwrap().is_some());
@@ -3963,7 +3633,6 @@ pub(crate) mod tests {
         db.insert_sandbox(&sandbox("n", state::RUNNING))
             .unwrap()
             .unwrap();
-        // Only a cold, persistent sandbox can be claimed.
         assert_eq!(db.claim_cold("a", None, "c1", 100).unwrap(), None);
         assert!(db.set_cold("a", 1).unwrap());
         assert!(!db.set_cold("n", 1).unwrap());
@@ -3971,7 +3640,6 @@ pub(crate) mod tests {
 
         assert_eq!(db.claim_cold("a", None, "c1", 100).unwrap(), Some(2));
         assert_eq!(db.claim_cold("a", None, "c2", 100).unwrap(), None);
-        // Updates for the older VM do nothing.
         db.set_state("a", 1, state::FAILED, 5).unwrap();
         assert!(!db.set_cold("a", 1).unwrap());
         assert!(!db.finish_cold_start("a", None, 2, "c2", 5).unwrap());
@@ -3992,7 +3660,6 @@ pub(crate) mod tests {
             (state::RUNNING, 3, 1, Some(50))
         );
 
-        // A delete during a start wins over the start.
         assert!(db.set_cold("a", 3).unwrap());
         assert_eq!(db.claim_cold("a", None, "c4", 100).unwrap(), Some(4));
         assert!(db.delete_cold("a", 60).unwrap());
@@ -4069,8 +3736,6 @@ pub(crate) mod tests {
             (state::RUNNING, 1, 0, false)
         );
 
-        // The worker was lost during the first start: it is cold, kept,
-        // and its next start is still its first.
         let b = Sandbox {
             generation: 0,
             first_start: true,
@@ -4129,18 +3794,15 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
 
-        // A claim sent to a worker has an unknown outcome: the row stays.
         assert_eq!(
             db.claim_cold("b", Some("nod_w"), "c1", 100).unwrap(),
             Some(1)
         );
         assert!(!db.delete_unstarted("b").unwrap());
-        // Given up for sure, it never started: it can go.
         assert!(db.abandon_claim("b", Some("nod_w"), 1, "c1").unwrap());
         assert!(db.delete_unstarted("b").unwrap());
         assert_eq!(db.get_start_record("b").unwrap(), None);
 
-        // Once it ran, it is not deleted this way.
         db.insert_persistent(&admitted("d"), &start_record("d", "b1"), None)
             .unwrap()
             .unwrap();
@@ -4149,7 +3811,6 @@ pub(crate) mod tests {
         assert!(db.set_cold("d", 1).unwrap());
         assert!(!db.delete_unstarted("d").unwrap());
 
-        // A sandbox created and started here is never deleted this way.
         db.insert_persistent(
             &persistent("c", state::COLD),
             &start_record("c", "b1"),
@@ -4170,7 +3831,6 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap();
-        // No claim: the create still owns it.
         assert!(!db.delete_cold("a", 5).unwrap());
         assert!(db.get_start_record("a").unwrap().is_some());
         assert!(db.start_running("a", 1).unwrap());
@@ -4293,20 +3953,17 @@ pub(crate) mod tests {
         assert!(db.get_volume_by_id("vol_2").unwrap().is_none());
     }
 
-    /// Needs `SPAWNBOX_TEST_DATABASE_URL`; passes without it.
     #[test]
     fn earlier_versions_stop_and_later_databases_are_refused() {
         let db = Db::memory().unwrap();
         {
             let conn = db.conn();
-            // Versions before env was sealed read this column at start.
             assert!(
                 conn.query_row("SELECT saved FROM sandboxes", (), |_| Ok(()))
                     .optional()
                     .is_err()
             );
             if conn.is_postgres() {
-                // They also write their own schema version at start.
                 let error = conn
                     .execute("INSERT INTO schema_version (version) VALUES (4)", ())
                     .unwrap_err();
@@ -4697,7 +4354,6 @@ pub(crate) mod tests {
         db.insert_build("b1", "py", "{}", "f", 1).unwrap();
         let root = db.insert_build_as("b2", "py", "{}", "f", 2, true).unwrap();
         assert!(root.root && root.guest.is_none());
-        // A root build never becomes the template's current build.
         assert_eq!(db.latest_build("py").unwrap().unwrap().id, "b1");
         db.set_build_guest("b2", "0.4").unwrap();
         let b2 = db.get_build("b2").unwrap().unwrap();
@@ -4762,7 +4418,6 @@ pub(crate) mod tests {
         assert!(db.insert_secret("gh", "{}", b"v1", 1).unwrap());
         assert!(!db.insert_secret("gh", "{}", b"v2", 2).unwrap());
         assert!(db.update_secret("gh", 1, "{\"x\":1}", b"v3", 3).unwrap());
-        // A second writer that read version 1 loses.
         assert!(!db.update_secret("gh", 1, "{}", b"v4", 4).unwrap());
         let secret = db.get_secret("gh").unwrap().unwrap();
         assert_eq!(
@@ -4848,7 +4503,6 @@ pub(crate) mod tests {
     #[test]
     fn sandboxes_move_between_hosts() {
         let db = Db::memory().unwrap();
-        // A worker's sandbox comes to this host, then fails to resume.
         db.put_mirror("nod_a", &sandbox("sbx_m", state::RUNNING), 5)
             .unwrap();
         let prior = db
@@ -4863,7 +4517,6 @@ pub(crate) mod tests {
         assert_eq!(row.node.as_deref(), Some("nod_a"));
         assert!(db.paused_sandboxes().unwrap().is_empty());
 
-        // A new one is removed again on failure.
         let prior = db
             .take_over(&sandbox("sbx_n", state::PAUSED), 9, "{}")
             .unwrap();
@@ -4871,7 +4524,6 @@ pub(crate) mod tests {
         db.undo_take_over("sbx_n", prior).unwrap();
         assert!(db.get_sandbox("sbx_n").unwrap().is_none());
 
-        // This host's sandbox goes to a worker, then to another one.
         db.insert_sandbox(&sandbox("sbx_l", state::PAUSED))
             .unwrap()
             .unwrap();
@@ -4881,7 +4533,6 @@ pub(crate) mod tests {
         assert!(!db.reassign("sbx_l", "nod_b", "nod_c").unwrap());
         assert!(db.reassign("sbx_l", "nod_a", "nod_b").unwrap());
 
-        // Copies that nod_a still reports belong elsewhere now.
         db.put_mirror("nod_a", &sandbox("sbx_a", state::RUNNING), 5)
             .unwrap();
         db.insert_sandbox(&sandbox("sbx_here", state::RUNNING))
@@ -5100,13 +4751,11 @@ pub(crate) mod tests {
         );
         let mut report = persistent("sbx_p", state::RUNNING);
         report.generation = 2;
-        // A heartbeat never ends a start.
         assert!(!db.put_mirror("nod_a", &report, 5).unwrap());
         assert!(
             db.finish_cold_start("sbx_p", Some("nod_a"), 2, "c1", 6)
                 .unwrap()
         );
-        // Nor applies an older or newer copy.
         for generation in [1, 3] {
             let mut other = persistent("sbx_p", state::PAUSED);
             other.generation = generation;
@@ -5118,7 +4767,6 @@ pub(crate) mod tests {
             db.get_sandbox("sbx_p").unwrap().unwrap().state,
             state::PAUSED
         );
-        // Reported cold, the row is the primary's again, and stays cold.
         report.state = state::COLD.into();
         assert!(db.put_mirror("nod_a", &report, 9).unwrap());
         report.state = state::RUNNING.into();
@@ -5126,7 +4774,6 @@ pub(crate) mod tests {
         let row = db.get_sandbox("sbx_p").unwrap().unwrap();
         assert_eq!((row.state.as_str(), row.node), (state::COLD, None));
 
-        // A start that failed leaves it cold and here.
         assert_eq!(
             db.claim_cold("sbx_p", Some("nod_b"), "c2", 100).unwrap(),
             Some(3)
@@ -5136,7 +4783,6 @@ pub(crate) mod tests {
         let row = db.get_sandbox("sbx_p").unwrap().unwrap();
         assert_eq!((row.state.as_str(), row.node), (state::COLD, None));
 
-        // A delete on the worker ends the start record too.
         db.claim_cold("sbx_p", Some("nod_b"), "c3", 100).unwrap();
         db.finish_cold_start("sbx_p", Some("nod_b"), 4, "c3", 11)
             .unwrap();
@@ -5178,7 +4824,6 @@ pub(crate) mod tests {
             "nod_a",
             2
         ));
-        // The copy that a start here replaces.
         assert!(!is_stale(
             row(Some("nod_a"), state::STARTING, 3).as_ref(),
             "nod_a",
@@ -5220,11 +4865,9 @@ pub(crate) mod tests {
         }
         db.put_mirror("nod_a", &sandbox("sbx_t", state::RUNNING), 0)
             .unwrap();
-        // Only the plain sandbox ends when it is no longer reported.
         let none = std::collections::HashSet::new();
         let gone = db.end_mirrors("nod_a", &none, 10, 60).unwrap();
         assert_eq!(gone, [("sbx_t".to_owned(), "default".to_owned())]);
-        // A persistent one started since the report was made stays.
         let keep = std::collections::HashSet::from(["sbx_q".to_owned()]);
         assert!(db.cool_missing("nod_a", &keep, 5).unwrap().is_empty());
         let cooled = db.cool_missing("nod_a", &keep, 6).unwrap();
@@ -5246,7 +4889,6 @@ pub(crate) mod tests {
             db.unfenced_nodes().unwrap()[0].1.as_deref(),
             Some("operator")
         );
-        // A heartbeat proves it is back, so the proof no longer holds.
         db.node_seen(&node("nod_a", 21)).unwrap();
         db.set_node_state("nod_a", node_state::DOWN).unwrap();
         assert_eq!(db.unfenced_nodes().unwrap()[0].1, None);
@@ -5284,7 +4926,6 @@ pub(crate) mod tests {
         assert_eq!(db.node_volume_counts().unwrap()["nod_a"], 1);
         assert_eq!(db.volume_holders("vol_1").unwrap().len(), 1);
 
-        // Only the copy the drain stopped: that node, that generation.
         assert!(!db.cool_on_node("sbx_p", "nod_b", 2).unwrap());
         assert!(!db.cool_on_node("sbx_p", "nod_a", 1).unwrap());
         assert!(db.cool_on_node("sbx_p", "nod_a", 2).unwrap());
@@ -5295,21 +4936,16 @@ pub(crate) mod tests {
             assert_eq!((row.state.as_str(), row.node), (state::COLD, None));
         }
         assert!(!db.node_sandbox_counts().unwrap().contains_key("nod_a"));
-        // The volume can move while its sandbox is cold, but not be
-        // deleted or mounted by another.
         assert!(db.volume_holders("vol_1").unwrap().is_empty());
         assert_eq!(db.volume_users("vol_1").unwrap().len(), 1);
-        // The next start is a new generation on another host.
         assert_eq!(
             db.claim_cold("sbx_p", Some("nod_b"), "d", 100).unwrap(),
             Some(3)
         );
         assert_eq!(db.volume_holders("vol_1").unwrap().len(), 1);
-        // A report from the drained node's old copy changes nothing.
         let mut old = persistent("sbx_p", state::RUNNING);
         old.generation = 2;
         assert!(!db.put_mirror("nod_a", &old, 7).unwrap());
-        // Deleted sandboxes are never cooled.
         db.set_state("sbx_q", 2, state::DELETED, 8).unwrap();
         assert!(!db.cool_on_node("sbx_q", "nod_a", 2).unwrap());
     }
@@ -5330,7 +4966,6 @@ pub(crate) mod tests {
             ("sbx_p", generation, state::RUNNING),
             ("sbx_q", generation - 1, state::RUNNING),
         ];
-        // A claim still in time is left to its caller.
         assert!(db.settle_claims("nod_a", &report, 100).unwrap().is_empty());
         let cooled = db.settle_claims("nod_a", &report, 101).unwrap();
         let ids: Vec<&str> = cooled.iter().map(|(id, _)| id.as_str()).collect();
@@ -5345,7 +4980,6 @@ pub(crate) mod tests {
             let row = db.get_sandbox(id).unwrap().unwrap();
             assert_eq!((row.state.as_str(), row.node), (state::COLD, None));
         }
-        // A settled claim can be made again.
         assert!(db.claim_cold("sbx_q", None, "d", 200).unwrap().is_some());
     }
 

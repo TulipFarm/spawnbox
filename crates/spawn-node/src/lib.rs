@@ -1,8 +1,3 @@
-//! Runs Spawnbox sandboxes on one Linux host: builds a template snapshot,
-//! then restores jailed Firecracker VMs, or gVisor containers on hosts
-//! without KVM, from it.
-
-// Pure helpers are used only by the Linux code but tested on every OS.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 mod handshake;

@@ -1,7 +1,3 @@
-//! The fleet's own CA. It signs one certificate for the primary and one for
-//! each worker. Fleet TLS trusts only this CA, and each side checks the
-//! other's name: `primary` or the worker's node ID.
-
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -41,7 +37,6 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Hex SHA-256 of a certificate's DER bytes.
 pub fn fingerprint(der: &[u8]) -> String {
     Sha256::digest(der)
         .iter()
@@ -75,8 +70,6 @@ pub struct FleetCa {
 }
 
 impl FleetCa {
-    /// Loads the CA from `dir`, or makes one. The key is kept encrypted with
-    /// the secrets key.
     pub fn load_or_create(dir: &Path, sbox: &SecretBox) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let (cert_path, key_path) = (dir.join(CA_CERT_FILE), dir.join(CA_KEY_FILE));
@@ -123,8 +116,6 @@ impl FleetCa {
         Ok(fingerprint(&pem_der(&self.cert_pem)?))
     }
 
-    /// Signs the key in `csr_pem` for `name`. Only the key is taken from the
-    /// request; the name, usages and lifetime are set here.
     pub fn sign(&self, csr_pem: &str, name: &str) -> Result<String> {
         let csr = CertificateSigningRequestParams::from_pem(csr_pem)
             .context("the certificate request is not valid")?;
@@ -132,7 +123,6 @@ impl FleetCa {
         Ok(cert.pem())
     }
 
-    /// The primary's own identity, made once and kept in `dir`.
     pub fn primary_identity(&self, dir: &Path) -> Result<Identity> {
         if !Identity::exists(dir) {
             let key = KeyPair::generate()?;
@@ -143,14 +133,12 @@ impl FleetCa {
     }
 }
 
-/// A new key and a certificate request for it, as PEM.
 pub fn new_request() -> Result<(String, String)> {
     let key = KeyPair::generate()?;
     let csr = CertificateParams::new(Vec::<String>::new())?.serialize_request(&key)?;
     Ok((key.serialize_pem(), csr.pem()?))
 }
 
-/// This host's fleet certificate and key, and the fleet CA.
 #[derive(Clone)]
 pub struct Identity {
     pub cert_pem: String,
@@ -169,8 +157,6 @@ impl Identity {
         dir.join(CERT_FILE).exists()
     }
 
-    /// The certificate is written last, so a half-done save is not taken
-    /// for a done one. Files left by one are replaced.
     pub fn save(dir: &Path, cert_pem: &str, key_pem: &str, ca_pem: &str) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         for name in [KEY_FILE, CA_CERT_FILE] {
@@ -208,15 +194,10 @@ impl Identity {
         Ok(roots)
     }
 
-    /// Server side. With `peer`, a client must show a fleet certificate for
-    /// that name. Without, a client certificate is optional (for the join
-    /// call) and handlers check it with `Peer::is`.
     pub fn server_config(&self, peer: Option<&str>) -> Result<Arc<ServerConfig>> {
         self.server_with(peer, peer.is_some())
     }
 
-    /// Server side: a client must show a fleet certificate, for any name.
-    /// Handlers check the name with `Peer::is`.
     pub fn server_config_any(&self) -> Result<Arc<ServerConfig>> {
         self.server_with(None, true)
     }
@@ -245,8 +226,6 @@ impl Identity {
         Ok(Arc::new(config))
     }
 
-    /// Client side: shows this identity and accepts only a server with a
-    /// fleet certificate for `peer`, whatever address it is reached at.
     pub fn client_config(&self, peer: &str) -> Result<ClientConfig> {
         let provider = provider();
         let inner =
@@ -267,9 +246,6 @@ impl Identity {
     }
 }
 
-/// Client config for joining: no client certificate yet. The server must
-/// send a CA whose SHA-256 is `ca_sha256` and a certificate from it for
-/// `primary`.
 pub fn join_config(ca_sha256: &str) -> Result<ClientConfig> {
     let provider = provider();
     let verifier = Arc::new(Pinned {
@@ -285,13 +261,10 @@ pub fn join_config(ca_sha256: &str) -> Result<ClientConfig> {
     Ok(config)
 }
 
-/// The fleet certificate a TLS client showed, if any. Only certificates the
-/// fleet CA signed get past the handshake.
 #[derive(Clone, Default)]
 pub struct Peer(pub Option<CertificateDer<'static>>);
 
 impl Peer {
-    /// Whether the certificate names `name`.
     pub fn is(&self, name: &str) -> bool {
         let (Some(der), Ok(name)) = (&self.0, ServerName::try_from(name)) else {
             return false;

@@ -1,10 +1,3 @@
-//! Several primaries can share one Postgres database. One leads and serves;
-//! the others wait as standbys and take over when it stops renewing its
-//! lease. A leader that cannot renew in time stops itself, before its lease
-//! runs out, so two never serve at once. Before it exits, it kills its
-//! persistent sandboxes, so a new leader can start them after the fence
-//! time.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
@@ -15,22 +8,12 @@ use tokio_postgres::Client;
 use crate::db::{Db, PgTarget};
 use crate::secretbox::SecretBox;
 
-/// How long a lease lasts after each renewal.
 const LEASE_S: i64 = 15;
 const RENEW_EVERY: Duration = Duration::from_secs(1);
-/// Longest wait for one database call.
 const CALL: Duration = Duration::from_secs(2);
-/// A leader stops when it has not renewed for this long.
 const GIVE_UP: Duration = Duration::from_secs(6);
-/// Longest wait for the processes of killed VMs to end.
 const KILL_WAIT: Duration = Duration::from_secs(1);
-/// After it gives up, how long the server has to record its sandboxes as
-/// stopped before the process exits.
 const EXIT_AFTER: Duration = Duration::from_secs(2);
-/// The latest a leader that cannot renew exits, counted from when its
-/// lease was last extended: the renewal may have taken all of `CALL`, the
-/// next check comes up to `RENEW_EVERY` and `CALL` late, and then it kills
-/// its VMs and exits. Less than the lease, so two never serve at once.
 const EXIT_BY: Duration = CALL
     .saturating_add(GIVE_UP)
     .saturating_add(RENEW_EVERY)
@@ -39,22 +22,15 @@ const EXIT_BY: Duration = CALL
     .saturating_add(EXIT_AFTER);
 const _: () = assert!(EXIT_BY.as_secs() < LEASE_S as u64);
 
-/// The term of the lease this process holds; 0 until it leads.
 static TERM: AtomicI64 = AtomicI64::new(0);
 
-/// This host's name in the lease, once it has led.
 static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// The term of the lease this process holds, and its holder name, if it
-/// leads. The same holder takes a new term each time it takes the lease
-/// again, such as after a restart.
 pub fn term() -> Option<(i64, &'static str)> {
     let term = TERM.load(Ordering::Relaxed);
     (term > 0).then(|| (term, HOLDER.get().map_or("", String::as_str)))
 }
 
-/// Files under the data directory that every primary must have the same:
-/// the egress and fleet CAs and the browser session key.
 pub const SHARED: &[&str] = &[
     "egress-ca.crt",
     "egress-ca.key",
@@ -70,7 +46,6 @@ pub fn target(url: &str, ca_file: Option<&Path>) -> Result<PgTarget> {
     PgTarget::new(url, ca.as_deref())
 }
 
-/// The database: Postgres at `url`, or SQLite in the data directory.
 pub fn open(data: &Path, url: Option<&str>, ca_file: Option<&Path>) -> Result<Db> {
     match url {
         Some(url) => Db::open_postgres(target(url, ca_file)?).context("open the Postgres database"),
@@ -78,8 +53,6 @@ pub fn open(data: &Path, url: Option<&str>, ca_file: Option<&Path>) -> Result<Db
     }
 }
 
-/// The database as it is, read-only and without migrations, for checks
-/// that must not change it.
 pub fn open_read_only(data: &Path, url: Option<&str>, ca_file: Option<&Path>) -> Result<Db> {
     match url {
         Some(url) => {
@@ -89,7 +62,6 @@ pub fn open_read_only(data: &Path, url: Option<&str>, ca_file: Option<&Path>) ->
     }
 }
 
-/// This host's name in the lease, kept in the data directory.
 pub fn host_id(data: &Path) -> Result<String> {
     let path = data.join("host-id");
     match std::fs::read_to_string(&path) {
@@ -105,14 +77,10 @@ pub fn host_id(data: &Path) -> Result<String> {
 }
 
 pub struct Leading {
-    /// Who held the lease before, if anyone did.
     pub previous: Option<String>,
-    /// Fires when the lease is lost. The process exits soon after.
     pub lost: tokio::sync::oneshot::Receiver<()>,
 }
 
-/// Waits until this host leads, then keeps the lease on a thread of its
-/// own. The process exits soon after the lease is lost.
 pub async fn lead(target: PgTarget, holder: String) -> Result<Leading> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (lost_tx, lost) = tokio::sync::oneshot::channel();
@@ -129,8 +97,6 @@ pub async fn lead(target: PgTarget, holder: String) -> Result<Leading> {
     Ok(Leading { previous, lost })
 }
 
-/// Tells the server to stop and kills every VM here at once: the server
-/// may be stuck on the database. Exits `linger` later at most.
 async fn give_up(lost: tokio::sync::oneshot::Sender<()>, linger: Duration) -> ! {
     TERM.store(0, Ordering::Relaxed);
     let _ = lost.send(());
@@ -212,8 +178,6 @@ async fn connected<'c>(
     Ok(slot.as_ref().expect("connected above"))
 }
 
-/// Takes the lease if it is free, ran out, or is already ours. The term
-/// grows each time it is taken. Returns the term and the previous holder.
 async fn acquire(
     slot: &mut Option<Client>,
     target: &PgTarget,
@@ -236,7 +200,6 @@ async fn acquire(
     Ok(row.map(|r| (r.get(0), r.get(1))))
 }
 
-/// False if another host took the lease.
 async fn renew(
     slot: &mut Option<Client>,
     target: &PgTarget,
@@ -258,8 +221,6 @@ pub fn label(name: &str) -> String {
     format!("shared:{name}")
 }
 
-/// Writes the database's copies of the shared files over local ones, so
-/// this host uses the same CAs and keys as the last leader.
 pub fn pull_shared(db: &Db, data: &Path, sbox: &SecretBox) -> Result<()> {
     let mut fleet_ca_changed = false;
     for (name, sealed) in db.shared_files()? {
@@ -281,7 +242,6 @@ pub fn pull_shared(db: &Db, data: &Path, sbox: &SecretBox) -> Result<()> {
         fleet_ca_changed |= name.starts_with("fleet/");
     }
     if fleet_ca_changed {
-        // Signed by the old CA; made again from the new one.
         let identity = data.join("fleet").join("primary");
         if identity.exists() {
             std::fs::remove_dir_all(&identity)
@@ -291,7 +251,6 @@ pub fn pull_shared(db: &Db, data: &Path, sbox: &SecretBox) -> Result<()> {
     Ok(())
 }
 
-/// Stores the shared files this host made, unless the database has them.
 pub fn push_shared(db: &Db, data: &Path, sbox: &SecretBox) -> Result<()> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -336,7 +295,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Needs `SPAWNBOX_TEST_DATABASE_URL`; passes without it.
     #[test]
     fn one_holder_at_a_time() {
         let Ok(url) = std::env::var("SPAWNBOX_TEST_DATABASE_URL") else {

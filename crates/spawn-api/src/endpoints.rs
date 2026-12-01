@@ -1,12 +1,3 @@
-//! Endpoints: stable names for one sandbox port, which a caller switches to
-//! a new sandbox in one compare-and-set step.
-//!
-//! The switch is one conditional update of the endpoint row. Forwarded
-//! requests to `endpoint:NAME` read the row, so each one is served by
-//! exactly one generation of the endpoint. The old target drains only after
-//! `--endpoint-propagation-s`, so hosts that read the row just before the
-//! switch still reach it.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,10 +19,8 @@ use crate::runtime::now_ms;
 use crate::server::{App, AppState, TenantQuery, namespace, parse};
 use crate::tenancy::{Caller, DEFAULT_TENANT};
 
-/// The longest `wait_s` of one readiness call.
 const READY_CALL: u64 = 120;
 
-/// 1 to 63 of `a-z`, `0-9` and `-`.
 pub fn valid_name(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name
@@ -47,7 +36,6 @@ pub struct CreateEndpoint {
     pub port: u16,
 }
 
-/// What happens to the old target after a switch.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Previous {
@@ -78,7 +66,6 @@ pub struct SwitchEndpoint {
     pub port: u16,
     pub if_generation: i64,
     pub ready_wait_s: Option<u64>,
-    /// Missing: drain for 30 s, then pause. `null`: leave it alone.
     #[serde(default = "default_previous")]
     pub previous: Option<Previous>,
 }
@@ -124,7 +111,6 @@ fn no_endpoint(name: &str) -> ApiError {
     ApiError::new(Code::NotFound, format!("no endpoint {name:?}"))
 }
 
-/// The sandbox a new target names, if the caller may use it in `tenant`.
 fn target(
     app: &App,
     caller: &Caller,
@@ -152,7 +138,6 @@ fn port(port: u16) -> Result<u16, ApiError> {
     Ok(port)
 }
 
-/// `POST /v1/endpoints`. The endpoint is in the tenant of its sandbox.
 pub async fn create(
     State(app): State<AppState>,
     axum::Extension(caller): axum::Extension<Caller>,
@@ -242,8 +227,6 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `PUT /v1/endpoints/{name}`: waits for the new target to be ready, then
-/// switches the endpoint if it is still at `if_generation`.
 pub async fn switch(
     State(app): State<AppState>,
     axum::Extension(caller): axum::Extension<Caller>,
@@ -304,9 +287,6 @@ pub async fn switch(
     Ok(Json(reply).into_response())
 }
 
-/// Takes any drain off the new target, waits for it to be ready and
-/// switches the endpoint if it is still at `if_generation`. Returns the
-/// reply to send instead, if it does not switch.
 async fn switch_to(
     db: &Db,
     hosts: &impl Hosts,
@@ -315,8 +295,6 @@ async fn switch_to(
     port: u16,
     ready_wait: Duration,
 ) -> Result<Endpoint, Refused> {
-    // A drain stays after its `then`, so a target that an earlier switch
-    // drained takes traffic again only this way.
     hosts.undrain(&req.sandbox).await?;
     if !ready_wait.is_zero() {
         wait_ready(hosts, &req.sandbox, port, ready_wait).await?;
@@ -338,7 +316,6 @@ async fn switch_to(
             .ok_or_else(|| refuse(no_endpoint(&current.name)))?;
         return Err(refuse(conflict(&now)));
     };
-    // A drain from an earlier switch may have started during the wait.
     if let Err(reply) = hosts.undrain(&req.sandbox).await {
         eprintln!(
             "undrain {} after an endpoint switch: {}",
@@ -359,14 +336,12 @@ fn conflict(endpoint: &Endpoint) -> ApiError {
     )
 }
 
-/// The reply to send instead of the one asked for.
 type Refused = Box<Response>;
 
 fn refuse(error: ApiError) -> Refused {
     Box::new(error.into_response())
 }
 
-/// What a switch asks of the host that runs a sandbox.
 trait Hosts: Clone + Send + Sync + 'static {
     fn ready(
         &self,
@@ -380,12 +355,9 @@ trait Hosts: Clone + Send + Sync + 'static {
         drain_s: u64,
         then: Then,
     ) -> impl Future<Output = Result<(), Refused>> + Send;
-    /// Succeeds also if the sandbox is not draining.
     fn undrain(&self, sandbox: &str) -> impl Future<Output = Result<(), Refused>> + Send;
 }
 
-/// Sends API calls for a sandbox through this server's own router, with
-/// the caller's key, so they reach the host that runs the sandbox.
 #[derive(Clone)]
 struct ThroughRouter {
     app: AppState,
@@ -449,8 +421,6 @@ impl Hosts for ThroughRouter {
     }
 }
 
-/// Waits for `port` of `sandbox` to be ready, waking it. Returns the reply
-/// to send instead of switching, if it does not get ready.
 async fn wait_ready(
     hosts: &impl Hosts,
     sandbox: &str,
@@ -477,8 +447,6 @@ async fn wait_ready(
     }
 }
 
-/// Drains the old target once every host has read the switch, unless an
-/// endpoint targets it again by then.
 fn drain_later(
     db: Db,
     hosts: impl Hosts,
@@ -487,7 +455,6 @@ fn drain_later(
     (drain_s, then): (u64, Then),
     propagation: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    // An endpoint is in the tenant of its target.
     let targeted = move |db: &Db, sandbox: &str| {
         db.list_endpoints(Some(&tenant))
             .map(|all| all.iter().any(|e| e.sandbox == sandbox))
@@ -505,7 +472,6 @@ fn drain_later(
             );
             return;
         }
-        // A switch back to it may have committed while this drain started.
         if targeted(&db, &sandbox)
             && let Err(reply) = hosts.undrain(&sandbox).await
         {
@@ -607,8 +573,6 @@ mod tests {
         );
     }
 
-    /// Hosts that keep drains in a real gateway. Every published port is
-    /// ready unless the sandbox is draining or listed in `starting`.
     #[derive(Clone, Default)]
     struct Fake(Arc<FakeHost>);
 
@@ -687,8 +651,6 @@ mod tests {
         body["error"]["code"].as_str().unwrap().to_owned()
     }
 
-    /// Switches `web` from `sbx_old` to `sbx_new`, and lets the old target
-    /// drain and pause as a switch does.
     async fn switched_once(db: &Db, hosts: &Fake) -> Endpoint {
         db.insert_endpoint(&endpoint("web", "sbx_old")).unwrap();
         let current = db.get_endpoint("default", "web").unwrap().unwrap();

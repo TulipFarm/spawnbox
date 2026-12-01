@@ -1,9 +1,3 @@
-//! The edge: a front door for a fleet that runs no sandboxes. It joins like
-//! a worker and copies the primary's routing table every second. Exec, PTY,
-//! file, git clone and preview calls go straight to the worker that runs
-//! the sandbox; all other calls go to the primary. So data calls to running
-//! sandboxes still work while the primary is down.
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -35,60 +29,37 @@ const NODE_FILE: &str = "id";
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Run as an edge of the primary at this URL, which is its
-    /// `--fleet-listen` address: `https://host:port`. With primaries that
-    /// fail over, list each one, separated by commas.
     #[arg(long, value_parser = server::parse_primaries)]
     primary: String,
-    /// One-time token from `POST /v1/nodes/tokens` on the primary. Needed
-    /// only for the first start.
     #[arg(long, env = "SPAWNBOX_JOIN_TOKEN")]
     join_token: Option<String>,
-    /// `ca_sha256` from the same reply. Needed only for the first start.
     #[arg(long)]
     primary_ca_sha256: Option<String>,
-    /// Keeps the edge's fleet identity.
     #[arg(long, default_value = crate::DEFAULT_DATA_DIR)]
     data_dir: PathBuf,
-    /// Address clients call the API on. Without `--tls-cert`, it speaks
-    /// plain HTTP.
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
-    /// PEM certificate chain for HTTPS on `--listen`. Re-read when it
-    /// changes, so renewals need no restart.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
-    /// PEM private key for `--tls-cert`.
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
-    /// Address for preview hosts, `<port>-<sandbox>.<domain>`.
     #[arg(long, default_value = "127.0.0.1:8081")]
     preview_listen: SocketAddr,
-    /// PEM certificate chain for HTTPS on `--preview-listen`, usually a
-    /// wildcard certificate.
     #[arg(long, requires = "preview_tls_key")]
     preview_tls_cert: Option<PathBuf>,
-    /// PEM private key for `--preview-tls-cert`.
     #[arg(long, requires = "preview_tls_cert")]
     preview_tls_key: Option<PathBuf>,
-    /// Address of the forward listener for trusted HTTP gateways. Off
-    /// unless set. The host that runs the sandbox checks the key.
     #[arg(long)]
     forward_listen: Option<SocketAddr>,
-    /// PEM certificate chain for HTTPS on `--forward-listen`.
     #[arg(long, requires_all = ["forward_listen", "forward_tls_key"])]
     forward_tls_cert: Option<PathBuf>,
-    /// PEM private key for `--forward-tls-cert`.
     #[arg(long, requires = "forward_tls_cert")]
     forward_tls_key: Option<PathBuf>,
 }
 
-/// Where each sandbox runs, as the primary said last.
 #[derive(Default)]
 struct Table {
-    /// Node ID to URL.
     nodes: HashMap<String, String>,
-    /// Sandbox ID to node ID.
     sandboxes: HashMap<String, String>,
 }
 
@@ -99,26 +70,22 @@ struct Edge {
     to_primary: Arc<ClientConfig>,
     clients: Mutex<HashMap<String, Arc<ClientConfig>>>,
     table: RwLock<Table>,
-    /// The primary removed this edge.
     removed: AtomicBool,
 }
 
 type EdgeState = Arc<Edge>;
 
-/// Where a call goes.
 enum Target {
     Primary,
     Worker { node: String, url: String },
 }
 
-/// The sandbox of a call that may go straight to its worker.
 fn direct_sandbox(path: &str) -> Option<&str> {
     let (id, tail) = path.strip_prefix("/v1/sandboxes/")?.split_once('/')?;
     let data = matches!(tail, "exec" | "pty" | "files" | "git:clone");
     (data && ids::is_valid_id("sbx", id)).then_some(id)
 }
 
-/// The worker that runs `sandbox`, or the primary if the table has none.
 fn target(table: &Table, sandbox: Option<&str>) -> Target {
     sandbox
         .and_then(|id| table.sandboxes.get(id))
@@ -147,7 +114,6 @@ impl Edge {
         Ok(tls)
     }
 
-    /// Connects to `target`. Returns its URL and name too.
     async fn connect(
         &self,
         target: Target,
@@ -167,8 +133,6 @@ impl Edge {
         Ok((forward::connect(tls, &url).await, url, name))
     }
 
-    /// Sends a client's call on. `route` is `Some("preview")` for previews.
-    /// If its worker cannot be reached, the primary gets it.
     async fn send(
         &self,
         target: Target,
@@ -183,8 +147,6 @@ impl Edge {
         }
         let (connected, url, name) = match self.connect(target).await? {
             (Ok(connection), url, name) => (Ok(connection), url, name),
-            // Its sandbox may have stopped there and start elsewhere. The
-            // call never reached the worker, so the primary can take it.
             (Err(Failure::Unreachable(e)), url, name) if url != self.primary.current() => {
                 eprintln!("edge: {name}: {e:#}; asking the primary");
                 self.connect(Target::Primary).await?
@@ -211,7 +173,6 @@ impl Edge {
             Ok(resp) => Ok(resp),
             Err(Failure::Unreachable(e)) => {
                 eprintln!("edge: {name}: {e:#}");
-                // The next call tries a standby, which may lead by then.
                 self.primary.unreachable(&url);
                 Err(ApiError::new(
                     Code::NodeUnreachable,
@@ -228,7 +189,6 @@ impl Edge {
         }
     }
 
-    /// Copies the routing table from the primary.
     async fn poll(&self) -> Result<()> {
         let url = self.primary.current().to_owned();
         let req = Request::builder()
@@ -301,9 +261,6 @@ async fn preview(State(edge): State<EdgeState>, req: Request) -> Response {
     }
 }
 
-/// A gateway's request, sent to the host that runs the sandbox, which
-/// checks the key. If that host no longer runs it, the primary gets the
-/// request once more.
 async fn forward(State(edge): State<EdgeState>, req: Request) -> Response {
     let sandbox = req
         .headers()
@@ -312,7 +269,6 @@ async fn forward(State(edge): State<EdgeState>, req: Request) -> Response {
         .and_then(|text| gateway::Target::parse(text).ok())
         .and_then(|target| match target {
             gateway::Target::Port { sandbox, .. } => Some(sandbox),
-            // Only the primary has endpoints.
             gateway::Target::Endpoint { .. } => None,
         });
     let (req, again) = match gateway::replayable(req).await {
@@ -336,7 +292,6 @@ async fn forward(State(edge): State<EdgeState>, req: Request) -> Response {
     response
 }
 
-/// Loads the edge's identity, or joins the fleet as an edge.
 async fn start(args: &Args, data: &Path) -> Result<Edge> {
     let dir = data.join("fleet").join("edge");
     let id_file = dir.join(NODE_FILE);

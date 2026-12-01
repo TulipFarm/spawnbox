@@ -1,5 +1,3 @@
-//! Template builds and restores, shared by `spawn-api` and `spawn-bench`.
-
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
@@ -25,11 +23,7 @@ use crate::uffd::{LocalFile, PageSource, Pager};
 use crate::volume::{self, Attach};
 
 const GUEST_CID: u32 = 3;
-/// Jail and network index for a build when nothing else runs, as in
-/// `spawn-bench`. `spawn-api` gives builds indexes from its own pool.
 pub const TEMPLATE_INDEX: u32 = 0;
-/// The parts of a build's `vm.mem` that a restore touches, in order, as a
-/// JSON list. Written when the recipe asks for it.
 pub const HOT_FILE: &str = "vm.mem.hot";
 const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(3600);
 const WARMUP_STEP_TIMEOUT: Duration = Duration::from_secs(600);
@@ -38,27 +32,19 @@ const CA_PATH: &str = "/usr/local/share/ca-certificates/spawnbox-egress.crt";
 const ROOTFS: &str = "rootfs.ext4";
 const KERNEL: &str = "vmlinux";
 const LAYER: &str = "layer.ext4";
-/// The disk an image is unpacked into, before it becomes the rootfs.
 const IMAGE: &str = "image.ext4";
-/// Where the builder VM mounts that disk.
 const IMAGE_MOUNT: &str = "/spawn/image";
 
-/// Files shared by every sandbox restored from one template build, all in
-/// `dir`. A paused sandbox's files have the same layout.
 #[derive(Debug, Clone)]
 pub struct Build {
     pub dir: PathBuf,
     pub backend: Backend,
     pub limits: Limits,
-    /// Whether there is a read-only disk with what the setup steps changed.
     pub has_layer: bool,
-    /// Whether the base disk is the build's own, unpacked from an image,
-    /// instead of the shared one.
     pub own_rootfs: bool,
 }
 
 impl Build {
-    /// A build in `dir`, whether or not it exists yet.
     pub fn at(dir: &Path, backend: Backend, limits: Limits, has_layer: bool) -> Self {
         Self {
             dir: dir.to_owned(),
@@ -90,8 +76,6 @@ impl Build {
         self.dir.join(name)
     }
 
-    /// A build whose own files were fetched into `dir`: links in the shared
-    /// kernel and base disk, and checks that every file is there.
     pub fn adopt(
         dir: &Path,
         backend: Backend,
@@ -107,7 +91,6 @@ impl Build {
         Ok(build)
     }
 
-    /// Fails if a file of the build is missing, other than `except`.
     pub fn check_files(&self, except: &[&str]) -> Result<()> {
         let missing = self.files().into_iter().find(|p| {
             let skip = p
@@ -121,8 +104,6 @@ impl Build {
         Ok(())
     }
 
-    /// Links in the shared base disk, unless the build has its own, and
-    /// the kernel if the backend uses one.
     pub fn link_inputs(&self, kernel: &Path, rootfs: &Path) -> Result<()> {
         let mut inputs = Vec::new();
         if !self.own_rootfs {
@@ -138,7 +119,6 @@ impl Build {
         Ok(())
     }
 
-    /// The files that are the build's own, not shared inputs.
     pub fn own_files(&self) -> Vec<PathBuf> {
         let snapshot = self.backend.snapshot_files().iter().map(|n| self.file(n));
         let rootfs = self.own_rootfs.then(|| self.rootfs());
@@ -149,9 +129,6 @@ impl Build {
             .collect()
     }
 
-    /// Starts an empty build in `dir` from a kernel and a base disk. Other
-    /// files in `dir`, such as a log, are kept. With `own_rootfs`, the base
-    /// disk is the one `unpack_image` left in `dir`.
     fn prepare(
         dir: &Path,
         backend: Backend,
@@ -181,7 +158,6 @@ impl Build {
         Ok(build)
     }
 
-    /// Every file of the build.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut files = Vec::new();
         if !self.own_rootfs {
@@ -195,42 +171,25 @@ impl Build {
     }
 }
 
-/// What to build on top of the base disk.
 #[derive(Debug, Clone)]
 pub struct Recipe {
-    /// Run as root with network, in order. Their changes become a read-only
-    /// layer.
     pub setup: Vec<String>,
-    /// Run as `user` right before the snapshot, so their processes and
-    /// memory are part of it.
     pub warmup: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub limits: Limits,
-    /// Logical size of the writable disk, and of the layer.
     pub disk_gib: u32,
-    /// What the build's network forwards.
     pub net: NetMode,
-    /// A CA certificate (PEM) the guest trusts, added before the warmup.
     pub ca: Option<String>,
-    /// An OCI image to use as the base disk instead of the shared one.
-    /// `unpack_image` must run first.
     pub base: Option<String>,
-    /// Restore the snapshot once and write `HOT_FILE`. Firecracker only.
     pub record_pages: bool,
 }
 
-/// Where a restored VM's memory and writable disk come from.
 enum LoadFrom {
-    /// A build: its disk is copied.
     Build,
-    /// A paused VM's own files: the disk is moved.
     Paused,
-    /// A build whose memory is served by a pager, as it arrives.
     Pages(Arc<dyn PageSource>),
 }
 
-/// Where a build runs: the jail and network names and the index, which must
-/// be unique among running VMs.
 pub struct Slot<'a> {
     pub id: &'a str,
     pub index: u32,
@@ -238,23 +197,18 @@ pub struct Slot<'a> {
 
 pub struct Node {
     pub host: Host,
-    /// Set when guests run in gVisor instead of Firecracker.
     pub runsc: Option<Runsc>,
-    /// Resolver that guest DNS requests are sent to.
     pub dns: Ipv4Addr,
 }
 
 pub struct TemplateInfo {
     pub agent_version: String,
-    /// The guest's protocol version, `major.minor`.
     pub guest_version: String,
     pub boot_to_agent_ms: f64,
     pub snapshot_create_ms: f64,
     pub upper_disk_used_kib: Option<u64>,
 }
 
-/// Milliseconds per restore step. `prepare` and `disk_copy` count from the
-/// start; `spawn`, `load` and `hello` count from starting the jailer.
 #[derive(Clone, Copy, Default)]
 pub struct RestoreSteps {
     pub prepare: f64,
@@ -267,12 +221,10 @@ pub struct RestoreSteps {
 pub struct Restored {
     pub vm: Vm,
     pub channel: Channel,
-    /// When the jailer or runsc was started.
     pub started: Instant,
     pub steps: RestoreSteps,
 }
 
-/// Build progress and command output. Write errors are ignored.
 pub type Log<'a> = &'a mut (dyn Write + Send);
 
 impl Node {
@@ -288,8 +240,6 @@ impl Node {
         self.runsc.as_ref().context("gVisor is not set up")
     }
 
-    /// Builds a template into `dir`, replacing what is there. On error, call
-    /// `remove_failed` for the slot.
     pub async fn build_template(
         &self,
         dir: &Path,
@@ -316,10 +266,6 @@ impl Node {
         Ok((build, info))
     }
 
-    /// Pulls `recipe.base` into a new disk, which becomes the base disk in
-    /// `dir`, ready for `build_template`. A VM booted from the shared base
-    /// disk does the pull, so the registry is reached through the build's
-    /// network. Returns the image's digest.
     pub async fn unpack_image(
         &self,
         dir: &Path,
@@ -385,7 +331,6 @@ impl Node {
         }
         .await;
         drop(channel);
-        // For gVisor, this unmounts the disk, which writes it out.
         vm.stop().await;
         let digest = match result {
             Ok(digest) => digest,
@@ -400,8 +345,6 @@ impl Node {
         Ok(digest)
     }
 
-    /// First boot: runs the setup steps and keeps what they changed as the
-    /// layer.
     async fn run_setup(
         &self,
         build: &Build,
@@ -418,7 +361,6 @@ impl Node {
                 (Vm::Firecracker(vm), channel)
             }
             Backend::Gvisor => {
-                // gVisor writes through to this disk, as the setup steps run.
                 new_disk(&layer, recipe.disk_gib, "upper").await?;
                 let rootfs = build.rootfs();
                 let root = Root::Setup {
@@ -445,14 +387,12 @@ impl Node {
         }
         .await;
         drop(channel);
-        // For gVisor, this unmounts the layer, which writes it out.
         vm.stop().await;
         result?;
         std::fs::set_permissions(&layer, std::fs::Permissions::from_mode(0o644))?;
         Ok(())
     }
 
-    /// Last boot: runs the warmup steps and saves a full snapshot.
     async fn snapshot(
         &self,
         build: &Build,
@@ -520,7 +460,6 @@ impl Node {
                 let used = sh("du", &["-k", &upper.to_string_lossy()]).await?;
                 used.split_whitespace().next().and_then(|n| n.parse().ok())
             }
-            // gVisor's writes are inside its checkpoint.
             Backend::Gvisor => None,
         };
         Ok(TemplateInfo {
@@ -532,8 +471,6 @@ impl Node {
         })
     }
 
-    /// Restores the build once, with a pager reading its `vm.mem`, and
-    /// writes the parts the start touched to `HOT_FILE`.
     async fn record_hot(&self, build: &Build, slot: &Slot<'_>, mode: NetMode) -> Result<()> {
         let pages = Arc::new(LocalFile::open(&build.file("vm.mem"))?);
         let restored = self
@@ -559,8 +496,6 @@ impl Node {
         Ok(())
     }
 
-    /// Starts a fresh gVisor container and waits for its agent. Returns
-    /// the milliseconds from start to the agent's answer.
     async fn boot_gvisor(
         &self,
         build: &Build,
@@ -595,7 +530,6 @@ impl Node {
         }
     }
 
-    /// A jail with the kernel, the base disk and a new empty writable disk.
     async fn jail(&self, build: &Build, slot: &Slot<'_>, disk_gib: u32) -> Result<Jail> {
         let jail = Jail::new(&self.host, slot.id, slot.index)?;
         jail.link(&build.kernel(), KERNEL)?;
@@ -606,8 +540,6 @@ impl Node {
         Ok(jail)
     }
 
-    /// Boots a fresh VM from the disks in `jail` and waits for its agent.
-    /// Returns the milliseconds from start to the agent's answer.
     async fn boot(
         &self,
         jail: Jail,
@@ -627,13 +559,7 @@ impl Node {
         .await?;
         let vm = firecracker::Vm::start(&self.host, jail, net, &build.limits).await?;
 
-        // The kernel brings up eth0 with the fixed guest address.
         let ip = format!("ip={GUEST_IP}::{GATEWAY_IP}:255.255.255.252::eth0:off");
-        // haltpoll polls briefly before an idle vCPU halts, so a wakeup
-        // does not wait for the host to reschedule it. Linux turns it on
-        // only for hosts that mark vCPUs as dedicated, which Firecracker
-        // does not. Huge pages for every program make memory heavy work,
-        // such as JavaScript garbage collection, a little faster.
         let boot_args = format!(
             "console=ttyS0 reboot=k panic=1 ro {ip} ipv6.disable=1 \
              cpuidle_haltpoll.force=1 transparent_hugepage=always \
@@ -644,9 +570,6 @@ impl Node {
             json!({ "kernel_image_path": "/vmlinux", "boot_args": boot_args }),
         )
         .await?;
-        // The guest sees them as vda, vdb and so on, in this order: the
-        // base disk, the writable disk, the volume disks (vdc to vdj), and
-        // the layer (vdk).
         let mut drives = vec![
             ("rootfs".to_owned(), "/rootfs.ext4".to_owned(), true),
             ("upper".to_owned(), "/upper.ext4".to_owned(), false),
@@ -689,8 +612,6 @@ impl Node {
             json!({ "guest_cid": GUEST_CID, "uds_path": "v.sock" }),
         )
         .await?;
-        // The guest hands pages it frees back to the host. Snapshots keep
-        // the device, so sandboxes restored from this build do too.
         vm.put(
             "/balloon",
             json!({
@@ -705,8 +626,6 @@ impl Node {
         let boot = Instant::now();
         vm.put("/actions", json!({ "action_type": "InstanceStart" }))
             .await?;
-        // Firecracker makes the vCPU threads on start, so they may run on
-        // each other's CPUs for a moment first.
         vm.pin_vcpus()?;
         let channel = guest::connect(&vm.dialer(), Duration::from_secs(30))
             .await
@@ -714,9 +633,6 @@ impl Node {
         Ok((vm, channel, ms(boot.elapsed())))
     }
 
-    /// Restores a jailed VM from a build and waits for its guest agent.
-    /// `index` must be unique among running VMs. `id` may use only letters,
-    /// digits and hyphens. The guest must mount `volumes` afterwards.
     pub async fn restore(
         &self,
         build: &Build,
@@ -730,10 +646,6 @@ impl Node {
             .map_err(ResumeError::into_inner)
     }
 
-    /// Like `restore`, but the build's `vm.mem` may be missing: guest
-    /// memory is read from `pages` when the guest first touches it.
-    /// Firecracker only. If a part does not come within `uffd::PART_WAIT`,
-    /// the VM is stopped and `Vm::take_lost` tells why.
     pub async fn restore_lazy(
         &self,
         build: &Build,
@@ -751,9 +663,6 @@ impl Node {
             .map_err(ResumeError::into_inner)
     }
 
-    /// Resumes a VM that `pause` saved to `dir`. On success `dir` is gone.
-    /// Like `restore`, the guest needs a new identity afterwards. `volumes`
-    /// must be the ones it had, which stay mounted.
     pub async fn resume(
         &self,
         dir: &Path,
@@ -791,7 +700,6 @@ impl Node {
         volume::check(volumes).map_err(ResumeError::Before)?;
         match build.backend {
             Backend::Firecracker => self.load_vm(build, id, index, mode, from, volumes).await,
-            // gVisor never changes the checkpoint files: no copy is needed.
             Backend::Gvisor => self.load_container(build, id, index, mode, volumes).await,
         }
     }
@@ -870,7 +778,6 @@ impl Node {
     ) -> Result<Restored, ResumeError> {
         let begin = Instant::now();
         let own_disk = matches!(from, LoadFrom::Paused);
-        // Huge pages need the pager, so a memory file is served by it too.
         let huge = self
             .host
             .huge_pages
@@ -879,7 +786,6 @@ impl Node {
         let from = match from {
             LoadFrom::Build | LoadFrom::Paused if huge.is_some() => {
                 let file = LocalFile::open(&build.file("vm.mem")).map_err(ResumeError::Before)?;
-                // The guest would wait for each 2 MiB page it first touches.
                 LoadFrom::Pages(Arc::new(file.copy_ahead()))
             }
             other => other,
@@ -951,8 +857,6 @@ impl Node {
                 json!({
                     "snapshot_path": "/vm.state",
                     "mem_backend": backend,
-                    // So a pause can write only the pages written since.
-                    // Huge pages never come from a file.
                     "track_dirty_pages": from_file,
                     "huge_pages": huge_pages,
                     "resume_vm": !pin_first,
@@ -975,7 +879,6 @@ impl Node {
         }
         let load = ms(started.elapsed());
         let channel = async {
-            // A paused VM's snapshot already points at its volumes.
             if !own_disk {
                 volume::swap_in(&vm, volumes).await?;
             }
@@ -1007,11 +910,6 @@ impl Node {
         })
     }
 
-    /// Pauses a sandbox from `restore` or `resume` and saves its memory and
-    /// disks to `dir`, which must not exist. Returns the milliseconds the
-    /// snapshot took. On success, stop the sandbox, then call
-    /// `finish_paused` in the background; on error it runs on, unless the
-    /// error is `Frozen`.
     pub async fn pause(&self, vm: &Vm, dir: &Path) -> Result<f64> {
         match vm {
             Vm::Firecracker(vm) => pause_vm(vm, dir).await,
@@ -1019,11 +917,6 @@ impl Node {
         }
     }
 
-    /// Saves a running sandbox to `dir`, which must not exist, as a build
-    /// that `restore` can start copies from. The sandbox runs on, but the
-    /// save closes its guest connections: use the returned channel. Returns
-    /// it and the milliseconds the sandbox was stopped for. On a `Frozen`
-    /// error, stop it.
     pub async fn save_running(&self, vm: &Vm, dir: &Path) -> Result<(f64, Channel)> {
         create_paused_dir(dir)?;
         let saved = match vm {
@@ -1057,11 +950,9 @@ async fn snapshot_container(container: &Container, dir: &Path) -> Result<f64> {
 }
 
 async fn snapshot_vm(vm: &firecracker::Vm, dir: &Path) -> Result<f64> {
-    // The snapshot resets the dirty pages, so later pauses save all memory.
     vm.take_dirty_tracked();
     let started = Instant::now();
     vm.patch("/vm", json!({ "state": "Paused" })).await?;
-    // Back only once the memory file is on disk: see `lift_memory_max`.
     let lift = vm.lift_memory_max();
     let root = vm.root();
     let saved = async {
@@ -1077,7 +968,6 @@ async fn snapshot_vm(vm: &firecracker::Vm, dir: &Path) -> Result<f64> {
         .await?;
         keep(&root.join("snap.state"), &dir.join("vm.state"))?;
         keep(&root.join("snap.mem"), &dir.join("vm.mem"))?;
-        // Open now: a fork removes `dir` before the flush.
         let files = [
             std::fs::File::open(dir.join("vm.state"))?,
             std::fs::File::open(dir.join("vm.mem"))?,
@@ -1088,7 +978,6 @@ async fn snapshot_vm(vm: &firecracker::Vm, dir: &Path) -> Result<f64> {
                 link_from_jail(&src, &dir.join(name))?;
             }
         }
-        // While paused, so the disk matches the memory.
         let (src, dest) = (root.join("upper.ext4"), dir.join("upper.ext4"));
         sh(
             "cp",
@@ -1127,7 +1016,6 @@ async fn snapshot_vm(vm: &firecracker::Vm, dir: &Path) -> Result<f64> {
     Ok(stopped_ms)
 }
 
-/// Saves a template's snapshot files into its build directory.
 async fn save_template(vm: &Vm, build: &Build) -> Result<f64> {
     match vm {
         Vm::Firecracker(vm) => {
@@ -1164,7 +1052,6 @@ async fn save_template(vm: &Vm, build: &Build) -> Result<f64> {
     }
 }
 
-/// Creates the paused sandbox directory `dir`.
 fn create_paused_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir.parent().context("paused dir has no parent")?)?;
     std::fs::DirBuilder::new()
@@ -1173,7 +1060,6 @@ fn create_paused_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("create {}", dir.display()))
 }
 
-/// Checkpointing stops the container, unless it fails early.
 async fn pause_container(container: &Container, dir: &Path) -> Result<f64> {
     let started = Instant::now();
     create_paused_dir(dir)?;
@@ -1207,21 +1093,14 @@ async fn pause_vm(vm: &firecracker::Vm, dir: &Path) -> Result<f64> {
     let diff = vm.take_dirty_tracked() && vm.root().join("vm.mem").exists();
     let started = Instant::now();
     vm.patch("/vm", json!({ "state": "Paused" })).await?;
-    // See `lift_memory_max`. The vCPUs are stopped, so the guest cannot
-    // use the room. The VM stops after a pause, so the limit only comes
-    // back on an error.
     let lift = vm.lift_memory_max();
     let saved = async {
-        // Not vm.state and vm.mem: in the jail those are links to the
-        // files the VM was restored from.
         vm.put(
             "/snapshot/create",
             json!({
                 "snapshot_type": if diff { "Diff" } else { "Full" },
                 "snapshot_path": "/paused.state",
                 "mem_file_path": "/paused.mem",
-                // Writing the memory to disk takes seconds; flush_later
-                // does it after the pause returns.
                 "sync_snapshot_files": false,
             }),
         )
@@ -1244,7 +1123,6 @@ async fn pause_vm(vm: &firecracker::Vm, dir: &Path) -> Result<f64> {
                     link_from_jail(&src, &dir.join(name))?;
                 }
             }
-            // Last: once the disk has moved, the pause is done.
             keep(&root.join("upper.ext4"), &dir.join("upper.ext4"))
         })();
         if moved.is_err() {
@@ -1266,7 +1144,6 @@ async fn pause_vm(vm: &firecracker::Vm, dir: &Path) -> Result<f64> {
     if let Ok(lift) = lift {
         lift.keep();
     }
-    // `finish_paused` flushes the memory of a diff.
     flush_later(
         dir.to_owned(),
         if diff {
@@ -1278,16 +1155,12 @@ async fn pause_vm(vm: &firecracker::Vm, dir: &Path) -> Result<f64> {
     saved
 }
 
-/// Writes a paused sandbox's memory and state to disk in the background.
-/// Until then they live in the page cache: a resume reads them from there,
-/// and only a host power loss in those seconds would lose them.
 fn flush_later(dir: PathBuf, names: &'static [&'static str]) {
     tokio::task::spawn_blocking(move || {
         for name in names {
             let path = dir.join(name);
             let synced = std::fs::File::open(&path).and_then(|file| file.sync_all());
             match synced {
-                // Already resumed.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
                 Err(error) => eprintln!("warning: flush {}: {error}", path.display()),
                 Ok(()) => {}
@@ -1301,8 +1174,6 @@ fn flush_later(dir: PathBuf, names: &'static [&'static str]) {
     });
 }
 
-/// A failed `pause` could not resume the sandbox: it stays frozen, or has
-/// stopped, so stop it.
 #[derive(Debug)]
 pub struct Frozen;
 
@@ -1314,12 +1185,9 @@ impl std::fmt::Display for Frozen {
 
 impl std::error::Error for Frozen {}
 
-/// Why `resume` failed.
 #[derive(Debug)]
 pub enum ResumeError {
-    /// The VM did not run: the paused files are unchanged.
     Before(anyhow::Error),
-    /// The VM ran, so its disk may no longer match the saved memory.
     After(anyhow::Error),
 }
 
@@ -1339,8 +1207,6 @@ impl std::fmt::Display for ResumeError {
     }
 }
 
-/// Runs one build step and copies its output to the log. Fails unless it
-/// exits with 0.
 async fn run_step(
     channel: &Channel,
     cmd: &str,
@@ -1384,14 +1250,11 @@ async fn run_step(
     }
 }
 
-/// A shell command that adds `pem` to the guest's trusted certificates.
 fn trust_ca(pem: &str) -> Result<String> {
     const END: &str = "SPAWNBOX_CA_END";
     if !pem.starts_with("-----BEGIN CERTIFICATE-----") || pem.contains(END) || pem.contains('\'') {
         bail!("not a PEM certificate");
     }
-    // Images without `update-ca-certificates` get the CA added to the
-    // bundle their distribution reads.
     Ok(format!(
         "mkdir -p /usr/local/share/ca-certificates && cat > {CA_PATH} <<'{END}'\n{}\n{END}\n\
          if command -v update-ca-certificates >/dev/null 2>&1; then update-ca-certificates >/dev/null; \
@@ -1406,17 +1269,12 @@ fn note(log: Log<'_>, line: &str) {
     let _ = writeln!(log, "{line}");
 }
 
-/// Moves a file out of a jail, owned by root and readable by every VM.
 fn keep(src: &Path, dest: &Path) -> Result<()> {
     std::fs::rename(src, dest)
         .with_context(|| format!("move {} to {}", src.display(), dest.display()))?;
     own(dest)
 }
 
-/// Makes `path`, just taken from a jail into a directory only root can
-/// change, owned by root and readable by every VM. The jailed VMM may have
-/// left a symlink, a hard link or a FIFO there instead of its file: these
-/// are removed and refused, never followed.
 fn own(path: &Path) -> Result<()> {
     let owned = (|| {
         let file = std::fs::OpenOptions::new()
@@ -1437,9 +1295,6 @@ fn own(path: &Path) -> Result<()> {
     owned.with_context(|| format!("take {} from the jail", path.display()))
 }
 
-/// Hard-links `src`, a file in a jail, to `dest`. Fails, leaving no `dest`,
-/// if `src` is not a regular file: `link` does not follow a symlink, so a
-/// planted one would arrive as a symlink.
 fn link_from_jail(src: &Path, dest: &Path) -> Result<()> {
     std::fs::hard_link(src, dest)
         .with_context(|| format!("link {} to {}", src.display(), dest.display()))?;
@@ -1451,12 +1306,7 @@ fn link_from_jail(src: &Path, dest: &Path) -> Result<()> {
 }
 
 impl Node {
-    /// Removes what a failed `restore` left for `id`, so that `index` can be
-    /// used again. Drop the `Vm`, if any, first.
-    /// Kills every process of sandbox `id`, whatever runs it. True once
-    /// none is left.
     pub async fn kill(&self, id: &str) -> bool {
-        // First, as removing a container can take a while.
         let gone = self.host.kill_cgroup(id).await;
         if let Some(runsc) = &self.runsc {
             runsc.remove(id).await;
@@ -1473,7 +1323,6 @@ impl Node {
     }
 }
 
-/// Fresh clock, entropy and hostname for a restored VM.
 pub fn new_identity(name: &str) -> Result<ApplyRequest> {
     let mut entropy = vec![0; 64];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut entropy)?;
@@ -1486,7 +1335,6 @@ pub fn new_identity(name: &str) -> Result<ApplyRequest> {
     })
 }
 
-/// A new empty ext4 disk of `gib` GiB at `path`.
 async fn new_disk(path: &Path, gib: u32, label: &str) -> Result<()> {
     let disk = path.to_string_lossy();
     sh("truncate", &["-s", &format!("{gib}G"), &disk]).await?;
@@ -1494,11 +1342,8 @@ async fn new_disk(path: &Path, gib: u32, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checks an unpacked image's disk and shrinks it to what it holds, as it
-/// is only read from.
 async fn shrink(disk: &Path) -> Result<()> {
     let path = disk.to_string_lossy();
-    // 1 means errors were fixed, such as a journal the stopped VM left.
     let checked = tokio::process::Command::new("e2fsck")
         .args(["-fy", &path])
         .stdout(std::process::Stdio::null())
@@ -1523,8 +1368,6 @@ async fn shrink(disk: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether two paths are both there and different files: not hard links
-/// to one file.
 pub fn distinct_files(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (std::fs::metadata(a), std::fs::metadata(b)) {
@@ -1533,7 +1376,6 @@ pub fn distinct_files(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Hard-links when on the same filesystem, otherwise copies.
 fn link_or_copy(src: &Path, dest: &Path) -> Result<()> {
     let src = absolute(src)?;
     if std::fs::hard_link(&src, dest).is_err() {
@@ -1591,7 +1433,6 @@ mod tests {
         assert!(keep(&dir.join("jail/paused.mem"), &dest).is_err());
         assert_eq!(mode(&secret), 0o600);
 
-        // Only root may give a file to root.
         if std::fs::metadata(&secret).unwrap().uid() == 0 {
             std::fs::write(dir.join("jail/ok"), "y").unwrap();
             keep(&dir.join("jail/ok"), &dest).unwrap();

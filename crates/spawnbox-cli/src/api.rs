@@ -1,5 +1,3 @@
-//! The HTTP client: base URL, API key, step header and error bodies.
-
 use std::fmt;
 
 use anyhow::{Context, Result};
@@ -16,7 +14,6 @@ pub struct Api {
     step: Option<String>,
 }
 
-/// An error body from the server: `{"error": {"code", "message", "request_id"}}`.
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -69,7 +66,6 @@ impl ApiError {
     }
 }
 
-/// Encodes one path segment, such as a template or secret name.
 pub fn seg(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -113,7 +109,6 @@ impl Api {
         self.step.as_deref()
     }
 
-    /// A request to `/v1{path}` with the key and step headers.
     pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let mut builder = self
             .http
@@ -125,7 +120,6 @@ impl Api {
         builder
     }
 
-    /// Sends and turns a non-2xx response into an [`ApiError`].
     pub async fn send(&self, builder: RequestBuilder) -> Result<Response> {
         let response = builder
             .send()
@@ -160,8 +154,6 @@ impl Api {
         self.json(self.request(Method::DELETE, path)).await
     }
 
-    /// Calls `each` for every event of an SSE response, until it returns
-    /// `Some` or the stream ends.
     pub async fn events<T>(
         &self,
         builder: RequestBuilder,

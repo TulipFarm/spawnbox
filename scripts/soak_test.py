@@ -9,7 +9,6 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import soak  # noqa: E402
 
-
 class Clock:
     """Time that moves only when the script sleeps."""
 
@@ -22,7 +21,6 @@ class Clock:
     def sleep(self, seconds):
         self.now += seconds
 
-
 def make(argv=()):
     clock = Clock()
     soak.time.time, soak.time.sleep = clock.time, clock.sleep
@@ -30,7 +28,6 @@ def make(argv=()):
     s.log = lambda msg: None
     s.clock = clock
     return s
-
 
 class Fleet:
     """A fake API and hosts: where each sandbox runs, and where its next
@@ -72,7 +69,6 @@ class Fleet:
             return 200, {"stdout": "ok\n", "exit_code": 0}
         return 200, {"id": sid, "state": self.state[sid], "generation": 1}
 
-
 class Markers(unittest.TestCase):
     def test_markers_go_to_the_default_users_home(self):
         s = make()
@@ -92,11 +88,9 @@ class Markers(unittest.TestCase):
         with self.assertRaises(soak.SetupError):
             s.create(True, volume=False)
 
-
 class Placement(unittest.TestCase):
     def test_cold_starts_until_the_sandbox_lands_on_the_worker(self):
         s = make()
-        # The first lands at its third cold start, the second at its first.
         fleet = Fleet(s, ["primary", "primary", "nod_a", "nod_a"])
         ids = s.place(2, "nod_a", volume=False)
         self.assertEqual(len(ids), 2)
@@ -110,7 +104,6 @@ class Placement(unittest.TestCase):
             s.place(1, "nod_a", volume=False)
         self.assertEqual(fleet.deleted, ["sbx_000000000000"])
         self.assertEqual(s.summary["violations"], [])
-
 
 class Retries(unittest.TestCase):
     NO_ROOM = (503, {"error": {"code": "no_capacity", "retryable": True,
@@ -139,7 +132,6 @@ class Retries(unittest.TestCase):
         self.assertTrue(s.verify(sid, "wake"))
         self.assertEqual(s.summary["violations"], [])
         self.assertEqual(s.summary["errors"]["retried_no_capacity"], 4)
-        # 2 + 4 + 8 + 16 seconds of backoff.
         self.assertEqual(s.clock.now - start, 30)
 
     def test_a_wake_that_has_no_room_for_too_long_is_lost(self):
@@ -157,7 +149,6 @@ class Retries(unittest.TestCase):
         self.assertEqual([v["kind"] for v in s.summary["violations"]], ["lost"])
         self.assertEqual(s.clock.now, start)
         self.assertNotIn("retried_not_found", s.summary["errors"])
-
 
 if __name__ == "__main__":
     unittest.main()

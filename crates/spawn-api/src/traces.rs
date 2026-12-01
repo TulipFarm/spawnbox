@@ -1,9 +1,3 @@
-//! OTLP traces: each create and exec is one trace, with a span per step.
-//!
-//! A call's span is a child of the caller's `traceparent`, if it sent one.
-//! Events of the call carry the call's span, so logs and traces join up.
-//! With no `--otlp-endpoint`, nothing here does anything.
-
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime};
 
@@ -21,8 +15,6 @@ use crate::events::{Origin, Trace};
 
 static TRACER: OnceLock<(SdkTracerProvider, SdkTracer)> = OnceLock::new();
 
-/// Sends traces to `endpoint` (the collector's base URL; `/v1/traces` is
-/// added). Headers come from `OTEL_EXPORTER_OTLP_HEADERS`.
 pub fn init(endpoint: &str) -> Result<()> {
     let url = format!("{}/v1/traces", endpoint.trim_end_matches('/'));
     let exporter = opentelemetry_otlp::SpanExporter::builder()
@@ -44,7 +36,6 @@ fn install(provider: SdkTracerProvider) {
     let _ = TRACER.set((provider, tracer));
 }
 
-/// Sends what is queued and stops. Blocks.
 pub fn shutdown() {
     if let Some((provider, _)) = TRACER.get()
         && let Err(err) = provider.shutdown()
@@ -53,13 +44,10 @@ pub fn shutdown() {
     }
 }
 
-/// One call's span. Ends when dropped.
 pub struct Traced {
     span: Option<(Context, Instant, SystemTime)>,
 }
 
-/// Starts the span of a call and makes `origin` point at it, so the call's
-/// events name this span.
 pub fn start(name: &'static str, origin: &mut Origin, attrs: Vec<KeyValue>) -> Traced {
     let Some((_, tracer)) = TRACER.get() else {
         return Traced { span: None };
@@ -102,7 +90,6 @@ fn remote_parent(trace: &Trace) -> Option<Context> {
 }
 
 impl Traced {
-    /// Records a finished step as a child span.
     pub fn step(&self, name: &'static str, from: Instant, to: Instant) {
         self.step_with(name, from, to, Vec::new());
     }
@@ -136,7 +123,6 @@ impl Traced {
         }
     }
 
-    /// A `traceparent` header for a call this span makes to another host.
     pub fn traceparent(&self) -> Option<String> {
         let (context, ..) = self.span.as_ref()?;
         let span = context.span();

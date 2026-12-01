@@ -1,7 +1,3 @@
-//! Services: programs the guest keeps running. The host sends their specs
-//! when a VM starts fresh, turns the guest's changes into events and
-//! forwards calls for their state and logs.
-
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -23,17 +19,12 @@ use crate::metrics;
 use crate::model::{ApiError, Code, Restart, Service};
 use crate::ports::{self, Access};
 
-/// How long a preview request waits for its service to be healthy.
 pub const HEALTHY_WAIT: Duration = Duration::from_secs(30);
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A watch with nothing to read for this long is opened again, so it sees
-/// when its sandbox is gone.
 const WATCH_IDLE: Duration = Duration::from_secs(60);
 
-/// What the guest runs for `services`: each gets the sandbox's env with
-/// its own on top.
 fn specs(env: &BTreeMap<String, String>, services: &[Service]) -> Vec<ServiceSpec> {
     services
         .iter()
@@ -64,8 +55,6 @@ fn specs(env: &BTreeMap<String, String>, services: &[Service]) -> Vec<ServiceSpe
         .collect()
 }
 
-/// Starts `services` in a VM that has just started. Returns the guest's
-/// last service event before them.
 pub(super) async fn start(
     channel: &Channel,
     env: &BTreeMap<String, String>,
@@ -83,7 +72,6 @@ pub(super) async fn start(
     Ok(started.into_inner().seq)
 }
 
-/// Whether a start failed because the guest has no services.
 pub(super) fn unsupported(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<tonic::Status>()
@@ -97,8 +85,6 @@ pub(super) fn unsupported_error() -> ApiError {
     )
 }
 
-/// Refuses service env that would replace the CA variables or a secret's
-/// variable.
 pub(super) fn check_env(
     services: &[Service],
     placeholders: &BTreeMap<String, String>,
@@ -122,7 +108,6 @@ pub(super) fn check_env(
     Ok(())
 }
 
-/// The ports `services` publish.
 pub(super) fn ports(services: &[Service]) -> Result<BTreeMap<u16, Published>, ApiError> {
     let mut published = BTreeMap::new();
     for (port, access) in services.iter().filter_map(Service::published) {
@@ -153,7 +138,6 @@ fn exit_json(exit: Option<&ServiceExit>) -> Value {
     }
 }
 
-/// A service's state as the API shows it.
 pub fn status_json(status: &ServiceStatus) -> Value {
     json!({
         "name": status.name,
@@ -167,9 +151,6 @@ pub fn status_json(status: &ServiceStatus) -> Value {
 }
 
 impl Sandboxes {
-    /// Turns the guest's service changes in sandbox `id` into events while
-    /// its VM of `generation` lives. Starts after event `after`, or with
-    /// new events for `None`.
     pub(super) fn watch_services(&self, id: &str, generation: i64, after: Option<u64>) {
         let (this, id) = (self.clone(), id.to_owned());
         tokio::spawn(async move {
@@ -199,7 +180,6 @@ impl Sandboxes {
         });
     }
 
-    /// Records events from one watch until it ends or is idle.
     async fn follow_services(
         &self,
         id: &str,
@@ -261,7 +241,6 @@ impl Sandboxes {
         ApiError::new(Code::NotFound, format!("service {name:?} not found"))
     }
 
-    /// The state of each service. Wakes the sandbox like any call.
     pub async fn services(&self, id: &str, origin: &Origin) -> Result<Vec<Value>, ApiError> {
         let opened = self.open(id, origin).await?;
         let any = self
@@ -303,8 +282,6 @@ impl Sandboxes {
         Ok(())
     }
 
-    /// A service's recent output, then new output with `follow`. The
-    /// sandbox counts as busy while the stream is held.
     pub async fn service_logs(
         &self,
         id: &str,
@@ -326,7 +303,6 @@ impl Sandboxes {
         Ok((stream.into_inner(), busy))
     }
 
-    /// The service of sandbox `id` that listens on `port`, if any.
     pub fn service_on_port(&self, id: &str, port: u16) -> Option<String> {
         let inner = self.inner();
         let record = inner.records.get(id)?;
@@ -337,14 +313,10 @@ impl Sandboxes {
             .map(|s| s.name.clone())
     }
 
-    /// Waits until service `name` is healthy, for up to `HEALTHY_WAIT`.
-    /// Returns whether it is. A guest that cannot tell counts as healthy,
-    /// and the request goes on.
     pub async fn wait_healthy(&self, channel: &Channel, name: &str) -> bool {
         self.wait_healthy_for(channel, name, HEALTHY_WAIT).await
     }
 
-    /// As `wait_healthy`, for up to `wait`. A zero `wait` asks once.
     pub async fn wait_healthy_for(&self, channel: &Channel, name: &str, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut client = ServicesClient::new(channel.clone());

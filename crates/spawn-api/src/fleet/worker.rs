@@ -1,8 +1,3 @@
-//! The worker's side of the fleet: joins once, then sends heartbeats,
-//! events and usage to the primary, copies its config, and serves the
-//! primary's forwarded calls on the node listener. Edges may send API and
-//! preview calls there too.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -42,40 +37,30 @@ const NODE_FILE: &str = "id";
 const EVENTS_EVERY: Duration = Duration::from_secs(1);
 const USAGE_EVERY: Duration = Duration::from_secs(60);
 const EVENT_BATCH: usize = 500;
-/// Longest wait for the primary to answer a heartbeat.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Worker {
     pub node: String,
     primary: super::Primaries,
-    /// Our URL, sent with each heartbeat.
     advertise: String,
     identity: Identity,
     tls: Arc<ClientConfig>,
-    /// Changes every start, so the primary knows our sequence restarted.
     boot: String,
     seq: AtomicI64,
-    /// The config version copied last.
     version: AtomicU64,
-    /// The newest of our events the primary has; -1 until it says.
     events_after: AtomicI64,
     syncing: tokio::sync::Mutex<()>,
-    /// Edges that may call the node listener, from the last config copy.
     edges: RwLock<HashSet<String>>,
-    /// Stop persistent sandboxes after `fence_after` without the primary.
     self_fence: bool,
     fence_after: Duration,
-    /// When the last heartbeat that the primary answered was sent.
     reached: std::sync::Mutex<Instant>,
 }
 
-/// Where a worker keeps its fleet identity.
 fn dir(data: &Path) -> PathBuf {
     data.join("fleet").join("worker")
 }
 
 impl Worker {
-    /// Loads this worker's identity, or joins the fleet with `token`.
     pub async fn start(
         data: &Path,
         primary: &str,
@@ -132,7 +117,6 @@ impl Worker {
         }))
     }
 
-    /// How long since the primary last answered.
     pub fn unreached_for(&self) -> Duration {
         self.reached
             .lock()
@@ -140,14 +124,10 @@ impl Worker {
             .elapsed()
     }
 
-    /// TLS for the node listener: callers need a fleet certificate. The
-    /// router checks whose.
     pub fn server_config(&self) -> Result<Arc<rustls::ServerConfig>> {
         self.identity.server_config_any()
     }
 
-    /// Whether the call comes from an edge of this fleet: it names itself
-    /// in its header, matching its certificate.
     fn is_edge(&self, peer: &Peer, headers: &axum::http::HeaderMap) -> bool {
         headers
             .get(NODE_HEADER)
@@ -162,7 +142,6 @@ impl Worker {
             })
     }
 
-    /// The primary's egress CA, which every host uses.
     pub async fn egress_ca(&self) -> Result<EgressCa> {
         self.call("/fleet/v1/egress-ca", &json!({}))
             .await
@@ -180,7 +159,6 @@ impl Worker {
     }
 }
 
-/// Joins the fleet as a `kind` node and saves the identity in `dir`.
 pub(super) async fn join(
     dir: &Path,
     primary: &super::Primaries,
@@ -203,14 +181,12 @@ pub(super) async fn join(
         .map_err(Failure::error)
         .context("join the fleet")?;
     std::fs::create_dir_all(dir)?;
-    // The ID first: the identity counts as saved once its certificate is.
     std::fs::write(dir.join(NODE_FILE), format!("{}\n", reply.node))?;
     Identity::save(dir, &reply.cert_pem, &key_pem, &reply.ca_pem)?;
     eprintln!("joined the fleet as node {}", reply.node);
     Ok(())
 }
 
-/// Copies tenants, keys, templates and our secrets from the primary.
 pub async fn sync(app: &App, w: &Worker) -> Result<u64> {
     let _syncing = w.syncing.lock().await;
     let held = app.secrets.keys().map_err(|e| anyhow::anyhow!(e.message))?;
@@ -228,7 +204,6 @@ pub async fn sync(app: &App, w: &Worker) -> Result<u64> {
         .collect::<Result<Vec<_>>>()?;
     app.db.replace_tenants_and_keys(&config.tenants, &keys)?;
     let mut templates = config.templates;
-    // Builds are queued in this order, so the most used come first.
     templates.sort_by_key(|t| std::cmp::Reverse(t.uses));
     let mut keep = HashSet::new();
     for template in &templates {
@@ -251,7 +226,6 @@ pub async fn sync(app: &App, w: &Worker) -> Result<u64> {
     Ok(config.version)
 }
 
-/// Logs a failing loop once per change, not on every try.
 pub(super) struct Quiet(pub(super) Option<String>);
 
 impl Quiet {
@@ -298,13 +272,11 @@ async fn heartbeat(app: &App, w: &Worker) -> Result<()> {
         let mut reached = w.reached.lock().unwrap_or_else(|e| e.into_inner());
         *reached = (*reached).max(sent);
     }
-    // Copies the primary no longer wants go before this host runs any.
     for id in &reply.stale {
         if let Err(error) = app.sandboxes.drop_stale(id).await {
             eprintln!("fleet: drop stale copy of {id}: {}", error.message);
         }
     }
-    // An answer to a call sent before the fence time does not undo it.
     if sent.elapsed() < w.fence_after {
         app.sandboxes.set_fenced(false);
     }
@@ -350,12 +322,10 @@ async fn send_usage(app: &App, w: &Worker) -> Result<()> {
     Ok(())
 }
 
-/// Well under the fence time, so a slow answer cannot hold off a fence.
 fn heartbeat_timeout(fence_after: Duration) -> Duration {
     HEARTBEAT_TIMEOUT.min(fence_after / 2)
 }
 
-/// Starts the loops that report to the primary.
 pub fn spawn(app: AppState, w: Arc<Worker>) -> Vec<tokio::task::JoinHandle<()>> {
     let beat = {
         let (app, w) = (Arc::clone(&app), Arc::clone(&w));
@@ -421,7 +391,6 @@ fn forbidden() -> Response {
     .into_response()
 }
 
-/// Fleet routes take only the primary.
 async fn only_primary(req: Request, next: Next) -> Response {
     if peer_of(&req).is(pki::PRIMARY) {
         next.run(req).await
@@ -430,8 +399,6 @@ async fn only_primary(req: Request, next: Next) -> Response {
     }
 }
 
-/// The node listener: the primary's fleet calls, and API and preview calls
-/// from the primary or an edge.
 pub fn router(app: AppState) -> Router {
     let api = crate::server::router(Arc::clone(&app));
     let preview = crate::preview::router(Arc::clone(&app));
@@ -504,8 +471,6 @@ async fn sync_now(State(app): State<AppState>) -> Response {
     }
 }
 
-/// Starts a cold persistent sandbox here at the generation the primary
-/// claimed for it. Its env is sealed with this host's key.
 async fn cold_start_here(
     State(app): State<AppState>,
     body: Bytes,
@@ -521,8 +486,6 @@ async fn cold_start_here(
     if !ids::is_valid_id("sbx", &id) || start.sandbox != id || !sandbox.persistent {
         return Err(ApiError::invalid("not a persistent sandbox"));
     }
-    // Template builds are made on each host: use the one made from the
-    // same spec here. Without one, the start builds the spec again.
     let wanted = super::build_hash(&start.spec);
     let build = app
         .templates
@@ -537,7 +500,6 @@ async fn cold_start_here(
                 .is_some_and(|b| super::build_hash(&b.spec) == wanted)
         })
         .unwrap_or_else(|| start.build.clone());
-    // An older copy here must not run beside the new one.
     app.sandboxes.drop_stale(&id).await?;
     start.build.clone_from(&build);
     start.env = app

@@ -1,12 +1,3 @@
-//! Serves a restored VM's memory through userfaultfd, so the VM can run
-//! before its memory file is complete.
-//!
-//! During `PUT /snapshot/load` with the `Uffd` backend, Firecracker
-//! connects to `uffd.sock` in its jail and sends its guest memory regions
-//! as JSON, with the userfaultfd. Then each first touch of a page waits
-//! until the handler copies data in. The handler copies the whole part
-//! that holds the page, so nearby touches do not fault again.
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -26,36 +17,23 @@ use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 use nix::unistd::Pid;
 use tokio::sync::oneshot;
 
-/// How long a fault may wait for its part before the VM is stopped.
 pub const PART_WAIT: Duration = Duration::from_secs(30);
 const PAGE: u64 = 4096;
-/// A hugetlbfs page, when Firecracker backs guest memory with them.
 const HUGE_PAGE: u64 = 2 * 1024 * 1024;
-/// How long Firecracker has to connect after the pager starts.
 const CONNECT_WAIT: Duration = Duration::from_secs(30);
-/// How long a fault waits for the guest's memory to stop changing.
 const SETTLE_WAIT: Duration = Duration::from_secs(5);
 const EVENT_PAGEFAULT: u8 = 0x12;
 const EVENT_REMOVE: u8 = 0x15;
 const MSG_BYTES: usize = 32;
 
-/// Where a VM's memory comes from.
 pub trait PageSource: Send + Sync + 'static {
-    /// The size of a part. A multiple of the page size.
     fn part_bytes(&self) -> u64;
-    /// Waits up to `timeout` for part `i`, then reads it into `buf`, which
-    /// is as long as the part. False if the part is only zeros; `buf` is
-    /// not changed then.
     fn read(&self, i: u32, buf: &mut [u8], timeout: Duration) -> Result<bool>;
-    /// Whether the pager should copy parts in before the guest touches
-    /// them, while it has no faults to serve. Every part must then be
-    /// readable without waiting.
     fn copy_ahead(&self) -> bool {
         false
     }
 }
 
-/// A complete memory file.
 pub struct LocalFile(File, bool);
 
 impl LocalFile {
@@ -66,7 +44,6 @@ impl LocalFile {
         ))
     }
 
-    /// Lets the pager copy all of it in, not only what the guest touches.
     #[must_use]
     pub fn copy_ahead(self) -> Self {
         Self(self.0, true)
@@ -89,8 +66,6 @@ impl PageSource for LocalFile {
     }
 }
 
-/// Serves one VM's page faults on its own thread. The thread ends when the
-/// pager is dropped, or when Firecracker goes away.
 pub struct Pager {
     stop: Arc<AtomicBool>,
     touched: Arc<Mutex<Vec<u32>>>,
@@ -98,9 +73,6 @@ pub struct Pager {
 }
 
 impl Pager {
-    /// Listens on `path` for Firecracker, which runs as `uid` with process
-    /// ID `pid`. If a part cannot be served, the pager kills `pid` and
-    /// reports why on `take_lost`.
     pub fn start(path: &Path, uid: u32, pid: u32, source: Arc<dyn PageSource>) -> Result<Self> {
         let listener =
             UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
@@ -130,7 +102,6 @@ impl Pager {
         })
     }
 
-    /// The parts served for faults, in the order of the faults.
     pub fn touched(&self) -> Vec<u32> {
         self.touched
             .lock()
@@ -138,7 +109,6 @@ impl Pager {
             .clone()
     }
 
-    /// Gets a message if the pager had to stop the VM. Once only.
     pub fn take_lost(&mut self) -> Option<oneshot::Receiver<String>> {
         self.lost.take()
     }
@@ -146,8 +116,6 @@ impl Pager {
 
 impl Drop for Pager {
     fn drop(&mut self) {
-        // The thread sees it within a poll interval, or after a wait for
-        // a part ends.
         self.stop.store(true, Ordering::SeqCst);
     }
 }
@@ -158,23 +126,15 @@ struct Region {
     offset: u64,
 }
 
-/// The userfaultfd, and what `fill` needs to know about the guest's
-/// memory.
 struct Mem {
     uffd: File,
     fd: RawFd,
-    /// Events read but not handled yet.
     queue: RefCell<VecDeque<[u8; MSG_BYTES]>>,
-    /// `PAGE` or `HUGE_PAGE`; the same for every region.
     page: u64,
-    /// One page of zeros, for huge pages: the kernel has no zero page for
-    /// them.
     zeros: Vec<u8>,
 }
 
 impl Mem {
-    /// Queues the events that are waiting, without blocking. False once
-    /// Firecracker has gone away.
     fn read_events(&self) -> Result<bool> {
         let mut events = [0u8; MSG_BYTES * 16];
         loop {
@@ -218,7 +178,6 @@ fn serve(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let (regions, page, uffd) = handshake(stream.as_raw_fd())?;
-    // Firecracker keeps its end open; so does this, until the VM is gone.
     let _stream = stream;
     let uffd = File::from(uffd);
     let size = regions.iter().map(|r| r.offset + r.size).max().unwrap_or(0);
@@ -240,10 +199,7 @@ fn serve(
     let mut done = vec![false; usize::try_from(size.div_ceil(part))?];
     let mut removed = Removed::default();
     let mut buf = vec![0; usize::try_from(part)?];
-    // The next part to copy in before the guest touches it.
     let mut ahead = source.copy_ahead().then_some(0usize);
-    // Copies part `i` into guest memory. Unless `wait`, gives up with
-    // `false` when it would wait for the part or for memory to settle.
     let mut copy = |i: usize, wait: bool| -> Result<bool> {
         let index = u32::try_from(i)?;
         let timeout = if wait { PART_WAIT } else { Duration::ZERO };
@@ -271,7 +227,6 @@ fn serve(
         }
         Ok(true)
     };
-    // Set while copying ahead waits for memory to settle.
     let mut backoff = false;
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -279,7 +234,6 @@ fn serve(
         }
         if mem.queue.borrow().is_empty() {
             let mut fds = [PollFd::new(mem.uffd.as_fd(), PollFlags::POLLIN)];
-            // While parts are left to copy ahead, only check for events.
             let wait = match (ahead, backoff) {
                 (Some(_), false) => 0u16,
                 (Some(_), true) => 1,
@@ -297,11 +251,9 @@ fn serve(
         if mem.queue.borrow().is_empty()
             && let Some(i) = ahead
         {
-            // Parts the guest gave back stay empty until it touches them.
             if !done[i] && !removed.overlaps(&regions, u64::try_from(i)? * part, part) {
                 backoff = !copy(i, false)?;
                 if backoff {
-                    // Try the part again after reading what changed.
                     continue;
                 }
                 done[i] = true;
@@ -319,7 +271,6 @@ fn serve(
                 EVENT_PAGEFAULT => {
                     let page = word(16) & !(mem.page - 1);
                     if removed.contains(page) {
-                        // The guest gave the page back; it reads as zeros.
                         fill(&mem, page, mem.page, None, true)?;
                         continue;
                     }
@@ -330,7 +281,6 @@ fn serve(
                         .with_context(|| format!("fault at {page:#x} is outside guest memory"))?;
                     let i = usize::try_from(offset / part)?;
                     if done[i] {
-                        // Faulted again before the copy woke it.
                         wake(mem.fd, page, mem.page)?;
                         continue;
                     }
@@ -342,15 +292,12 @@ fn serve(
                         .push(u32::try_from(i)?);
                 }
                 EVENT_REMOVE => removed.add(word(8), word(16)),
-                // Firecracker uses no other events.
                 _ => {}
             }
         }
     }
 }
 
-/// Guest memory ranges the guest gave back, merged. The balloon reports
-/// free pages all the time, so there can be many.
 #[derive(Default)]
 struct Removed(BTreeMap<u64, u64>);
 
@@ -372,8 +319,6 @@ impl Removed {
         self.0.insert(start, end);
     }
 
-    /// Whether any of the memory file's bytes `offset..offset + len`,
-    /// mapped to guest memory by `regions`, were given back.
     fn overlaps(&self, regions: &[Region], offset: u64, len: u64) -> bool {
         regions.iter().any(|r| {
             let from = offset.max(r.offset);
@@ -396,7 +341,6 @@ impl Removed {
     }
 }
 
-/// Receives the regions, their page size and the userfaultfd.
 fn handshake(socket: RawFd) -> Result<(Vec<Region>, u64, OwnedFd)> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut space = nix::cmsg_space!(RawFd);
@@ -417,8 +361,7 @@ fn handshake(socket: RawFd) -> Result<(Vec<Region>, u64, OwnedFd)> {
         }
         (msg.bytes, fds)
     };
-    // SAFETY: the kernel just gave these descriptors to this process, and
-    // nothing else owns them.
+    // SAFETY: the kernel just gave these descriptors to this process and nothing else owns them.
     let mut owned = fds
         .into_iter()
         .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
@@ -475,14 +418,9 @@ nix::ioctl_read!(uffdio_wake, 0xAA, 0x02, UffdioRange);
 nix::ioctl_readwrite!(uffdio_copy, 0xAA, 0x03, UffdioCopy);
 nix::ioctl_readwrite!(uffdio_zeropage, 0xAA, 0x04, UffdioZeropage);
 
-/// Fills `len` bytes of guest memory at `dst` with `src`, or zeros, and
-/// wakes the threads waiting there. Pages that are already there are kept.
-/// Fills guest memory and wakes the guest. Unless `wait`, returns `false`
-/// instead of waiting while the guest's memory is changing.
 fn fill(mem: &Mem, dst: u64, len: u64, src: Option<&[u8]>, wait: bool) -> Result<bool> {
     let fd = mem.fd;
     if mem.page != PAGE && src.is_none() {
-        // Huge pages are copied from zeros one at a time.
         for at in (0..len).step_by(usize::try_from(mem.page)?) {
             if !fill(mem, dst + at, mem.page, Some(&mem.zeros), wait)? {
                 return Ok(false);
@@ -493,8 +431,6 @@ fn fill(mem: &Mem, dst: u64, len: u64, src: Option<&[u8]>, wait: bool) -> Result
     if fill_once(fd, dst, len, src).is_ok() {
         return Ok(true);
     }
-    // Some pages are there already, or memory changed meanwhile: go page by
-    // page.
     let page_len = usize::try_from(mem.page)?;
     for at in (0..len).step_by(page_len) {
         let from = usize::try_from(at)?;
@@ -503,9 +439,6 @@ fn fill(mem: &Mem, dst: u64, len: u64, src: Option<&[u8]>, wait: bool) -> Result
         loop {
             match fill_once(fd, dst + at, mem.page, page) {
                 Ok(()) | Err(nix::errno::Errno::EEXIST) => break,
-                // The guest's memory is changing, for example the balloon
-                // gives pages back, and the kernel refuses copies until
-                // that event is read.
                 Err(nix::errno::Errno::EAGAIN) if !wait => {
                     mem.read_events()?;
                     return Ok(false);
@@ -523,8 +456,7 @@ fn fill(mem: &Mem, dst: u64, len: u64, src: Option<&[u8]>, wait: bool) -> Result
 }
 
 fn fill_once(fd: RawFd, dst: u64, len: u64, src: Option<&[u8]>) -> nix::Result<()> {
-    // SAFETY: the ioctls only read `src`, which is `len` bytes long, and
-    // write the structs given; the guest memory belongs to Firecracker.
+    // SAFETY: the ioctls only read `src` of `len` bytes and write the given structs; guest memory belongs to Firecracker.
     unsafe {
         match src {
             Some(src) => {
