@@ -1,17 +1,17 @@
-# spawnbox
+# spawnbox-sdk
 
 Official zero-dependency Python SDK (sync and `asyncio`) for the self-hosted [Spawnbox](https://github.com/TulipFarm/spawnbox) microVM sandbox runtime.
 
 ## Installation
 
 ```sh
-pip install spawnbox
+pip install spawnbox-sdk
 ```
 
 or with `uv`:
 
 ```sh
-uv add spawnbox
+uv add spawnbox-sdk
 ```
 
 Requires Python `>= 3.10`. Zero external runtime dependencies.
