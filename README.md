@@ -131,12 +131,12 @@ These functions operate now:
 | Area | Function |
 | --- | --- |
 | Sandboxes | Create, list, get and delete sandboxes. Set a timeout, environment variables and labels. |
-| Commands | Run commands. Get the output as JSON or as a live stream. Send stdin. |
+| Commands | Run commands. Get the output as JSON or as a live stream. Send stdin. Pass `no_new_privs: true` to enforce `PR_SET_NO_NEW_PRIVS` and block setuid/`sudo` escalation. |
 | Files | Read, write, list and delete files and directories, plus single-round-trip `tar.zst` archive upload/download (`/v1/sandboxes/{id}/files:archive`). |
 | Terminals | Open an interactive shell through a WebSocket. |
 | Browser sessions | Give a browser a short token for one sandbox. The token opens its terminal and its private preview URLs, without an API key. |
 | Git | Clone `https://` repositories. Use a secret for private repositories. |
-| Templates | Make your own sandbox image with `setup` and `warmup` commands. Start from the Debian base, which has Node.js 26 and Python 3.15, a container image such as `node:26-bookworm-slim`, or an image-based `devcontainer.json`. Ready-to-customize examples live in [`templates/examples/`](templates/examples/README.md). |
+| Templates | Make your own sandbox image with `setup` and `warmup` commands. Start from the Debian base, which has Node.js 26 and Python 3.15, a container image such as `node:26-bookworm-slim`, or an image-based `devcontainer.json`. Ready-to-customize examples live in [`templates/examples/`](templates/examples/README.md), including multi-context SSE `code-interpreter`, `browser-playwright` with CDP, and `browser-computer-use` with localhost VNC and an HTTP action API. |
 | Warm pools | Keep VMs ready with paused vCPUs, so that a create takes approximately 8 ms. The pool size follows the number of creates. |
 | More than one host | Add worker hosts to one primary host. Clients use only the primary. The primary puts each sandbox on the host that has the most free space. Drain a worker to move its sandboxes to other hosts. Add an edge that sends commands, terminals, files and previews directly to the correct host. |
 | Build store | Keep template builds in an S3-compatible object store. Get a build from the store instead of building it again. Build each template on one host only: the other hosts wait and get it from the store. Set a limit for the disk that builds use. On a Firecracker host, start a sandbox before all of its memory is on the host. |
@@ -144,11 +144,11 @@ These functions operate now:
 | Volumes | Keep files after a sandbox ends. Mount the same volume in the next sandbox. Mount one volume in many sandboxes to read only. |
 | Pause and resume | Save the memory, processes and files of a sandbox to disk. Resume in approximately 65 ms. An idle sandbox pauses automatically. A new request resumes it. |
 | Persistent sandboxes | Keep a sandbox until you delete it. If its VM is lost, the next request starts it again from its template, with the same ID, env, secrets, volumes and ports. One host only. |
-| Fork and snapshot | Start up to 16 copies of a running sandbox, with its memory, processes and files, in less than 1 s. Save a running sandbox as a new template. The sandbox continues to run. |
+| Fork and snapshot | Start up to 16 copies of a running sandbox, with its memory, processes, files, and any read-only volumes, in less than 1 s. Save a running sandbox as a new template. The sandbox continues to run. |
 | Preview URLs | Show a web app from a sandbox at a `public`, `token` or `private` URL. |
 | Services | Keep programs such as web servers running in a sandbox. Restart them when they stop or fail a health check. Keep their recent output. |
-| Network control | Allow all hosts, only listed hosts, or no hosts. Set a speed limit for each direction. Spawnbox records each connection and each DNS query. |
-| Secrets | Keep secrets encrypted. Add them to outbound HTTPS requests (HTTP/1.1, HTTP/2, and WebSocket `Upgrade`) only for allowed hosts. |
+| Network control | Allow all hosts, only listed hosts, or no hosts. Set a speed limit for each direction. Under restricted policies (`allowlist`, `deny_all`), DNS is limited to `A`, `CNAME`, `AAAA`, `SVCB`, and `HTTPS` queries. Spawnbox records each connection and each DNS query. |
+| Secrets | Keep secrets encrypted. Add them to outbound HTTPS requests (HTTP/1.1, HTTP/2, and WebSocket `Upgrade`) only for allowed hosts. Missing-header injection is opt-in (`inject_missing`, default `false` for `http_header`, `true` for `git_https`). |
 | Disk I/O limits | Enforce per-sandbox cgroup v2 read/write MB/s and IOPS caps (`disk_read_mbps`, `disk_write_mbps`, `disk_read_iops`, `disk_write_iops`). |
 | Tenants | Give each customer its own API keys, quotas, templates, secrets and network rules. |
 | Events | Record each command, file change, connection and secret use. Stream events live. Send events and traces to OpenTelemetry. |
@@ -156,7 +156,7 @@ These functions operate now:
 | Backups | Back up the database and keys each day into one encrypted file, in a directory or S3, and restore them with a check that every secret decrypts. |
 | Usage | Measure vCPU, memory, disk and network use for each tenant and sandbox, each hour. |
 | CLI | Use the `spawnbox` command for sandboxes, commands, terminals, files, templates, volumes, secrets, tenants, events and usage. |
-| SDKs & MCP | Official zero-dependency [TypeScript](sdks/typescript/README.md) and [Python](sdks/python/README.md) SDKs, async [Rust SDK](https://crates.io/crates/spawnbox) (`SpawnboxClient` and `ForwardClient`), and first-party stdio MCP server (`spawnbox-mcp`). |
+| SDKs & MCP | Official zero-dependency [TypeScript](sdks/typescript/README.md) and [Python](sdks/python/README.md) (sync + `asyncio`) SDKs with SSE `exec` streaming and `CodeInterpreter`/`SandboxBrowser` helpers, async [Rust SDK](https://crates.io/crates/spawnbox) (`SpawnboxClient` and `ForwardClient`), and first-party MCP server (`spawnbox-mcp`) supporting both stdio and Streamable HTTP (`--listen`, `--auth-token`). |
 | Operation | Install with one script as a systemd service. Use HTTPS. Recover after a crash. |
 
 Experimental / not yet verified on hardware:
@@ -464,6 +464,21 @@ The `0.1.x` crate targets the Spawnbox `v0.1.x` (`/v1`) API. See
 [`crates/spawnbox/README.md`](crates/spawnbox/README.md) and
 [docs.rs/spawnbox](https://docs.rs/spawnbox) for details.
 
+### TypeScript, Python & MCP
+
+- **TypeScript SDK** ([`sdks/typescript`](sdks/typescript/README.md)): zero runtime dependencies; supports `execStream` (SSE), snapshots, ports, services, git clone, volumes, templates, secrets, events, and `sb.codeInterpreter()` / `sb.browser()` helpers.
+- **Python SDK** ([`sdks/python`](sdks/python/README.md)): zero runtime dependencies; provides both sync (`SpawnboxClient`, `Sandbox`) and `asyncio` (`AsyncSpawnboxClient`, `AsyncSandbox`) clients with `exec_stream`, full API parity, and `sb.code_interpreter()` / `sb.browser()` helpers.
+- **MCP server** (`spawnbox-mcp`): exposes sandbox lifecycle, `exec`, files, snapshots, ports, services, git clone, volumes, and templates over stdio or Streamable HTTP:
+
+```sh
+# stdio (default, for local MCP clients)
+SPAWNBOX_URL=http://127.0.0.1:8080 SPAWNBOX_API_KEY=sbx_... spawnbox-mcp
+
+# Streamable HTTP (POST /mcp, GET /healthz)
+SPAWNBOX_URL=http://127.0.0.1:8080 SPAWNBOX_API_KEY=sbx_... \
+  spawnbox-mcp --listen 127.0.0.1:8787 --auth-token mcp_secret
+```
+
 ## How to use Spawnbox
 
 Type these commands on the host, or on your computer with the SSH tunnel
@@ -474,6 +489,9 @@ from step 7. The examples use the variables `A`, `B` and `S` from step 6.
 ```sh
 # Get the result as JSON: stdout, stderr, exit_code and duration_ms
 curl -s -H "$A" -d '{"cmd": "ls -la", "cwd": "/tmp"}' $B/sandboxes/$S/exec
+
+# Run without privilege escalation (sets PR_SET_NO_NEW_PRIVS, blocking sudo/setuid)
+curl -s -H "$A" -d '{"cmd": "id", "no_new_privs": true}' $B/sandboxes/$S/exec
 
 # Send data to stdin
 curl -s -H "$A" -d '{"cmd": "wc -l", "stdin": "a\nb\n"}' $B/sandboxes/$S/exec
