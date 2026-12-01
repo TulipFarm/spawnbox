@@ -3,6 +3,7 @@ export interface DocPage {
   heading: string;
   name: string;
   description: string;
+  source?: string;
 }
 
 export const docPages: DocPage[] = [
@@ -30,24 +31,28 @@ export const docPages: DocPage[] = [
     heading: "Use more than one host",
     name: "Fleets",
     description: "Run Spawnbox on more than one host: a primary, workers and edges, failover, draining and autoscaling.",
+    source: "docs/multi-host.md",
   },
   {
     slug: "api",
     heading: "API reference",
     name: "API reference",
     description: "Every HTTP endpoint for sandboxes, commands, files, templates, services, secrets, volumes, tenants, events and nodes.",
+    source: "docs/api-reference.md",
   },
   {
     slug: "configuration",
     heading: "Configuration",
     name: "Configuration",
     description: "Change the server settings in /etc/spawnbox/spawnbox.env: the flags of spawn-api serve and their defaults.",
+    source: "docs/configuration.md",
   },
   {
     slug: "troubleshooting",
     heading: "Troubleshooting",
     name: "Troubleshooting",
     description: "Common problems, their causes and what to do: KVM, host capacity, keys, quotas and template builds.",
+    source: "docs/configuration.md",
   },
   {
     slug: "architecture",
@@ -62,6 +67,14 @@ export const docPages: DocPage[] = [
     description: "Build Spawnbox from source, run its tests with real VMs, and find your way around the repository.",
   },
 ];
+
+export function docSource(page: DocPage): string {
+  return page.source ?? "README.md";
+}
+
+export function docSourceFiles(): string[] {
+  return [...new Set([...docPages.map(docSource), "docs/backup-restore.md"])];
+}
 
 export const repoUrl = "https://github.com/TulipFarm/spawnbox";
 const fence = /^\s*(```|~~~)/;
@@ -78,13 +91,14 @@ export function slugify(text: string): string {
 }
 
 interface Section {
+  source: string;
   heading: string;
   body: string[];
   anchors: Map<string, string>;
 }
 
-export function docSections(readme: string): Map<string, string> {
-  const lines = readme.split("\n");
+function parseFileSections(source: string, markdown: string): Section[] {
+  const lines = markdown.split("\n");
   const sections: Section[] = [];
   const counts = new Map<string, number>();
   const unique = (seen: Map<string, number>, text: string) => {
@@ -100,7 +114,7 @@ export function docSections(readme: string): Map<string, string> {
     if (fence.test(line)) inFence = !inFence;
     const h = inFence ? null : /^(#{1,6}) (.+)$/.exec(line);
     if (h && h[1] === "##") {
-      current = { heading: h[2], body: [], anchors: new Map() };
+      current = { source, heading: h[2], body: [], anchors: new Map() };
       local = new Map();
       sections.push(current);
       current.anchors.set(unique(counts, h[2]), "");
@@ -112,28 +126,82 @@ export function docSections(readme: string): Map<string, string> {
     }
     current?.body.push(line);
   }
+  return sections;
+}
 
-  const anchorPage = new Map<string, [string | undefined, string]>();
-  for (const s of sections) {
-    const page = docPages.find((p) => p.heading === s.heading);
-    for (const [global, own] of s.anchors) anchorPage.set(global, [page?.slug, own]);
+function resolveRepoPath(fromSource: string, relativePath: string): string {
+  const baseParts = fromSource.split("/").slice(0, -1);
+  for (const part of relativePath.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") baseParts.pop();
+    else baseParts.push(part);
   }
-  const link = (target: string) => {
+  return baseParts.join("/");
+}
+
+export function docSections(files: Map<string, string>): Map<string, string> {
+  const sections: Section[] = [];
+  for (const [source, markdown] of files) {
+    sections.push(...parseFileSections(source, markdown));
+  }
+
+  const anchorBySource = new Map<string, [string | undefined, string]>();
+  const globalAnchorPage = new Map<string, [string | undefined, string, string]>();
+  const fileDefaultSlug = new Map<string, string>();
+  for (const s of sections) {
+    const page = docPages.find((p) => p.heading === s.heading && docSource(p) === s.source);
+    if (page && !fileDefaultSlug.has(s.source)) fileDefaultSlug.set(s.source, page.slug);
+    for (const [global, own] of s.anchors) {
+      anchorBySource.set(`${s.source}#${global}`, [page?.slug, own]);
+      if (!globalAnchorPage.has(global) || page) {
+        globalAnchorPage.set(global, [page?.slug, own, s.source]);
+      }
+    }
+  }
+
+  const link = (fromSource: string, target: string) => {
     if (/^[a-z]+:/i.test(target)) return target;
     if (target.startsWith("#")) {
-      const found = anchorPage.get(target.slice(1));
-      if (!found) throw new Error(`README link to a missing heading: ${target}`);
-      const [slug, own] = found;
-      if (!slug) return `${repoUrl}${target}`;
-      return `/docs/${slug}/${own ? `#${own}` : ""}`;
+      const anchor = target.slice(1);
+      const localFound = anchorBySource.get(`${fromSource}#${anchor}`);
+      if (localFound) {
+        const [slug, own] = localFound;
+        if (!slug) {
+          return fromSource === "README.md" ? `${repoUrl}${target}` : `${repoUrl}/blob/main/${fromSource}${target}`;
+        }
+        return `/docs/${slug}/${own ? `#${own}` : ""}`;
+      }
+      const globalFound = globalAnchorPage.get(anchor);
+      if (globalFound) {
+        const [slug, own, src] = globalFound;
+        if (!slug) {
+          return src === "README.md" ? `${repoUrl}${target}` : `${repoUrl}/blob/main/${src}${target}`;
+        }
+        return `/docs/${slug}/${own ? `#${own}` : ""}`;
+      }
+      throw new Error(`${fromSource} link to a missing heading: ${target}`);
     }
-    return `${repoUrl}/blob/main/${target}`;
+    const hashIdx = target.indexOf("#");
+    const rawPath = hashIdx === -1 ? target : target.slice(0, hashIdx);
+    const anchor = hashIdx === -1 ? "" : target.slice(hashIdx + 1);
+    const repoPath = resolveRepoPath(fromSource, rawPath);
+    if (anchor) {
+      const found = anchorBySource.get(`${repoPath}#${anchor}`);
+      if (found && found[0]) {
+        return `/docs/${found[0]}/${found[1] ? `#${found[1]}` : ""}`;
+      }
+    } else {
+      const defaultSlug = fileDefaultSlug.get(repoPath);
+      if (defaultSlug) return `/docs/${defaultSlug}/`;
+    }
+    return `${repoUrl}/blob/main/${repoPath}${anchor ? `#${anchor}` : ""}`;
   };
 
   const out = new Map<string, string>();
   for (const page of docPages) {
-    const s = sections.find((x) => x.heading === page.heading);
-    if (!s) throw new Error(`README has no "## ${page.heading}" section`);
+    const src = docSource(page);
+    const s = sections.find((x) => x.heading === page.heading && x.source === src);
+    if (!s) throw new Error(`${src} has no "## ${page.heading}" section`);
     let inBodyFence = false;
     const body = s.body.map((line) => {
       if (fence.test(line)) {
@@ -142,7 +210,7 @@ export function docSections(readme: string): Map<string, string> {
       }
       if (inBodyFence) return line;
       const demoted = line.replace(/^#(#{2,6}) /, "$1 ");
-      return demoted.replace(/\]\(([^)\s]+)\)/g, (_, t: string) => `](${link(t)})`);
+      return demoted.replace(/\]\(([^)\s]+)\)/g, (_, t: string) => `](${link(src, t)})`);
     });
     out.set(page.slug, body.join("\n").trim());
   }

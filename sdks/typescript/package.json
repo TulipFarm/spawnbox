@@ -1,0 +1,23 @@
+{
+  "name": "@spawnbox/sdk",
+  "version": "0.1.0",
+  "description": "Official TypeScript SDK for the self-hosted Spawnbox microVM sandbox runtime",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test test/client.test.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

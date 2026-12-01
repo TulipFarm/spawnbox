@@ -183,6 +183,10 @@ impl Container {
             container.process = start_time(pid).map(|started| (pid, started));
             container.filestore = container.find_filestore(pid);
         }
+        let cgroup_dir = Path::new(CGROUP_ROOT)
+            .join(CGROUP_PARENT)
+            .join(&container.id);
+        crate::io::apply_io_max(&cgroup_dir, &container.bundle, &limits.disk_io)?;
         Ok(container)
     }
 

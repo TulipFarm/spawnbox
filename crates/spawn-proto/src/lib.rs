@@ -10,7 +10,7 @@ pub const GUEST_VSOCK_PORT: u32 = 1024;
 
 pub const GUEST_TCP_PORT: u16 = 1024;
 
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 6 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 7 };
 
 pub fn is_compatible(host: &ProtocolVersion, guest: &ProtocolVersion) -> bool {
     host.major == guest.major && host.minor.abs_diff(guest.minor) <= 2

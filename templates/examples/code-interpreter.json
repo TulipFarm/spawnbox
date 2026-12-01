@@ -1,0 +1,24 @@
+{
+  "name": "code-interpreter",
+  "base": "python:3.12-slim-bookworm",
+  "setup": [
+    "python3 -m venv /opt/venv",
+    "/opt/venv/bin/pip install --no-cache-dir ipykernel==6.29.5 jupyter-client==8.6.3 numpy==2.2.6 pandas==2.2.3 matplotlib==3.10.3",
+    "cat <<'PY' > /usr/local/bin/code-interpreter\n#!/opt/venv/bin/python\nimport http.server, json, queue\nfrom jupyter_client import KernelManager\n\nkm = KernelManager(kernel_name=\"python3\")\nkm.start_kernel()\nkc = km.client()\nkc.start_channels()\nkc.wait_for_ready(timeout=30)\n\nclass Handler(http.server.BaseHTTPRequestHandler):\n    def log_message(self, fmt, *args):\n        return\n    def do_GET(self):\n        if self.path == \"/health\":\n            self.send_response(200)\n            self.end_headers()\n            self.wfile.write(b\"ok\")\n            return\n        self.send_response(404)\n        self.end_headers()\n    def do_POST(self):\n        if self.path != \"/exec\":\n            self.send_response(404)\n            self.end_headers()\n            return\n        length = int(self.headers.get(\"Content-Length\", \"0\"))\n        req = json.loads(self.rfile.read(length) or b\"{}\")\n        code = req.get(\"code\", \"\")\n        timeout = float(req.get(\"timeout_s\", 30))\n        msg_id = kc.execute(code)\n        stdout, stderr, results, error = [], [], [], None\n        while True:\n            try:\n                msg = kc.get_iopub_msg(timeout=timeout)\n            except queue.Empty:\n                error = {\"ename\": \"TimeoutError\", \"evalue\": \"cell timed out\", \"traceback\": []}\n                break\n            if msg.get(\"parent_header\", {}).get(\"msg_id\") != msg_id:\n                continue\n            mtype = msg[\"msg_type\"]\n            content = msg[\"content\"]\n            if mtype == \"stream\":\n                (stdout if content.get(\"name\") == \"stdout\" else stderr).append(content.get(\"text\", \"\"))\n            elif mtype in (\"execute_result\", \"display_data\"):\n                results.append(content.get(\"data\", {}))\n            elif mtype == \"error\":\n                error = content\n            elif mtype == \"status\" and content.get(\"execution_state\") == \"idle\":\n                break\n        body = json.dumps({\n            \"stdout\": \"\".join(stdout),\n            \"stderr\": \"\".join(stderr),\n            \"results\": results,\n            \"error\": error,\n        }).encode(\"utf-8\")\n        self.send_response(200)\n        self.send_header(\"Content-Type\", \"application/json\")\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\nhttp.server.HTTPServer((\"0.0.0.0\", 8888), Handler).serve_forever()\nPY\nchmod +x /usr/local/bin/code-interpreter"
+  ],
+  "warmup": [
+    "/opt/venv/bin/python -c 'import ipykernel, jupyter_client, numpy, pandas, matplotlib'"
+  ],
+  "env": {
+    "MPLBACKEND": "Agg",
+    "PATH": "/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "VIRTUAL_ENV": "/opt/venv"
+  },
+  "resources": {
+    "vcpus": 2,
+    "memory_mib": 2048,
+    "disk_gib": 10,
+    "disk_read_mbps": 200,
+    "disk_write_mbps": 100
+  }
+}

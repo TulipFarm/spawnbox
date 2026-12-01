@@ -227,6 +227,8 @@ impl Host {
         std::fs::create_dir_all(&parent)?;
         std::fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory +pids")
             .context("enable cgroup controllers")?;
+        crate::io::enable_io_controller(Path::new(CGROUP_ROOT));
+        crate::io::enable_io_controller(&parent);
         if self.ksm {
             std::fs::write(KSM_RUN, "1").context("turn on KSM")?;
         }
@@ -384,6 +386,7 @@ impl Jail {
 pub struct Limits {
     pub vcpus: u8,
     pub memory_mib: u32,
+    pub disk_io: crate::io::DiskIoLimits,
 }
 
 pub struct Vm {
@@ -497,6 +500,8 @@ impl Vm {
             huge: None,
         };
         vm.wait_for_api().await?;
+        let cgroup_dir = Path::new(CGROUP_ROOT).join(CGROUP_PARENT).join(&vm.jail.id);
+        crate::io::apply_io_max(&cgroup_dir, &vm.jail.root, &limits.disk_io)?;
         Ok(vm)
     }
 

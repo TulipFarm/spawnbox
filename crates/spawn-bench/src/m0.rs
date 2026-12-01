@@ -101,6 +101,7 @@ async fn run_checks(args: &Args, host: Host, work: &Path) -> Result<Value> {
         limits: Limits {
             vcpus: args.vcpus,
             memory_mib: args.memory_mib,
+            disk_io: Default::default(),
         },
         disk_gib: args.upper_disk_gib,
         net: NetMode::Open,

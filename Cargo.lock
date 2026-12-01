@@ -2846,7 +2846,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "bytes",
  "http",
+ "http-body-util",
  "httparse",
  "hyper",
  "hyper-util",
@@ -2880,6 +2882,7 @@ dependencies = [
  "tokio-vsock",
  "tonic",
  "tower",
+ "zstd",
 ]
 
 [[package]]
@@ -2941,8 +2944,25 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "tar",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "url",
+ "zstd",
+]
+
+[[package]]
+name = "spawnbox-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "spawnbox",
+ "tokio",
  "url",
 ]
 

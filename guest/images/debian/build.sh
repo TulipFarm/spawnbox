@@ -18,20 +18,50 @@ root="$(mktemp -d)"
 downloads="$(mktemp -d)"
 trap 'sudo rm -rf "$root" "$downloads"' EXIT
 
+arch="${SPAWNBOX_ARCH:-$(uname -m)}"
+case "$arch" in
+  x86_64|amd64)
+    deb_arch="amd64"
+    node_arch="x64"
+    py_arch="x86_64"
+    node_sha="$NODE_SHA256"
+    py_sha="$PYTHON_SHA256"
+    ;;
+  aarch64|arm64)
+    deb_arch="arm64"
+    node_arch="arm64"
+    py_arch="aarch64"
+    node_sha="${NODE_SHA256_ARM64:-}"
+    py_sha="${PYTHON_SHA256_ARM64:-}"
+    echo "warning: building experimental ARM64 rootfs (untested on KVM hardware)" >&2
+    ;;
+  *)
+    echo "unsupported arch: $arch" >&2
+    exit 1
+    ;;
+esac
+
 fetch() {
   curl -fsSL --retry 3 -o "$downloads/$3" "$1"
-  echo "$2  $downloads/$3" | sha256sum -c --quiet
+  if [[ -n "$2" ]]; then
+    echo "$2  $downloads/$3" | sha256sum -c --quiet
+  elif [[ "${SPAWNBOX_ALLOW_UNVERIFIED:-0}" == "1" ]]; then
+    echo "warning: skipping sha256 verification for $3 because SPAWNBOX_ALLOW_UNVERIFIED=1" >&2
+  else
+    echo "error: missing sha256 checksum for $3 on ${arch} (set NODE_SHA256_ARM64/PYTHON_SHA256_ARM64 or SPAWNBOX_ALLOW_UNVERIFIED=1)" >&2
+    exit 1
+  fi
 }
 
-sudo debootstrap --variant=minbase --include="$PACKAGES" "$SUITE" "$root" "$MIRROR"
+sudo debootstrap --arch="$deb_arch" --variant=minbase --include="$PACKAGES" "$SUITE" "$root" "$MIRROR"
 sudo install -D -m 0755 "$guest_bin" "$root/usr/local/bin/spawn-guest"
 
-fetch "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" "$NODE_SHA256" node.tar.xz
+fetch "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" "$node_sha" node.tar.xz
 sudo tar -xJf "$downloads/node.tar.xz" -C "$root/usr/local" --strip-components=1 --no-same-owner \
   --exclude='*/CHANGELOG.md' --exclude='*/LICENSE' --exclude='*/README.md'
 
-fetch "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_BUILD}/cpython-${PYTHON_VERSION}+${PYTHON_BUILD}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz" \
-  "$PYTHON_SHA256" python.tar.gz
+fetch "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_BUILD}/cpython-${PYTHON_VERSION}+${PYTHON_BUILD}-${py_arch}-unknown-linux-gnu-install_only_stripped.tar.gz" \
+  "$py_sha" python.tar.gz
 sudo tar -xzf "$downloads/python.tar.gz" -C "$root/usr/local" --strip-components=1 --no-same-owner
 for link in python:python3 pip:pip3; do
   [[ -e "$root/usr/local/bin/${link%%:*}" ]] || sudo ln -s "${link#*:}" "$root/usr/local/bin/${link%%:*}"

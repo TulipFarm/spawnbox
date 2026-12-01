@@ -24,13 +24,14 @@ use spawn_node::firecracker::{CpuPins, Host, HugePages, IoEngine};
 use spawn_node::gvisor::Runsc;
 use spawn_node::net::{self, HostNet};
 use spawn_node::{Backend, Node, absolute};
+use spawn_proto::guest::v1::archive_write_chunk::Chunk as ArchiveWritePart;
 use spawn_proto::guest::v1::exec_event::Event as GuestEvent;
 use spawn_proto::guest::v1::files_client::FilesClient;
 use spawn_proto::guest::v1::read_chunk::Chunk as ReadPart;
 use spawn_proto::guest::v1::write_chunk::Chunk as WritePart;
 use spawn_proto::guest::v1::{
-    ExecEvent, ExecExit, FileInfo, FileKind, PathRequest, ReadChunk, RemoveRequest, WriteChunk,
-    WriteHeader,
+    ArchiveChunk, ArchiveWriteChunk, ExecEvent, ExecExit, FileInfo, FileKind, PathRequest,
+    ReadChunk, RemoveRequest, WriteChunk, WriteHeader,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -718,6 +719,7 @@ async fn run(
             vcpus: Some(u32::from(args.vcpus)),
             memory_mib: Some(args.memory_mib),
             disk_gib: Some(args.upper_disk_gib),
+            ..Default::default()
         },
         usize::try_from(args.max_builds)?,
         build_store,
@@ -1212,6 +1214,10 @@ pub fn router(app: AppState) -> Router {
         .route(
             "/v1/sandboxes/{id}/files",
             get(read_file).put(write_file).delete(delete_file),
+        )
+        .route(
+            "/v1/sandboxes/{id}/files:archive",
+            get(read_archive).put(write_archive),
         )
         .route(
             "/v1/templates",
@@ -2627,6 +2633,104 @@ async fn write_file(
         json!({ "path": info.path, "size": info.size, "sha256": sha256 }),
     );
     Ok(Json(file_json("path", &info)))
+}
+
+async fn read_archive(
+    State(app): State<AppState>,
+    Extension(origin): Extension<Origin>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    let target = query.target()?;
+    let opened = app.sandboxes.open(&id, &origin).await?;
+    let busy = opened.busy;
+    let mut client = FilesClient::new(opened.channel);
+    let mut stream = client
+        .read_archive(target)
+        .await
+        .map_err(guest_error)?
+        .into_inner();
+    let first = stream
+        .message()
+        .await
+        .map_err(guest_error)?
+        .map(|ArchiveChunk { data }| Bytes::from(data));
+    let head = futures_util::stream::iter(first.into_iter().map(Ok::<Bytes, io::Error>));
+    let tail = stream.map(move |item| match (&busy, item) {
+        (_, Ok(ArchiveChunk { data })) => Ok(Bytes::from(data)),
+        (_, Err(status)) => Err(io::Error::other(status.message().to_owned())),
+    });
+    Ok((
+        [(header::CONTENT_TYPE, "application/zstd".to_owned())],
+        Body::from_stream(head.chain(tail)),
+    )
+        .into_response())
+}
+
+async fn write_archive(
+    State(app): State<AppState>,
+    Extension(origin): Extension<Origin>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+    body: Body,
+) -> Result<Json<Value>, ApiError> {
+    let target = query.target()?;
+    let opened = app.sandboxes.open(&id, &origin).await?;
+    let _running = app.sandboxes.hub.begin(&id, &origin);
+    let channel = opened.channel;
+    let (tx, rx) = mpsc::channel(4);
+    let message = |chunk| ArchiveWriteChunk { chunk: Some(chunk) };
+    let header = WriteHeader {
+        path: target.path,
+        user: target.user,
+    };
+    let _ = tx.send(message(ArchiveWritePart::Header(header))).await;
+    let mut pump = tokio::spawn(async move {
+        let mut data = body.into_data_stream();
+        while let Some(frame) = data.next().await {
+            let Ok(mut bytes) = frame else { return false };
+            while !bytes.is_empty() {
+                let part = bytes.split_to(bytes.len().min(FILE_CHUNK));
+                if tx
+                    .send(message(ArchiveWritePart::Data(part.to_vec())))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        tx.send(message(ArchiveWritePart::Commit(true)))
+            .await
+            .is_ok()
+    });
+    let written = FilesClient::new(channel)
+        .write_archive(ReceiverStream::new(rx))
+        .await;
+    let summary = match written {
+        Ok(summary) => summary.into_inner(),
+        Err(status) => {
+            pump.abort();
+            return Err(guest_error(status));
+        }
+    };
+    let _ = (&mut pump).await;
+    app.sandboxes.event(
+        "file.archive_written",
+        &origin,
+        &opened.tenant,
+        &id,
+        json!({
+            "path": summary.path,
+            "entries": summary.entries,
+            "bytes": summary.bytes,
+        }),
+    );
+    Ok(Json(json!({
+        "path": summary.path,
+        "entries": summary.entries,
+        "bytes": summary.bytes,
+    })))
 }
 
 async fn delete_file(

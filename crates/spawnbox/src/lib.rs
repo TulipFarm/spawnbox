@@ -183,6 +183,65 @@ impl SpawnboxClient {
         Ok(response.is_some())
     }
 
+    pub async fn upload_archive(
+        &self,
+        sandbox_id: &str,
+        remote_path: &str,
+        tar_zst: Bytes,
+        user: Option<&str>,
+        auth_override: Option<&str>,
+    ) -> Result<Value> {
+        let mut path = format!(
+            "/sandboxes/{}/files:archive?path={}",
+            encode_path_segment(sandbox_id),
+            encode_path_segment(remote_path),
+        );
+        if let Some(u) = user {
+            let _ = write!(&mut path, "&user={}", encode_path_segment(u));
+        }
+        let Some(resp) = self
+            .call(
+                Method::PUT,
+                &path,
+                Some(tar_zst),
+                Some("application/zstd"),
+                auth_override,
+            )
+            .await?
+        else {
+            return Err(SpawnboxError::Api {
+                status: 404,
+                code: "not_found".into(),
+                message: "sandbox or archive endpoint not found".into(),
+            });
+        };
+        read_json(resp).await
+    }
+
+    pub async fn download_archive(
+        &self,
+        sandbox_id: &str,
+        remote_path: &str,
+        user: Option<&str>,
+        auth_override: Option<&str>,
+    ) -> Result<Option<Bytes>> {
+        let mut path = format!(
+            "/sandboxes/{}/files:archive?path={}",
+            encode_path_segment(sandbox_id),
+            encode_path_segment(remote_path),
+        );
+        if let Some(u) = user {
+            let _ = write!(&mut path, "&user={}", encode_path_segment(u));
+        }
+        let Some(resp) = self
+            .call(Method::GET, &path, None, None, auth_override)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(resp.bytes().await?))
+    }
+
     pub async fn ensure_tenant(&self, tenant: &str, quotas: Option<Value>) -> Result<()> {
         let path = format!("/tenants/{}", encode_path_segment(tenant));
         if self.get_json(&path, None).await?.is_some() {

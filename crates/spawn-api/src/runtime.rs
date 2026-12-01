@@ -180,6 +180,14 @@ struct Saved {
     secrets: Vec<(String, String)>,
     vcpus: u8,
     memory_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_read_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_write_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_read_iops: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_write_iops: Option<u32>,
     remaining_ms: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     services: Vec<Service>,
@@ -750,7 +758,11 @@ impl Sandboxes {
         memory_mib: u32,
     ) -> Result<Reservation, ApiError> {
         let id = ids::new_id("res").map_err(ApiError::internal)?;
-        let limits = Limits { vcpus, memory_mib };
+        let limits = Limits {
+            vcpus,
+            memory_mib,
+            disk_io: Default::default(),
+        };
         Ok(Reservation(self.admit(tenant, quotas, &id, limits, false)?))
     }
 
@@ -1731,12 +1743,18 @@ impl Sandboxes {
         let row = self.db.get_tenant(&start.tenant)?;
         let quotas = row.as_ref().map(|t| t.quotas).unwrap_or_default();
         quotas.admit_egress(self.meter.month_egress(&start.tenant, now_ms())?)?;
+        let root = self.templates.start_root(&start, rebuild_wait).await?;
+        let ready = root.ready;
         let limits = Limits {
             vcpus: u8::try_from(start.vcpus).unwrap_or(u8::MAX),
             memory_mib: start.memory_mib,
+            disk_io: spawn_node::io::DiskIoLimits {
+                read_mbps: ready.spec.resources.disk_read_mbps,
+                write_mbps: ready.spec.resources.disk_write_mbps,
+                read_iops: ready.spec.resources.disk_read_iops,
+                write_iops: ready.spec.resources.disk_write_iops,
+            },
         };
-        let root = self.templates.start_root(&start, rebuild_wait).await?;
-        let ready = root.ready;
         if let Some(reason) = root.rebuilt {
             self.adopt_root(id, origin, &mut start, &ready, reason)?;
         }
@@ -2745,6 +2763,12 @@ impl Sandboxes {
             limits: Limits {
                 vcpus: saved.vcpus,
                 memory_mib: saved.memory_mib,
+                disk_io: spawn_node::io::DiskIoLimits {
+                    read_mbps: saved.disk_read_mbps,
+                    write_mbps: saved.disk_write_mbps,
+                    read_iops: saved.disk_read_iops,
+                    write_iops: saved.disk_write_iops,
+                },
             },
             idle_pause_s: sandbox.idle_pause_s,
             busy: 0,
@@ -3225,6 +3249,10 @@ fn saved(record: &Record, remaining_ms: i64) -> Saved {
             .collect(),
         vcpus: record.limits.vcpus,
         memory_mib: record.limits.memory_mib,
+        disk_read_mbps: record.limits.disk_io.read_mbps,
+        disk_write_mbps: record.limits.disk_io.write_mbps,
+        disk_read_iops: record.limits.disk_io.read_iops,
+        disk_write_iops: record.limits.disk_io.write_iops,
         remaining_ms,
         services: record.services.clone(),
         protected: Some(record.protected),
@@ -3504,6 +3532,10 @@ mod tests {
             secrets: Vec::new(),
             vcpus: 1,
             memory_mib: 256,
+            disk_read_mbps: None,
+            disk_write_mbps: None,
+            disk_read_iops: None,
+            disk_write_iops: None,
             remaining_ms: 5,
             services: serde_json::from_str(&format!(
                 r#"[{{"name":"web","command":["srv"],"env":{{"KEY":"{CANARY}"}}}}]"#

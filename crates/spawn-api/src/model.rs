@@ -872,6 +872,14 @@ pub struct Resources {
     pub vcpus: Option<u32>,
     pub memory_mib: Option<u32>,
     pub disk_gib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_write_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_iops: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_write_iops: Option<u32>,
 }
 
 impl TemplateSpec {
@@ -970,6 +978,43 @@ impl TemplateSpec {
                 )));
             }
             *value = Some(chosen);
+        }
+        for (field, value, default, range) in [
+            (
+                "disk_read_mbps",
+                &mut r.disk_read_mbps,
+                defaults.disk_read_mbps,
+                1..=10_000u32,
+            ),
+            (
+                "disk_write_mbps",
+                &mut r.disk_write_mbps,
+                defaults.disk_write_mbps,
+                1..=10_000u32,
+            ),
+            (
+                "disk_read_iops",
+                &mut r.disk_read_iops,
+                defaults.disk_read_iops,
+                10..=1_000_000u32,
+            ),
+            (
+                "disk_write_iops",
+                &mut r.disk_write_iops,
+                defaults.disk_write_iops,
+                10..=1_000_000u32,
+            ),
+        ] {
+            if let Some(chosen) = value.or(default) {
+                if !range.contains(&chosen) {
+                    return Err(ApiError::invalid(format!(
+                        "resources.{field} must be {} to {}",
+                        range.start(),
+                        range.end()
+                    )));
+                }
+                *value = Some(chosen);
+            }
         }
         Ok(())
     }
@@ -1585,6 +1630,7 @@ mod tests {
             vcpus: Some(2),
             memory_mib: Some(1024),
             disk_gib: Some(20),
+            ..Default::default()
         };
         spec.check(defaults).map_err(|e| e.message)?;
         Ok(spec)
@@ -1641,6 +1687,7 @@ mod tests {
                 vcpus: Some(4),
                 memory_mib: Some(1024),
                 disk_gib: Some(20),
+                ..Default::default()
             }
         );
     }

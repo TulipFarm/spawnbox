@@ -2,12 +2,16 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { defineCollection } from "astro:content";
 import type { LoaderContext } from "astro/loaders";
-import { docPages, docSections } from "./data/docs";
+import { docPages, docSections, docSourceFiles } from "./data/docs";
 
-const readme = fileURLToPath(new URL("../../README.md", import.meta.url));
+const repoRoot = new URL("../../", import.meta.url);
+const sourcePaths = docSourceFiles().map((rel) => [rel, fileURLToPath(new URL(rel, repoRoot))] as const);
 
 async function sync({ store, renderMarkdown, generateDigest }: LoaderContext) {
-  const sections = docSections(await readFile(readme, "utf8"));
+  const files = new Map<string, string>(
+    await Promise.all(sourcePaths.map(async ([rel, abs]) => [rel, await readFile(abs, "utf8")] as const)),
+  );
+  const sections = docSections(files);
   const pages = await Promise.all(
     docPages.map(async (page) => {
       const body = sections.get(page.slug)!;
@@ -26,14 +30,16 @@ async function sync({ store, renderMarkdown, generateDigest }: LoaderContext) {
   }
 }
 
+const watched = new Set(sourcePaths.map(([, abs]) => abs));
+
 const docs = defineCollection({
   loader: {
     name: "readme-docs",
     load: async (context) => {
       await sync(context);
-      context.watcher?.add(readme);
+      for (const abs of watched) context.watcher?.add(abs);
       context.watcher?.on("change", (path) => {
-        if (path === readme) void sync(context);
+        if (watched.has(path)) void sync(context);
       });
     },
   },

@@ -1,7 +1,7 @@
 ---
 import { getCollection, render } from "astro:content";
 import Page from "../../layouts/Page.astro";
-import { docPages, repoUrl, slugify } from "../../data/docs";
+import { docPages, docSource, repoUrl, slugify } from "../../data/docs";
 import "../../styles/use-cases.css";
 import "../../styles/docs.css";
 
@@ -17,12 +17,14 @@ const page = docPages[i];
 const prev = docPages[i - 1];
 const next = docPages[i + 1];
 const toc = headings.filter((h) => h.depth === 2);
+const src = docSource(page);
+const srcUrl = src === "README.md" ? `${repoUrl}#${slugify(page.heading)}` : `${repoUrl}/blob/main/${src}#${slugify(page.heading)}`;
 const article = {
   "@type": "TechArticle",
   headline: page.name,
   description: page.description,
   url: new URL(`/docs/${page.slug}/`, Astro.site).href,
-  isBasedOn: `${repoUrl}#${slugify(page.heading)}`,
+  isBasedOn: srcUrl,
   inLanguage: "en",
 };
 ---
@@ -61,8 +63,8 @@ const article = {
       <p class="lede">{page.description}</p>
       <Content />
       <p class="docs-src">
-        This page is the <a href={`${repoUrl}#${slugify(page.heading)}`}>“{page.heading}” section of README.md ↗</a>.
-        Found a mistake? <a href={`${repoUrl}/edit/main/README.md`}>Edit it on GitHub ↗</a>
+        This page is the <a href={srcUrl}>“{page.heading}” section of {src} ↗</a>.
+        Found a mistake? <a href={`${repoUrl}/edit/main/${src}`}>Edit it on GitHub ↗</a>
       </p>
       <nav class="pager" aria-label="More docs">
         {

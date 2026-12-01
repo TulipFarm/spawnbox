@@ -64,6 +64,16 @@ impl Copier<'_> {
             .query(&query)
     }
 
+    fn files_archive(&self, method: Method, id: &str, path: &str) -> reqwest::RequestBuilder {
+        let mut query = vec![("path", path)];
+        if let Some(user) = self.user {
+            query.push(("user", user));
+        }
+        self.api
+            .request(method, &format!("/sandboxes/{}/files:archive", seg(id)))
+            .query(&query)
+    }
+
     async fn put(&self, id: &str, path: &str, body: reqwest::Body) -> Result<()> {
         self.api
             .send(self.files(Method::PUT, id, path).body(body))
@@ -82,6 +92,10 @@ impl Copier<'_> {
                 path.to_owned()
             };
             return self.upload_file(local, id, &target).await;
+        }
+        if let Some(entries) = self.try_upload_archive(local, id, path).await? {
+            eprintln!("copied {entries} entries (archive)");
+            return Ok(());
         }
         let mut count = 0usize;
         let mut dirs = vec![(local.to_path_buf(), path.trim_end_matches('/').to_owned())];
@@ -121,6 +135,74 @@ impl Copier<'_> {
             .with_context(|| format!("upload {} to {path}", local.display()))
     }
 
+    async fn try_upload_archive(&self, local: &Path, id: &str, path: &str) -> Result<Option<u64>> {
+        let src = local.to_path_buf();
+        let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            let enc = zstd::stream::write::Encoder::new(&mut out, 3)?;
+            let mut builder = tar::Builder::new(enc);
+            builder.follow_symlinks(false);
+            builder.append_dir_all(".", &src)?;
+            let enc = builder.into_inner()?;
+            enc.finish()?;
+            Ok(out)
+        })
+        .await??;
+        let resp = self
+            .files_archive(Method::PUT, id, path)
+            .header(reqwest::header::CONTENT_TYPE, "application/zstd")
+            .body(data)
+            .send()
+            .await?;
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("archive upload failed ({status}): {text}");
+        }
+        let summary: Value = resp.json().await?;
+        Ok(Some(summary["entries"].as_u64().unwrap_or(0)))
+    }
+
+    async fn try_download_archive(&self, id: &str, path: &str, target: &Path) -> Result<bool> {
+        let resp = self.files_archive(Method::GET, id, path).send().await?;
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Ok(false);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("archive download failed ({status}): {text}");
+        }
+        let bytes = resp.bytes().await?;
+        let dest = target.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            std::fs::create_dir_all(&dest)?;
+            let dec = zstd::stream::read::Decoder::new(&bytes[..])?;
+            let mut archive = tar::Archive::new(dec);
+            archive.unpack(&dest)?;
+            Ok(())
+        })
+        .await??;
+        Ok(true)
+    }
+
     async fn download(&self, id: &str, path: &str, local: &Path) -> Result<()> {
         let response = self.api.send(self.files(Method::GET, id, path)).await?;
         let into = tokio::fs::metadata(local).await.is_ok_and(|m| m.is_dir());
@@ -131,6 +213,10 @@ impl Copier<'_> {
         };
         if !is_listing(&response) {
             return write_body(response, &target).await;
+        }
+        if self.try_download_archive(id, path, &target).await? {
+            eprintln!("copied archive to {}", target.display());
+            return Ok(());
         }
         let mut count = 0usize;
         let mut dirs = vec![(

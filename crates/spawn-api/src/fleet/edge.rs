@@ -82,7 +82,10 @@ enum Target {
 
 fn direct_sandbox(path: &str) -> Option<&str> {
     let (id, tail) = path.strip_prefix("/v1/sandboxes/")?.split_once('/')?;
-    let data = matches!(tail, "exec" | "pty" | "files" | "git:clone");
+    let data = matches!(
+        tail,
+        "exec" | "pty" | "files" | "files:archive" | "git:clone"
+    );
     (data && ids::is_valid_id("sbx", id)).then_some(id)
 }
 

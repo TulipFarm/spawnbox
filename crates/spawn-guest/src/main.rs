@@ -1,5 +1,6 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod archive;
 mod identity;
 
 #[cfg(target_os = "linux")]

@@ -1,6 +1,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 mod handshake;
+pub mod io;
 pub mod netplan;
 
 #[cfg(target_os = "linux")]
