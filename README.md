@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="https://tulipfarm.ai"><img src=".github/assets/tulipfarm-banner.svg" alt="A TulipFarm open-source project. TulipFarm: build and run your business operations with agents." width="100%"></a>
+</p>
+
 <a href="https://spawnbox.tulipfarm.ai">
   <img src=".github/assets/spawnbox-hero.svg" alt="Spawnbox: sandboxes for AI agents, on your own servers" width="100%">
 </a>
