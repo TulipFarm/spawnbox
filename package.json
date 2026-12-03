@@ -1,0 +1,17 @@
+{
+  "name": "spawnbox-workspace",
+  "private": true,
+  "packageManager": "pnpm@11.5.3",
+  "scripts": {
+    "release": "./scripts/release.sh",
+    "release:sdk:rust": "./scripts/release-sdk-rust.sh",
+    "release:sdk:ts": "./scripts/release-sdk-ts.sh",
+    "release:sdk:python": "./scripts/release-sdk-python.sh",
+    "release:sdks": "./scripts/release-sdks.sh",
+    "sdk:ts:build": "pnpm --dir sdks/typescript run build",
+    "sdk:ts:test": "pnpm --dir sdks/typescript test",
+    "sdk:python:test": "uv run --isolated --directory sdks/python --with pytest pytest",
+    "site:dev": "pnpm --dir site dev",
+    "site:build": "pnpm --dir site run build"
+  }
+}
