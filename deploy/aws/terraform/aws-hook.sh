@@ -62,8 +62,6 @@ EOF
 }
 
 scale_down() {
-  # A worker from a scale-up is found by its request tag only: once it is
-  # gone, a new worker can have its IP address.
   if [ -n "${SPAWNBOX_NODE_SCALE_UP:-}" ]; then
     ids=$(find_workers "Name=tag:spawnbox-request,Values=$SPAWNBOX_NODE_SCALE_UP")
   else

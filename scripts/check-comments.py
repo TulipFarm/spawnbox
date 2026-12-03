@@ -183,6 +183,7 @@ def scan_shell(text: str) -> list[tuple[int, str]]:
         in_sq = False
         in_dq = False
         comment_at: int | None = None
+        heredoc_pos: int | None = None
         i = 0
         while i < len(ln):
             c = ln[i]
@@ -197,6 +198,16 @@ def scan_shell(text: str) -> list[tuple[int, str]]:
                 if i == 0 or ln[i - 1] in " \t;|(&":
                     comment_at = i
                     break
+            elif (
+                heredoc_pos is None
+                and not in_sq
+                and not in_dq
+                and c == "<"
+                and i + 1 < len(ln)
+                and ln[i + 1] == "<"
+                and (i + 2 >= len(ln) or ln[i + 2] != "<")
+            ):
+                heredoc_pos = i
             i += 1
 
         code_part = ln[:comment_at] if comment_at is not None else ln
@@ -206,10 +217,14 @@ def scan_shell(text: str) -> list[tuple[int, str]]:
                 if not SH_DIRECTIVE_RE.match(s):
                     comments.append((idx, s))
 
-        m = re.search(r"<<(-?)\s*(?:\\?['\"]?)([A-Za-z_][A-Za-z0-9_]*)(?:['\"]?)", code_part)
-        if m:
-            heredoc_strip = m.group(1) == "-"
-            heredoc_end = m.group(2)
+        if heredoc_pos is not None:
+            m = re.match(
+                r"<<(-?)\s*(?:\\?['\"]?)([A-Za-z_][A-Za-z0-9_]*)(?:['\"]?)",
+                code_part[heredoc_pos:],
+            )
+            if m:
+                heredoc_strip = m.group(1) == "-"
+                heredoc_end = m.group(2)
 
     return comments
 
@@ -290,6 +305,34 @@ def scan_ts_js(text: str) -> list[tuple[int, str]]:
             if not TS_DIRECTIVE_RE.match(comment):
                 comments.append((start_line, comment))
             continue
+
+        if ch == "/" and nxt not in ("/", "*"):
+            prev_idx = i - 1
+            while prev_idx >= 0 and text[prev_idx] in " \t\r\n":
+                prev_idx -= 1
+            prev_ch = text[prev_idx] if prev_idx >= 0 else ""
+            if prev_ch in ("", "=", "(", ",", ":", "[", "!", "&", "|", "?", "{", "}", ";"):
+                j = i + 1
+                in_class = False
+                closed = False
+                while j < n and text[j] != "\n":
+                    if text[j] == "\\":
+                        j += 2
+                        continue
+                    if text[j] == "[":
+                        in_class = True
+                    elif text[j] == "]":
+                        in_class = False
+                    elif text[j] == "/" and not in_class:
+                        j += 1
+                        while j < n and text[j].isalpha():
+                            j += 1
+                        closed = True
+                        break
+                    j += 1
+                if closed:
+                    i = j
+                    continue
 
         if ch == "\n":
             line += 1
