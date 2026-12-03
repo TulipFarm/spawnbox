@@ -79,7 +79,6 @@ export function docSourceFiles(): string[] {
 export const repoUrl = "https://github.com/TulipFarm/spawnbox";
 const fence = /^\s*(```|~~~)/;
 
-/** GitHub's heading anchor: lower case, punctuation removed, spaces as hyphens. */
 export function slugify(text: string): string {
   return text
     .replace(/`/g, "")
