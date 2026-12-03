@@ -11,3 +11,5 @@ __pycache__/
 .terraform.lock.hcl
 *.tfstate
 *.tfstate.*
+/sdks/typescript/dist/
+/sdks/typescript/node_modules/
