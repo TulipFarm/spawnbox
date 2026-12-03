@@ -5,7 +5,7 @@ Official zero-dependency TypeScript/JavaScript SDK for the self-hosted [Spawnbox
 ## Installation
 
 ```sh
-npm install @tulipfarm/spawnbox
+pnpm add @tulipfarm/spawnbox
 ```
 
 Requires Node.js `>= 20` (uses native `fetch` and Web Streams, zero runtime dependencies).
