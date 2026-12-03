@@ -13,3 +13,6 @@ __pycache__/
 *.tfstate.*
 /sdks/typescript/dist/
 /sdks/typescript/node_modules/
+/node_modules/
+.venv/
+*.egg-info/

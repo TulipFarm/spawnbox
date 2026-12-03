@@ -39,4 +39,4 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Run formatting, Clippy, comment check, and focused tests before opening a PR.
+Run formatting, Clippy, comment check, and focused tests before opening a PR. Release from the repo root via `pnpm release`, `pnpm release:sdk:rust`, `pnpm release:sdk:ts`, `pnpm release:sdk:python`, or `pnpm release:sdks` (SDK commands support `--dry-run`).
