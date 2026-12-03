@@ -1327,14 +1327,15 @@ hosted service and no paid plan.
 ## Links
 
 - Website: [spawnbox.tulipfarm.ai](https://spawnbox.tulipfarm.ai)
-- Rust SDK: [crates.io/crates/spawnbox](https://crates.io/crates/spawnbox) · [docs.rs/spawnbox](https://docs.rs/spawnbox)
+- Rust SDK: [crates.io/crates/spawnbox](https://crates.io/crates/spawnbox) · [docs.rs/spawnbox](https://docs.rs/spawnbox) · [crates/spawnbox/README.md](crates/spawnbox/README.md)
+- TypeScript SDK: [sdks/typescript/README.md](sdks/typescript/README.md)
+- Python SDK: [sdks/python/README.md](sdks/python/README.md)
 - Source: [github.com/TulipFarm/spawnbox](https://github.com/TulipFarm/spawnbox)
 - Releases: [github.com/TulipFarm/spawnbox/releases](https://github.com/TulipFarm/spawnbox/releases)
 - Issues: [github.com/TulipFarm/spawnbox/issues](https://github.com/TulipFarm/spawnbox/issues)
 - X: [@TulipFarmAI](https://x.com/TulipFarmAI)
 - LinkedIn: [linkedin.com/company/tulipfarmai](https://linkedin.com/company/tulipfarmai)
 - YouTube: [youtube.com/@tulipfarmai](https://youtube.com/@tulipfarmai)
-- Made by the [TulipFarm](https://tulipfarm.ai) team
 
 <div align="center">
 <br>
@@ -1342,3 +1343,23 @@ hosted service and no paid plan.
 If Spawnbox helps you, give it a ⭐ on GitHub. It helps other people find it.
 
 </div>
+
+---
+
+## More from TulipFarm
+
+<p align="center">
+  <a href="https://tulipfarm.ai">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://tulipfarm.ai/banners/tulipfarm-readme-footer-dark.svg" />
+      <img src="https://tulipfarm.ai/banners/tulipfarm-readme-footer.svg" alt="TulipFarm — Build and run business operations with agents" width="100%" />
+    </picture>
+  </a>
+</p>
+
+| Project | Description |
+| --- | --- |
+| [**TulipFarm**](https://github.com/TulipFarm/tulipfarm) | Open-source workspace for business operations with agents, records, knowledge & workflows |
+| [**Huntsman**](https://github.com/TulipFarm/huntsman) | Self-hosted Go + Lightpanda web scraper with Firecrawl-compatible API & MCP server |
+| [**Keep**](https://github.com/TulipFarm/keep) | Open-source memory and knowledge server for AI agents, written in Rust |
+| [**Sprõut**](https://github.com/TulipFarm/sprout) | Accessible React 19 + Base UI + Tailwind CSS 4 component library |

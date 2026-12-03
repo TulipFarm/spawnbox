@@ -2,15 +2,22 @@
 
 Official zero-dependency TypeScript/JavaScript SDK for the self-hosted [Spawnbox](https://github.com/TulipFarm/spawnbox) microVM sandbox runtime.
 
-## Installation
+## Requirements
+
+- Node.js `>= 20` (ESM package using native `fetch` and Web Streams; zero runtime dependencies)
+- A running [Spawnbox](https://github.com/TulipFarm/spawnbox) server
+
+## Install
+
+```sh
+npm install @tulipfarm/spawnbox
+```
 
 ```sh
 pnpm add @tulipfarm/spawnbox
 ```
 
-Requires Node.js `>= 20` (uses native `fetch` and Web Streams, zero runtime dependencies).
-
-## Quickstart
+## Quick start
 
 ```ts
 import { SpawnboxClient } from "@tulipfarm/spawnbox";
@@ -20,43 +27,230 @@ const client = new SpawnboxClient({
   apiKey: process.env.SPAWNBOX_API_KEY,
 });
 
-const sb = await client.createSandbox({ template: "python-3.12" });
+const sandbox = await client.createSandbox({ template: "python-3.12" });
 try {
-  const result = await sb.exec({ cmd: "python3 -c 'print(6 * 7)'", no_new_privs: true });
+  const result = await sandbox.exec({
+    cmd: "python3 -c 'print(6 * 7)'",
+    no_new_privs: true,
+  });
   console.log(result.stdout);
 
-  for await (const event of sb.execStream({ cmd: "for i in 1 2 3; do echo $i; done" })) {
+  for await (const event of sandbox.execStream({
+    cmd: "for i in 1 2 3; do echo $i; done",
+  })) {
     console.log(event.event, event.data);
   }
 } finally {
-  await sb.delete();
+  await sandbox.delete();
 }
 ```
 
-## Code Interpreter & Browser Helpers
+## Configuration & environment variables
+
+`SpawnboxClient` accepts a `SpawnboxClientOptions` object:
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `baseUrl` | `string` | Required | Base URL of the Spawnbox API server (trailing slashes are stripped) |
+| `apiKey` | `string` | `""` | Bearer token sent in the `Authorization` header when non-empty |
+| `maxRetries` | `number` | `2` | Retries on HTTP `429`, `502`, `503`, and `504` with `100ms * attempt` backoff |
+| `fetch` | `typeof globalThis.fetch` | `globalThis.fetch` | Custom `fetch` implementation for testing or custom transports |
+
+The SDK does not read environment variables automatically; pass `SPAWNBOX_URL` and `SPAWNBOX_API_KEY` from `process.env` as shown in the quick start.
+
+## API reference
+
+### Sandboxes
+
+`SpawnboxClient` methods:
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `createSandbox(request: CreateSandboxRequest)` | `Promise<Sandbox>` | Create a sandbox and wrap it in a `Sandbox` handle |
+| `getSandbox(sandboxId)` | `Promise<SandboxInfo \| null>` | Fetch sandbox metadata, or `null` if not found (`404`) |
+| `listSandboxes()` | `Promise<SandboxInfo[]>` | List all visible sandboxes |
+| `deleteSandbox(sandboxId)` | `Promise<boolean>` | Delete a sandbox (`false` if `404`, `true` otherwise) |
+| `forkSandbox(sandboxId, options?)` | `Promise<ForkResponse>` | Fork a sandbox (`options?: { count?: number }`) |
+| `snapshotSandbox(sandboxId, name)` | `Promise<Record<string, unknown>>` | Save a sandbox snapshot as a named template |
+| `pauseSandbox(sandboxId)` | `Promise<SandboxInfo>` | Pause a running sandbox |
+| `resumeSandbox(sandboxId)` | `Promise<SandboxInfo>` | Resume a paused sandbox |
+
+`CreateSandboxRequest` fields: `template` (required), `timeout_s`, `idle_pause_s`, `persistent`, `labels`, `env`, `secrets`, `egress`, `volumes`, `services`, plus any additional server fields.
+
+`Sandbox` exposes `id`, `info`, and bound shortcuts: `fork(options?)`, `snapshot(name)`, `pause()`, `resume()`, and `delete()`.
+
+```ts
+const forked = await sandbox.fork({ count: 2 });
+await sandbox.snapshot("my-checkpoint");
+await sandbox.pause();
+await sandbox.resume();
+```
+
+### Command execution & streaming
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `exec(sandboxId, request)` / `sandbox.exec(request)` | `Promise<ExecResult>` | Run a command and return `{ exit_code, stdout, stderr, timed_out? }` |
+| `execStream(sandboxId, request)` / `sandbox.execStream(request)` | `AsyncGenerator<ExecStreamEvent>` | Stream command output over SSE (`{ event, data }`) |
+
+`ExecRequest` fields: `cmd` (required), `cwd`, `env`, `user`, `timeout_s`, `stdin`, `no_new_privs`.
+
+```ts
+const res = await sandbox.exec({
+  cmd: "cat",
+  stdin: "hello from stdin\n",
+  cwd: "/workspace",
+  env: { FOO: "bar" },
+  timeout_s: 30,
+  no_new_privs: true,
+});
+
+for await (const ev of sandbox.execStream({ cmd: "seq 1 5" })) {
+  console.log(ev.event, ev.data);
+}
+```
+
+### Files & archives
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `readFile(sandboxId, path)` / `sandbox.readFile(path)` | `Promise<Uint8Array>` | Read raw file bytes |
+| `sandbox.readTextFile(path)` | `Promise<string>` | Read a UTF-8 text file |
+| `writeFile(sandboxId, path, content)` / `sandbox.writeFile(path, content)` | `Promise<void>` | Write a `string` or `Uint8Array` |
+| `listFiles(sandboxId, path)` / `sandbox.listFiles(path)` | `Promise<unknown>` | List entries at `path` |
+| `deleteFile(sandboxId, path)` / `sandbox.deleteFile(path)` | `Promise<void>` | Delete a file (`404` succeeds silently) |
+| `uploadArchive(sandboxId, path, tarZst, user?)` / `sandbox.uploadArchive(path, tarZst, user?)` | `Promise<ArchiveSummary>` | Extract a `.tar.zst` archive at `path` (`{ path, entries, bytes }`) |
+| `downloadArchive(sandboxId, path, user?)` / `sandbox.downloadArchive(path, user?)` | `Promise<Uint8Array>` | Download a `.tar.zst` archive of `path` |
+
+```ts
+await sandbox.writeFile("/workspace/hello.txt", "hello world\n");
+const text = await sandbox.readTextFile("/workspace/hello.txt");
+const entries = await sandbox.listFiles("/workspace");
+const archive = await sandbox.downloadArchive("/workspace");
+await sandbox.deleteFile("/workspace/hello.txt");
+```
+
+### Ports, services, git & events
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `publishPort(sandboxId, request)` / `sandbox.publishPort(request)` | `Promise<Record<string, unknown>>` | Publish a port (`{ port, access?: "public" \| "token" \| "private" }`) |
+| `listPorts(sandboxId)` / `sandbox.listPorts()` | `Promise<Record<string, unknown>>` | List published ports |
+| `unpublishPort(sandboxId, port)` / `sandbox.unpublishPort(port)` | `Promise<boolean>` | Unpublish a port (`false` if `404`) |
+| `portReady(sandboxId, port, waitS?)` / `sandbox.portReady(port, waitS?)` | `Promise<boolean>` | Check or wait for port readiness (`false` on `404`/`503`) |
+| `listServices(sandboxId)` / `sandbox.listServices()` | `Promise<Record<string, unknown>>` | List managed services |
+| `restartService(sandboxId, name)` / `sandbox.restartService(name)` | `Promise<void>` | Restart a service |
+| `serviceLogs(sandboxId, name)` / `sandbox.serviceLogs(name)` | `Promise<string>` | Read service logs as text |
+| `gitClone(sandboxId, request)` / `sandbox.gitClone(request)` | `Promise<Record<string, unknown>>` | Clone a repository (`{ url, path?, branch?, depth?, user? }`) |
+| `sandboxEvents(sandboxId, params?)` / `sandbox.events(params?)` | `Promise<Record<string, unknown>>` | Fetch sandbox events (`params?: { limit?: number }`) |
+| `listEvents(params?)` | `Promise<Record<string, unknown>>` | Fetch workspace events (`params?: { limit?: number }`) |
+
+```ts
+await sandbox.gitClone({
+  url: "https://github.com/TulipFarm/spawnbox.git",
+  path: "/workspace/spawnbox",
+  depth: 1,
+});
+const ready = await sandbox.portReady(3000, 10);
+if (ready) {
+  const published = await sandbox.publishPort({ port: 3000, access: "token" });
+  console.log(published.url);
+}
+```
+
+### Volumes, templates & secrets
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `createVolume(name, sizeGib?)` | `Promise<Record<string, unknown>>` | Create a persistent volume |
+| `listVolumes()` | `Promise<unknown>` | List volumes |
+| `getVolume(name)` | `Promise<Record<string, unknown> \| null>` | Get a volume, or `null` if `404` |
+| `deleteVolume(name)` | `Promise<boolean>` | Delete a volume (`false` if `404`) |
+| `listTemplates()` | `Promise<unknown>` | List templates |
+| `getTemplate(name)` | `Promise<Record<string, unknown> \| null>` | Get a template, or `null` if `404` |
+| `putTemplate(spec)` | `Promise<Record<string, unknown>>` | Create or update a template |
+| `deleteTemplate(name)` | `Promise<boolean>` | Delete a template (`false` if `404`) |
+| `listSecrets()` | `Promise<unknown>` | List secrets |
+| `upsertSecret(spec)` | `Promise<Record<string, unknown>>` | Create or update a secret |
+| `deleteSecret(name)` | `Promise<boolean>` | Delete a secret (`false` if `404`) |
+
+```ts
+await client.createVolume("workspace-cache", 10);
+await client.putTemplate({ name: "python-custom", base: "python-3.12" });
+await client.upsertSecret({ name: "API_TOKEN", value: "secret" });
+```
+
+### CodeInterpreter & SandboxBrowser helpers
+
+- `sandbox.codeInterpreter(port = 8888)` returns a `CodeInterpreter` with `runCode(code, { contextId?, timeoutS? })`, `interrupt(contextId = "default")`, and `restart(contextId = "default")`.
+- `sandbox.browser({ cdpPort = 9222, vncPort = 6080, apiPort = 6081 })` returns a `SandboxBrowser` with `cdpUrl(access = "token")`, `liveViewUrl(access = "token")`, `screenshot()`, `click(x, y, button = 1)`, `doubleClick(x, y)`, `move(x, y)`, `type(text, delayMs = 12)`, `key(key)`, and `scroll(deltaY)`.
 
 ```ts
 const ci = await client.createSandbox({ template: "code-interpreter" });
-const run = await ci.codeInterpreter().runCode("x = 41\nprint(x + 1)");
-console.log(run.stdout);
-await ci.delete();
+try {
+  const interpreter = ci.codeInterpreter();
+  const run = await interpreter.runCode("x = 41\nprint(x + 1)", {
+    contextId: "session-1",
+    timeoutS: 30,
+  });
+  console.log(run.stdout);
+  await interpreter.restart("session-1");
+} finally {
+  await ci.delete();
+}
 
 const browserSb = await client.createSandbox({ template: "browser-computer-use" });
-const browser = browserSb.browser();
-const live = await browser.liveViewUrl("token");
-const shot = await browser.screenshot();
-await browser.click(640, 360);
-await browserSb.delete();
+try {
+  const browser = browserSb.browser();
+  const cdp = await browser.cdpUrl("token");
+  const live = await browser.liveViewUrl("token");
+  const shot = await browser.screenshot();
+  await browser.click(640, 360);
+  await browser.type("https://spawnbox.tulipfarm.ai");
+  await browser.key("Return");
+  console.log(cdp.ws_url, live.url, shot.format);
+} finally {
+  await browserSb.delete();
+}
 ```
 
-## API Coverage
+## Error handling
 
-- **Sandboxes**: `createSandbox`, `getSandbox`, `listSandboxes`, `deleteSandbox`, `fork`, `snapshot`, `pause`, `resume`, `events`
-- **Execution**: `exec` (JSON, stdin, `no_new_privs`), `execStream` (SSE async generator)
-- **Files & Archives**: `readFile`, `readTextFile`, `writeFile`, `listFiles`, `deleteFile`, `uploadArchive`, `downloadArchive` (`tar.zst`)
-- **Ports, Services & Git**: `publishPort`, `listPorts`, `unpublishPort`, `portReady`, `listServices`, `restartService`, `serviceLogs`, `gitClone`
-- **Volumes, Templates & Secrets**: `createVolume`, `listVolumes`, `getVolume`, `deleteVolume`, `listTemplates`, `getTemplate`, `putTemplate`, `deleteTemplate`, `listSecrets`, `upsertSecret`, `deleteSecret`
+Non-2xx API responses throw `SpawnboxError` (except `404` on `get*`/`delete*`/`unpublishPort`/`deleteFile` and `404`/`503` on `portReady`, which map to `null`, `false`, or `void`). `CodeInterpreter.runCode` throws an `Error` if the underlying `exec` exits non-zero.
+
+```ts
+import { SpawnboxError } from "@tulipfarm/spawnbox";
+
+try {
+  await client.createSandbox({ template: "does-not-exist" });
+} catch (err) {
+  if (err instanceof SpawnboxError) {
+    console.error(err.status, err.body);
+  }
+}
+```
 
 ## License
 
 [Apache-2.0](https://github.com/TulipFarm/spawnbox/blob/main/LICENSE)
+
+---
+
+## More from TulipFarm
+
+<p align="center">
+  <a href="https://tulipfarm.ai">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://tulipfarm.ai/banners/tulipfarm-readme-footer-dark.svg" />
+      <img src="https://tulipfarm.ai/banners/tulipfarm-readme-footer.svg" alt="TulipFarm — Build and run business operations with agents" width="100%" />
+    </picture>
+  </a>
+</p>
+
+| Project | Description |
+| --- | --- |
+| [**TulipFarm**](https://github.com/TulipFarm/tulipfarm) | Open-source workspace for business operations with agents, records, knowledge & workflows |
+| [**Spawnbox**](https://github.com/TulipFarm/spawnbox) | Self-hosted microVM sandboxes (Firecracker & gVisor) for AI agents, written in Rust |
+| [**Huntsman**](https://github.com/TulipFarm/huntsman) | Self-hosted Go + Lightpanda web scraper with Firecrawl-compatible API & MCP server |
+| [**Keep**](https://github.com/TulipFarm/keep) | Open-source memory and knowledge server for AI agents, written in Rust |
+| [**Sprõut**](https://github.com/TulipFarm/sprout) | Accessible React 19 + Base UI + Tailwind CSS 4 component library |
