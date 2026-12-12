@@ -1,0 +1,11 @@
+{
+  "name": "pi",
+  "setup": [
+    "npm install -g --ignore-scripts --no-fund --no-audit @earendil-works/pi-coding-agent@1.9.1"
+  ],
+  "warmup": ["PI_OFFLINE=1 pi --version"],
+  "env": {
+    "PI_OFFLINE": "1"
+  },
+  "resources": {"vcpus": 2, "memory_mib": 4096, "disk_gib": 20}
+}
