@@ -76,6 +76,7 @@ const MAX_JSON_OUTPUT: usize = 1024 * 1024;
 const DEFAULT_PAGE: u32 = 50;
 const MAX_PAGE: u32 = 200;
 const FILE_CHUNK: usize = 1024 * 1024;
+const FILE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TEMPLATE_BODY: usize = 8 * 1024 * 1024;
 const DEFAULT_EVENT_PAGE: usize = 100;
 const MAX_USAGE_RANGE_MS: i64 = 93 * 24 * HOUR_MS;
@@ -2506,6 +2507,15 @@ fn guest_error(status: tonic::Status) -> ApiError {
     ApiError::from_guest(&status)
 }
 
+async fn file_rpc<T>(
+    future: impl std::future::Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, ApiError> {
+    tokio::time::timeout(FILE_RPC_TIMEOUT, future)
+        .await
+        .map_err(|_| ApiError::internal("guest agent timed out"))?
+        .map_err(guest_error)
+}
+
 fn file_json(name_key: &str, info: &FileInfo) -> Value {
     let kind = match info.kind() {
         FileKind::File => "file",
@@ -2532,13 +2542,9 @@ async fn read_file(
     let opened = app.sandboxes.open(&id, &origin).await?;
     let busy = opened.busy;
     let mut client = FilesClient::new(opened.channel);
-    let info = client
-        .stat(target.clone())
-        .await
-        .map_err(guest_error)?
-        .into_inner();
+    let info = file_rpc(client.stat(target.clone())).await?.into_inner();
     if info.kind() == FileKind::Dir {
-        let list = client.list(target).await.map_err(guest_error)?.into_inner();
+        let list = file_rpc(client.list(target)).await?.into_inner();
         let entries: Vec<Value> = list.entries.iter().map(|e| file_json("name", e)).collect();
         return Ok(Json(json!({
             "path": list.path,
@@ -2547,8 +2553,8 @@ async fn read_file(
         }))
         .into_response());
     }
-    let mut stream = client.read(target).await.map_err(guest_error)?.into_inner();
-    let first = stream.message().await.map_err(guest_error)?;
+    let mut stream = file_rpc(client.read(target)).await?.into_inner();
+    let first = file_rpc(stream.message()).await?;
     let Some(ReadPart::Info(info)) = first.and_then(|c| c.chunk) else {
         return Err(ApiError::internal("guest sent no file info"));
     };
@@ -2646,15 +2652,9 @@ async fn read_archive(
     let opened = app.sandboxes.open(&id, &origin).await?;
     let busy = opened.busy;
     let mut client = FilesClient::new(opened.channel);
-    let mut stream = client
-        .read_archive(target)
-        .await
-        .map_err(guest_error)?
-        .into_inner();
-    let first = stream
-        .message()
-        .await
-        .map_err(guest_error)?
+    let mut stream = file_rpc(client.read_archive(target)).await?.into_inner();
+    let first = file_rpc(stream.message())
+        .await?
         .map(|ArchiveChunk { data }| Bytes::from(data));
     let head = futures_util::stream::iter(first.into_iter().map(Ok::<Bytes, io::Error>));
     let tail = stream.map(move |item| match (&busy, item) {
@@ -2743,14 +2743,13 @@ async fn delete_file(
     let target = query.target()?;
     let opened = app.sandboxes.open(&id, &origin).await?;
     let _running = app.sandboxes.hub.begin(&id, &origin);
-    FilesClient::new(opened.channel)
-        .remove(RemoveRequest {
-            path: target.path.clone(),
-            user: target.user,
-            recursive: query.recursive,
-        })
-        .await
-        .map_err(guest_error)?;
+    let mut client = FilesClient::new(opened.channel);
+    file_rpc(client.remove(RemoveRequest {
+        path: target.path.clone(),
+        user: target.user,
+        recursive: query.recursive,
+    }))
+    .await?;
     app.sandboxes.event(
         "file.deleted",
         &origin,
