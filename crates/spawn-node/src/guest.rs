@@ -29,6 +29,8 @@ use crate::netplan::GUEST_IP;
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub const MAX_EXEC_OUTPUT: usize = 10 * 1024 * 1024;
+const GUEST_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const GUEST_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub enum Dialer {
@@ -138,6 +140,9 @@ pub async fn connect(dialer: &Dialer, timeout: Duration) -> Result<Channel> {
         let dialer = dialer.clone();
         let connector = tower::service_fn(move |_: Uri| dialer.clone().dial());
         match Endpoint::from_static("http://guest")
+            .http2_keep_alive_interval(GUEST_KEEP_ALIVE_INTERVAL)
+            .keep_alive_timeout(GUEST_KEEP_ALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
             .connect_with_connector(connector)
             .await
         {

@@ -14,6 +14,7 @@ use crate::volume::{self, Attach};
 
 const GUEST_INIT: &str = "/usr/local/bin/spawn-guest";
 const GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const SENTRY_OVERHEAD_MIB: u64 = 256;
 const CAPS: &[&str] = &[
     "CAP_AUDIT_WRITE",
     "CAP_CHOWN",
@@ -186,6 +187,8 @@ impl Container {
         let cgroup_dir = Path::new(CGROUP_ROOT)
             .join(CGROUP_PARENT)
             .join(&container.id);
+        let high_bytes = u64::from(limits.memory_mib) * 1024 * 1024;
+        let _ = std::fs::write(cgroup_dir.join("memory.high"), high_bytes.to_string());
         crate::io::apply_io_max(&cgroup_dir, &container.bundle, &limits.disk_io)?;
         Ok(container)
     }
@@ -410,7 +413,7 @@ fn remove_cgroup(id: &str) {
 
 fn config(id: &str, bundle: &Path, root: &str, netns: &Path, limits: &Limits) -> Value {
     let caps = json!(CAPS);
-    let memory = u64::from(limits.memory_mib) * 1024 * 1024;
+    let memory = (u64::from(limits.memory_mib) + SENTRY_OVERHEAD_MIB) * 1024 * 1024;
     let mut mounts = vec![
         mount_entry("/proc", "proc", &[]),
         mount_entry("/dev", "tmpfs", &["nosuid", "mode=755"]),
@@ -433,7 +436,6 @@ fn config(id: &str, bundle: &Path, root: &str, netns: &Path, limits: &Limits) ->
         ),
         mount_entry("/sys", "sysfs", &["nosuid", "noexec", "nodev", "ro"]),
         mount_entry("/run", "tmpfs", &["nosuid", "nodev", "mode=755"]),
-        mount_entry("/tmp", "tmpfs", &["nosuid", "nodev", "mode=1777"]),
     ];
     mounts.extend((0..volume::SLOTS).map(|slot| {
         json!({
@@ -486,4 +488,32 @@ fn mount_entry(destination: &str, fstype: &str, options: &[&str]) -> Value {
         "source": fstype,
         "options": options,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::DiskIoLimits;
+
+    #[test]
+    fn config_adds_sentry_headroom_and_keeps_tmp_on_disk() {
+        let limits = Limits {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_io: DiskIoLimits::default(),
+        };
+        let cfg = config(
+            "sbx_test",
+            Path::new("/tmp/bundle"),
+            "rootfs",
+            Path::new("/var/run/netns/test"),
+            &limits,
+        );
+        assert_eq!(
+            cfg["linux"]["resources"]["memory"]["limit"],
+            json!((2048 + SENTRY_OVERHEAD_MIB) * 1024 * 1024)
+        );
+        let mounts = cfg["mounts"].as_array().unwrap();
+        assert!(!mounts.iter().any(|m| m["destination"] == "/tmp"));
+    }
 }
