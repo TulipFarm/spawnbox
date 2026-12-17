@@ -414,6 +414,45 @@ Accept: text/event-stream
         events: [["sandbox.forked", "3 copies"]],
       },
     ],
+    extrasTitle: "A sandbox for AI code review agents.",
+    extras: [
+      {
+        title: "Give each review its own sandbox",
+        body: "A review agent often runs code that someone else wrote. Clone the branch of the pull request into a new sandbox. The code runs there, not on your server.",
+        call: {
+          lang: "http",
+          code: `POST /v1/sandboxes/$S/git:clone
+
+{"url": "https://github.com/acme/api",
+ "branch": "fix-login", "depth": 1}`,
+        },
+      },
+      {
+        title: "Ask for a review, not a fix",
+        body: "Run the agent with a review prompt and read its notes from the output. The GitHub token and the model key stay outside the sandbox.",
+        call: {
+          lang: "http",
+          code: `POST /v1/sandboxes/$S/exec
+
+{"cmd": "claude -p 'Review src/'",
+ "cwd": "/workspace/api",
+ "timeout_s": 1800}`,
+        },
+      },
+      {
+        title: "Limit what it can reach",
+        body: "Start the sandbox with a list of allowed hosts. Every other host is blocked, and Spawnbox records each connection.",
+        call: {
+          lang: "http",
+          code: `POST /v1/sandboxes
+
+{"template": "claude-code",
+ "egress": {"mode": "allowlist",
+  "allow": ["api.anthropic.com",
+   "github.com"]}}`,
+        },
+      },
+    ],
     limits: [
       "Each template pins one release of its agent. To update the agent, change the version in its file and build the template again.",
       "Copilot CLI has no held-secret setup yet, because we have not checked which hosts it sends its token to.",
