@@ -256,6 +256,8 @@ pub struct Args {
     autoscale_down_pct: u8,
     #[arg(long, default_value_t = 1200)]
     autoscale_down_after_s: u32,
+    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u32).range(0..=3600))]
+    autoscale_worker_warmup_s: u32,
 }
 
 fn check_unreadable(
@@ -302,6 +304,7 @@ fn autoscale_settings(args: &Args) -> Result<Option<fleet::autoscale::Settings>>
         up_after_ms: i64::from(args.autoscale_up_after_s) * 1000,
         down_ratio: f64::from(args.autoscale_down_pct) / 100.0,
         down_after_ms: i64::from(args.autoscale_down_after_s) * 1000,
+        worker_warmup_ms: i64::from(args.autoscale_worker_warmup_s) * 1000,
     }))
 }
 

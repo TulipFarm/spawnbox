@@ -85,6 +85,7 @@ To see all the flags, type `/opt/spawnbox/bin/spawn-api serve --help`.
 | `--autoscale-up-after-s` | 120 | Seconds the load must stay high |
 | `--autoscale-down-pct` | 30 | Remove a worker when the load is below this percent |
 | `--autoscale-down-after-s` | 1200 | Seconds the load must stay low |
+| `--autoscale-worker-warmup-s` | 180 | Maximum seconds to wait for a newly joined worker to report ready templates before scaling again (`0` disables) |
 
 To show previews on the internet:
 

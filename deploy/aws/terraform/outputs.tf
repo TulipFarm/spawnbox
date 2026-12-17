@@ -9,9 +9,12 @@ output "hook_env" {
     AWS_REGION=${var.region}
     SPAWNBOX_FLEET=${var.fleet}
     SPAWNBOX_LAUNCH_TEMPLATE=${aws_launch_template.worker.id}
+    SPAWNBOX_LAUNCH_TEMPLATE_VERSION='$Default'
     SPAWNBOX_SUBNETS="${join(" ", var.subnet_ids)}"
     SPAWNBOX_PRIMARY_URL=${var.primary_url}
     SPAWNBOX_PREVIEW_URL=${var.preview_url}
     SPAWNBOX_WORKER_ARGS="${var.worker_args}"
+    SPAWNBOX_BOOTSTRAP_MODE=${var.bootstrap_mode}
+    SPAWNBOX_VERSION=${var.spawnbox_version}
   EOT
 }

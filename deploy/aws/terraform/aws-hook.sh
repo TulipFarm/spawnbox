@@ -12,6 +12,14 @@ find_workers() {
     --query 'Reservations[].Instances[].InstanceId' --output text
 }
 
+notify() {
+  [ -n "${SPAWNBOX_SLACK_WEBHOOK_URL:-}" ] || return 0
+  escaped=$(printf %s "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' ')
+  curl -fsS -m 5 -H 'Content-Type: application/json' \
+    -d "{\"text\":\"$escaped\"}" \
+    "$SPAWNBOX_SLACK_WEBHOOK_URL" >/dev/null 2>&1 || true
+}
+
 scale_up() {
   # shellcheck disable=SC2086 # subnet IDs separated by spaces
   set -- $SPAWNBOX_SUBNETS
@@ -42,23 +50,35 @@ EOF
       echo "sh /etc/spawnbox/worker-setup"
     } >> "$boot"
   fi
-  cat >> "$boot" <<EOF
-# Downloads can fail for a while; the join token is good for 30 minutes.
+  if [ "${SPAWNBOX_BOOTSTRAP_MODE:-install}" = "preinstalled" ]; then
+    cat >> "$boot" <<'EOF'
+systemctl enable --now spawnbox
+systemctl restart spawnbox
+EOF
+  else
+    cat >> "$boot" <<EOF
+installer=\$(mktemp)
+trap 'rm -f "\$installer"' EXIT
 for try in \$(seq 20); do
-  curl -fsSL https://raw.githubusercontent.com/TulipFarm/spawnbox/main/install.sh | sh && break
+  if curl -fsSL https://raw.githubusercontent.com/TulipFarm/spawnbox/main/install.sh -o "\$installer" && ${SPAWNBOX_VERSION:+SPAWNBOX_VERSION="$SPAWNBOX_VERSION" }sh "\$installer"; then
+    break
+  fi
   [ "\$try" -lt 20 ] || exit 1
   sleep 60
 done
-systemctl restart spawnbox
 EOF
+  fi
   tags="{Key=spawnbox-fleet,Value=$SPAWNBOX_FLEET},{Key=spawnbox-request,Value=$SPAWNBOX_REQUEST_ID}"
-  aws ec2 run-instances \
+  lt_version="${SPAWNBOX_LAUNCH_TEMPLATE_VERSION:-\$Default}"
+  launched=$(aws ec2 run-instances \
     --client-token "$SPAWNBOX_REQUEST_ID" \
-    --launch-template "LaunchTemplateId=$SPAWNBOX_LAUNCH_TEMPLATE" \
+    --launch-template "LaunchTemplateId=$SPAWNBOX_LAUNCH_TEMPLATE,Version=$lt_version" \
     --subnet-id "$subnet" \
     --tag-specifications "ResourceType=instance,Tags=[$tags]" "ResourceType=volume,Tags=[$tags]" \
     --user-data "file://$boot" \
-    --query 'Instances[].InstanceId' --output text
+    --query 'Instances[].InstanceId' --output text)
+  notify "Spawnbox scale_up ($SPAWNBOX_FLEET): launched $launched ($SPAWNBOX_REQUEST_ID)"
+  printf '%s\n' "$launched"
 }
 
 scale_down() {
@@ -73,8 +93,10 @@ scale_down() {
     return 0
   fi
   # shellcheck disable=SC2086 # one or more instance IDs
-  aws ec2 terminate-instances --instance-ids $ids \
-    --query 'TerminatingInstances[].InstanceId' --output text
+  terminated=$(aws ec2 terminate-instances --instance-ids $ids \
+    --query 'TerminatingInstances[].InstanceId' --output text)
+  notify "Spawnbox scale_down ($SPAWNBOX_FLEET): terminated $terminated (${SPAWNBOX_NODE_ID:-${SPAWNBOX_NODE_SCALE_UP:-unknown}})"
+  printf '%s\n' "$terminated"
 }
 
 case "${1:-}" in

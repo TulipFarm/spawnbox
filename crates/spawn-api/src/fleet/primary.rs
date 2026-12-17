@@ -1311,6 +1311,14 @@ pub async fn create(
         &mut origin,
         vec![KeyValue::new("spawnbox.tenant", tenant.id.clone())],
     );
+    let persistent = req.persistent;
+    let template_key = app
+        .templates
+        .key(
+            Some(&tenant.id),
+            req.template.as_deref().unwrap_or(BASE_TEMPLATE),
+        )
+        .ok();
     let placed = place_any(app, tenant, req, headers, body, origin, &span).await;
     if let Err(error) = &placed {
         span.fail(error.message.clone());
@@ -1320,13 +1328,18 @@ pub async fn create(
                 vec![("reason", "no_capacity".into())],
             );
             if let Ok(p) = primary(app)
+                && should_notify_autoscaler(persistent, p.persistent_anywhere)
                 && let Some(scaler) = p.autoscaler.get()
             {
-                scaler.refused();
+                scaler.refused(template_key);
             }
         }
     }
     placed
+}
+
+fn should_notify_autoscaler(persistent: bool, persistent_anywhere: bool) -> bool {
+    !persistent || persistent_anywhere
 }
 
 async fn place_any(
@@ -2232,6 +2245,14 @@ impl ApiError {
 mod tests {
     use super::*;
     use crate::fleet::ReadyTemplate;
+
+    #[test]
+    fn autoscaler_skips_primary_only_persistent_refusals() {
+        assert!(should_notify_autoscaler(false, false));
+        assert!(should_notify_autoscaler(false, true));
+        assert!(!should_notify_autoscaler(true, false));
+        assert!(should_notify_autoscaler(true, true));
+    }
 
     fn admit(db: &Db, id: &str, created_at: i64) -> Result<(), db::Refused> {
         let row = db::Sandbox {

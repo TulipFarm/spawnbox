@@ -67,6 +67,7 @@ resource "aws_vpc_security_group_egress_rule" "worker_out" {
 
 resource "aws_launch_template" "worker" {
   name                   = "${var.fleet}-worker"
+  update_default_version = true
   image_id               = var.ami_id != "" ? var.ami_id : nonsensitive(data.aws_ssm_parameter.ubuntu.value)
   instance_type          = var.instance_type
   vpc_security_group_ids = [aws_security_group.worker.id]
