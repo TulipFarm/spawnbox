@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -80,6 +79,7 @@ pub struct Settings {
     pub up_after_ms: i64,
     pub down_ratio: f64,
     pub down_after_ms: i64,
+    pub worker_warmup_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -110,6 +110,7 @@ struct Fleet {
     active: usize,
     total: usize,
     pending_up: usize,
+    warming: usize,
     scaling_down: bool,
     refused: bool,
 }
@@ -130,7 +131,7 @@ fn decide(s: &Settings, f: &Fleet, t: &Trend, now: i64) -> Decision {
         }
         return Decision::Wait;
     }
-    if f.pending_up > 0 {
+    if f.pending_up > 0 || f.warming > 0 {
         return Decision::Wait;
     }
     let lasted = |since: Option<i64>, after: i64| since.is_some_and(|t0| now - t0 >= after);
@@ -195,21 +196,77 @@ fn fleet_load(hosts: &[Capacity]) -> Option<f64> {
     .map(|r| r.clamp(0.0, 1.0))
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Status {
+    trend: Trend,
+    warming: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Refusal {
+    pending: bool,
+    template: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Warming {
+    until_ms: i64,
+    template: Option<String>,
+}
+
+fn worker_ready_for_warmup(capacity: &Capacity, template: Option<&str>) -> bool {
+    match template {
+        Some(key) => capacity.template(key).is_some(),
+        None => !capacity.templates.is_empty(),
+    }
+}
+
+fn prune_warming(
+    warming: &mut HashMap<String, Warming>,
+    nodes: &[NodeRow],
+    capacities: &HashMap<String, Capacity>,
+    now: i64,
+) {
+    let active: HashSet<&str> = nodes
+        .iter()
+        .filter(|n| n.kind == node_kind::WORKER && n.state == node_state::READY && !n.draining)
+        .map(|n| n.id.as_str())
+        .collect();
+    warming.retain(|node, state| {
+        if now >= state.until_ms || !active.contains(node.as_str()) {
+            return false;
+        }
+        capacities
+            .get(node)
+            .is_none_or(|c| !worker_ready_for_warmup(c, state.template.as_deref()))
+    });
+}
+
 pub struct Autoscaler {
     settings: Settings,
-    status: Mutex<Trend>,
-    refused: AtomicBool,
+    status: Mutex<Status>,
+    refused: Mutex<Refusal>,
     wake: Notify,
 }
 
 impl Autoscaler {
-    pub fn refused(&self) {
-        self.refused.store(true, Ordering::SeqCst);
+    pub fn refused(&self, template: Option<String>) {
+        let mut guard = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = true;
+        if template.is_some() {
+            guard.template = template;
+        }
+        drop(guard);
         self.wake.notify_one();
     }
 
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    fn take_refusal(&self) -> Refusal {
+        let mut guard = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
     }
 }
 
@@ -218,6 +275,8 @@ struct Memory {
     trend: Trend,
     retry_at: HashMap<String, i64>,
     sent: HashSet<String>,
+    warming: HashMap<String, Warming>,
+    last_refused_template: Option<String>,
 }
 
 pub fn start(app: AppState, settings: Settings) -> Result<tokio::task::JoinHandle<()>> {
@@ -231,7 +290,7 @@ pub fn start(app: AppState, settings: Settings) -> Result<tokio::task::JoinHandl
     let scaler = Arc::new(Autoscaler {
         settings,
         status: Mutex::default(),
-        refused: AtomicBool::new(false),
+        refused: Mutex::default(),
         wake: Notify::new(),
     });
     if p.autoscaler.set(Arc::clone(&scaler)).is_err() {
@@ -256,8 +315,12 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
     let p = primary::primary(app).map_err(|e| anyhow!(e.message))?;
     let now = now_ms();
     let nodes = app.db.list_nodes()?;
+    let refusal = scaler.take_refusal();
+    if refusal.template.is_some() {
+        memory.last_refused_template = refusal.template;
+    }
     let mut fleet = Fleet {
-        refused: scaler.refused.swap(false, Ordering::SeqCst),
+        refused: refusal.pending,
         ..Fleet::default()
     };
     let open = app.db.scale_requests(true, u32::MAX)?;
@@ -270,6 +333,15 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
             UP => {
                 if let Some(node) = request.node.as_deref() {
                     end(app, &request, Some(node), "joined", "autoscale.done");
+                    if s.worker_warmup_ms > 0 {
+                        memory.warming.insert(
+                            node.to_owned(),
+                            Warming {
+                                until_ms: now + s.worker_warmup_ms,
+                                template: memory.last_refused_template.clone(),
+                            },
+                        );
+                    }
                 } else if request.expires_at.is_some_and(|at| at <= now) {
                     if due {
                         if stop_unjoined(s, &request).await {
@@ -341,6 +413,8 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
     }
     let nodes = app.db.list_nodes()?;
     let counts = app.db.node_sandbox_counts()?;
+    let live: HashMap<String, Capacity> = p.capacities().into_iter().collect();
+    prune_warming(&mut memory.warming, &nodes, &live, now);
     let retiring: HashSet<String> = open_retirements.into_iter().map(|r| r.node).collect();
     let workers: Vec<&NodeRow> = nodes
         .iter()
@@ -354,6 +428,7 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
     fleet.load = current_load(app, p)?;
     fleet.active = active.len();
     fleet.total = workers.iter().filter(|n| may_run(n, now)).count() + fleet.pending_up;
+    fleet.warming = memory.warming.len();
     memory.trend.update(fleet.load, s, now);
 
     match decide(s, &fleet, &memory.trend, now) {
@@ -374,7 +449,10 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
             }
         }
     }
-    *scaler.status.lock().unwrap_or_else(|e| e.into_inner()) = memory.trend;
+    *scaler.status.lock().unwrap_or_else(|e| e.into_inner()) = Status {
+        trend: memory.trend,
+        warming: memory.warming.len(),
+    };
     Ok(())
 }
 
@@ -763,7 +841,7 @@ pub async fn status(State(app): State<AppState>) -> Result<Json<Value>, ApiError
         })));
     };
     let s = &scaler.settings;
-    let trend = *scaler.status.lock().unwrap_or_else(|e| e.into_inner());
+    let status = *scaler.status.lock().unwrap_or_else(|e| e.into_inner());
     Ok(Json(json!({
         "enabled": true,
         "policy": "hook",
@@ -775,10 +853,12 @@ pub async fn status(State(app): State<AppState>) -> Result<Json<Value>, ApiError
         "up_after_s": s.up_after_ms / 1000,
         "down_pct": (s.down_ratio * 100.0).round(),
         "down_after_s": s.down_after_ms / 1000,
+        "worker_warmup_s": s.worker_warmup_ms / 1000,
+        "warming": status.warming,
         "load": load,
         "workers": workers,
-        "high_since": trend.high_since.map(rfc3339_ms),
-        "low_since": trend.low_since.map(rfc3339_ms),
+        "high_since": status.trend.high_since.map(rfc3339_ms),
+        "low_since": status.trend.low_since.map(rfc3339_ms),
         "requests": requests,
     })))
 }
@@ -796,6 +876,7 @@ mod tests {
             up_after_ms: 120_000,
             down_ratio: 0.3,
             down_after_ms: 1_200_000,
+            worker_warmup_ms: 180_000,
         }
     }
 
@@ -882,6 +963,89 @@ mod tests {
             ..fleet(0.2, 3)
         };
         assert_eq!(after(&s, &full, 0), Decision::Wait);
+    }
+
+    #[test]
+    fn warming_worker_waits_for_templates_and_then_scales_down_to_zero() {
+        let s = Settings {
+            min_workers: 0,
+            ..settings()
+        };
+        let warming_refused = Fleet {
+            refused: true,
+            warming: 1,
+            ..fleet(0.8, 1)
+        };
+        assert_eq!(after(&s, &warming_refused, 120_000), Decision::Wait);
+        let warming_idle = Fleet {
+            warming: 1,
+            ..fleet(0.0, 1)
+        };
+        assert_eq!(after(&s, &warming_idle, 1_200_000), Decision::Wait);
+        let idle = fleet(0.0, 1);
+        assert!(matches!(after(&s, &idle, 1_200_000), Decision::Down(_)));
+    }
+
+    #[test]
+    fn prune_warming_clears_on_template_ready_or_timeout() {
+        let worker = |id: &str, state: &str| NodeRow {
+            id: id.into(),
+            url: String::new(),
+            state: state.into(),
+            boot: None,
+            seq: 0,
+            report: None,
+            last_seen: Some(0),
+            created_at: 0,
+            removed_at: None,
+            draining: false,
+            kind: node_kind::WORKER.into(),
+        };
+        let nodes = vec![worker("nod_a", node_state::READY)];
+        let mut warming = HashMap::from([(
+            "nod_a".into(),
+            Warming {
+                until_ms: 180_000,
+                template: Some("tenant:claude-code".into()),
+            },
+        )]);
+        let mut capacities = HashMap::from([("nod_a".into(), Capacity::default())]);
+        prune_warming(&mut warming, &nodes, &capacities, 10_000);
+        assert_eq!(warming.len(), 1);
+
+        let mut other_template = Capacity::default();
+        other_template.templates.push(crate::fleet::ReadyTemplate {
+            key: "tenant:base".into(),
+            spec_sha256: "sha1".into(),
+            vcpus: 2,
+            memory_mib: 4096,
+        });
+        capacities.insert("nod_a".into(), other_template);
+        prune_warming(&mut warming, &nodes, &capacities, 20_000);
+        assert_eq!(warming.len(), 1);
+
+        capacities
+            .get_mut("nod_a")
+            .unwrap()
+            .templates
+            .push(crate::fleet::ReadyTemplate {
+                key: "tenant:claude-code".into(),
+                spec_sha256: "sha2".into(),
+                vcpus: 2,
+                memory_mib: 4096,
+            });
+        prune_warming(&mut warming, &nodes, &capacities, 30_000);
+        assert!(warming.is_empty());
+
+        warming.insert(
+            "nod_a".into(),
+            Warming {
+                until_ms: 180_000,
+                template: Some("tenant:missing".into()),
+            },
+        );
+        prune_warming(&mut warming, &nodes, &capacities, 180_000);
+        assert!(warming.is_empty());
     }
 
     #[test]

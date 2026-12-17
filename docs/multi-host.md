@@ -603,12 +603,22 @@ How it decides:
   drained. A host that is short of memory counts as full.
 - If a create gets `503 no_capacity`, the primary asks for one more
   worker at once. It does not wait for `--autoscale-up-after-s`.
+  Persistent sandboxes only trigger scale-up when
+  `--persistent-placement any` is enabled; with the default `primary`,
+  a worker cannot host them.
 - If the load stays above `--autoscale-up-pct` for
   `--autoscale-up-after-s`, the primary asks for one more worker
   (`scale_up`).
+- After a new worker joins, it still needs time to build templates
+  before it can host sandboxes. The autoscaler holds new scale-up and
+  scale-down decisions for up to `--autoscale-worker-warmup-s` (default
+  `180`), and exits warmup early as soon as the worker reports a ready
+  build of the template that was refused.
 - If there are fewer workers than `--autoscale-min-workers`, the primary
   asks for all the missing workers at once. To get ready for a known
-  burst, raise the minimum before it starts.
+  burst, raise the minimum before it starts. With the default
+  `--autoscale-min-workers 0`, the fleet scales all the way back down to
+  zero workers when idle.
 - If the load stays below `--autoscale-down-pct` for
   `--autoscale-down-after-s`, the primary
   [retires](#retire-a-worker-safely) the worker with the fewest
@@ -667,10 +677,22 @@ How it decides:
 
 To change new workers, add these to `/etc/spawnbox/aws-hook.env`:
 
-- `SPAWNBOX_WORKER_ARGS`: more flags for each worker, for example
-  `"--max-sandboxes 64"`. The Terraform variable `worker_args` sets it.
+- `SPAWNBOX_WORKER_ARGS`: more flags for each worker. The Terraform
+  variable `worker_args` defaults to `"--self-fence --fence-after-s 60"`
+  so unreachable workers stop serving on their own.
+- `SPAWNBOX_BOOTSTRAP_MODE`: `install` (default) downloads and runs
+  `install.sh` on boot; `preinstalled` starts the `spawnbox` service
+  already baked into `ami_id` for faster joins and no GitHub dependency.
+- `SPAWNBOX_VERSION`: optional Spawnbox release version passed to
+  `install.sh` when `SPAWNBOX_BOOTSTRAP_MODE=install`.
+- `SPAWNBOX_LAUNCH_TEMPLATE_VERSION`: launch template version to boot
+  (default `'$Default'`; single-quote `$Default` so the shell does not
+  expand it when sourcing `/etc/spawnbox/aws-hook.env`).
+- `SPAWNBOX_SLACK_WEBHOOK_URL`: optional Slack incoming webhook URL.
+  When set, the hook posts a best-effort notification after each
+  `scale_up` launch and `scale_down` termination.
 - `SPAWNBOX_WORKER_SETUP`: path to a script on the primary. Each new
-  worker runs it as root at boot, before Spawnbox is installed, for
+  worker runs it as root at boot, before Spawnbox is started, for
   example to start a monitoring agent. It goes in the EC2 user data,
   which is at most 16 KB. Do not change it while a worker is still to
   join: a request sent again must have the same user data.

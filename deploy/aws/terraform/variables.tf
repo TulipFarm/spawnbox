@@ -37,9 +37,9 @@ variable "instance_type" {
 }
 
 variable "worker_args" {
-  description = "More flags for each worker, for example \"--max-sandboxes 64\""
+  description = "More flags for each worker, for example \"--self-fence --fence-after-s 60 --max-sandboxes 64\""
   type        = string
-  default     = ""
+  default     = "--self-fence --fence-after-s 60"
 }
 
 variable "disk_gib" {
@@ -50,6 +50,18 @@ variable "disk_gib" {
 
 variable "ami_id" {
   description = "Worker image. Empty for the latest Ubuntu 24.04. An image with Spawnbox already installed makes workers join faster."
+  type        = string
+  default     = ""
+}
+
+variable "bootstrap_mode" {
+  description = "How new workers start Spawnbox: \"install\" runs install.sh on boot; \"preinstalled\" starts the service already baked into ami_id."
+  type        = string
+  default     = "install"
+}
+
+variable "spawnbox_version" {
+  description = "Optional Spawnbox release version to pass to install.sh when bootstrap_mode is \"install\"."
   type        = string
   default     = ""
 }
