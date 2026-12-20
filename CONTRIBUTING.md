@@ -58,4 +58,4 @@ Never use production credentials or personal data in sandbox tests.
 Do not add private infrastructure, secrets, or paid-service dependencies.
 
 Unless explicitly stated otherwise, contributions to Spawnbox's own code
-are provided under the project's Apache-2.0 license.
+are provided under the project's MIT license.

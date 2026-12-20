@@ -7,7 +7,7 @@ name = "spawnbox-sdk"
 version = "0.1.0"
 description = "Official Python SDK for the self-hosted Spawnbox microVM sandbox runtime"
 readme = "README.md"
-license = "Apache-2.0"
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = []
 keywords = ["spawnbox", "sandbox", "microvm", "firecracker", "ai-agents", "sdk"]

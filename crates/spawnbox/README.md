@@ -173,7 +173,7 @@ async fn inspect(client: &SpawnboxClient, id: &str) {
 
 - API docs: [docs.rs/spawnbox](https://docs.rs/spawnbox)
 - Spawnbox server & API reference: [github.com/TulipFarm/spawnbox](https://github.com/TulipFarm/spawnbox)
-- License: [Apache-2.0](https://github.com/TulipFarm/spawnbox/blob/main/LICENSE)
+- License: [MIT](https://github.com/TulipFarm/spawnbox/blob/main/LICENSE)
 
 ---
 

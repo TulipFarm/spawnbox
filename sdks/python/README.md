@@ -216,7 +216,7 @@ except SpawnboxError as err:
 
 ## License
 
-[Apache-2.0](https://github.com/TulipFarm/spawnbox/blob/main/LICENSE)
+[MIT](https://github.com/TulipFarm/spawnbox/blob/main/LICENSE)
 
 ---
 

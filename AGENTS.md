@@ -2,11 +2,11 @@
 
 `CLAUDE.md` symlinks `AGENTS.md` — always edit `AGENTS.md`.
 
-Open-source (Apache-2.0), self-hosted microVM sandbox runtime in Rust (edition 2024). Firecracker is the default runtime target (Linux `x86_64`). Full design: [ARCHITECTURE.md](ARCHITECTURE.md).
+Open-source (MIT), self-hosted microVM sandbox runtime in Rust (edition 2024). Firecracker is the default runtime target (Linux `x86_64`). Full design: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Architectural Invariants
 
-1. **Strictly open-source & self-hosted:** Apache-2.0 (third-party code keeps its own licenses). Never introduce private components, paid tiers, or a required hosted control plane; never reference internal tickets or private repos.
+1. **Strictly open-source & self-hosted:** MIT (third-party code keeps its own licenses). Never introduce private components, paid tiers, or a required hosted control plane; never reference internal tickets or private repos.
 2. **Accurate docs only:** keep [README.md](README.md) capabilities and limitations faithful to what is implemented — never describe unbuilt features as live.
 3. **Sandbox testing safety:** real Firecracker tests require a dedicated Linux KVM host (never substitute mocks as proof of VM boot). Never run untrusted sandbox workloads on personal or production machines. Run one test process at a time against shared local state.
 4. **Gated `unsafe`:** workspace lints deny `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Every `unsafe` block must carry a single-line `// SAFETY:` comment.

@@ -2,7 +2,7 @@
   "name": "@tulipfarm/spawnbox",
   "version": "0.1.0",
   "description": "Official TypeScript SDK for the self-hosted Spawnbox microVM sandbox runtime",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "homepage": "https://spawnbox.tulipfarm.ai",
   "repository": {
     "type": "git",

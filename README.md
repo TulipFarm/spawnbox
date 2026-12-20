@@ -16,7 +16,7 @@
 [How it works](ARCHITECTURE.md) ·
 [TulipFarm](https://tulipfarm.ai)
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-1d4ed8?style=flat-square)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-1d4ed8?style=flat-square)](LICENSE)
 [![crates.io](https://img.shields.io/crates/v/spawnbox?style=flat-square&color=1d4ed8)](https://crates.io/crates/spawnbox)
 [![Latest release](https://img.shields.io/github/v/release/TulipFarm/spawnbox?style=flat-square&color=1d4ed8&label=release)](https://github.com/TulipFarm/spawnbox/releases)
 [![GitHub stars](https://img.shields.io/github/stars/TulipFarm/spawnbox?style=flat-square&color=1d4ed8)](https://github.com/TulipFarm/spawnbox/stargazers)
@@ -1318,7 +1318,7 @@ If you find a security problem, do not open a public issue. Read
 
 ## License
 
-The Spawnbox code has the [Apache-2.0](LICENSE) license. Dependencies,
+The Spawnbox code has the [MIT](LICENSE) license. Dependencies,
 guest kernels and base images keep their own licenses.
 
 Spawnbox is open source and you run it on your own servers. There is no

@@ -169,7 +169,7 @@ export async function renderOg(c: OgCard): Promise<Buffer> {
         { display: "flex", borderTop: `1.5px solid ${blue}` },
         kv("PROJECT", "SPAWNBOX", true),
         kv("RUNTIME", "FIRECRACKER · gVISOR"),
-        kv("LICENSE", "APACHE-2.0"),
+        kv("LICENSE", "MIT"),
         kv("SOURCE", "github.com/TulipFarm/spawnbox", false, 2),
       ),
     ),
