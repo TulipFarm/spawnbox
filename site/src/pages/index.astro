@@ -189,7 +189,7 @@ const software = [
       "Open-source sandbox server for AI agent platforms. Runs Firecracker microVMs on your own Linux servers, with a gVisor fallback.",
     applicationCategory: "DeveloperApplication",
     operatingSystem: "Linux",
-    license: "https://www.apache.org/licenses/LICENSE-2.0",
+    license: "https://github.com/TulipFarm/spawnbox/blob/main/LICENSE",
     isAccessibleForFree: true,
     offers: { "@type": "Offer", price: 0, priceCurrency: "USD" },
     featureList: groups.flatMap((g) => g.items.map(([name]) => name)),
@@ -203,7 +203,7 @@ const software = [
     name: "spawnbox",
     codeRepository: repo,
     programmingLanguage: "Rust",
-    license: "https://www.apache.org/licenses/LICENSE-2.0",
+    license: "https://github.com/TulipFarm/spawnbox/blob/main/LICENSE",
     targetProduct: { "@id": `${site}#software` },
   },
 ];
@@ -214,7 +214,7 @@ const compare: { row: string; cells: [Mark, string][] }[] = [
   {
     row: "Open source",
     cells: [
-      ["yes", "Apache-2.0"],
+      ["yes", "MIT"],
       ["yes", "Apache-2.0"],
       ["no", "Repo archived Oct 2026; core moved private"],
       ["yes", "Apache-2.0"],

@@ -18,7 +18,7 @@
   .bob{animation:bob 3.2s ease-in-out infinite}.blink{animation:blink 1.6s steps(2) infinite}
   @keyframes bob{50%{transform:translateY(-5px)}}@keyframes blink{50%{opacity:.25}}
   @media (prefers-reduced-motion:reduce){.bob,.blink{animation:none}}</style><defs><pattern id="g" width="41.57" height="24" patternUnits="userSpaceOnUse"><path d="M0 12 20.78 0 41.57 12 20.78 24z" class="grid"/></pattern></defs><rect class="paper" width="1280" height="480"/><rect width="1280" height="480" fill="url(#g)"/>
-  <text class="m mut" x="72" y="96">OPEN SOURCE · APACHE-2.0 · SELF-HOSTED</text>
+  <text class="m mut" x="72" y="96">OPEN SOURCE · MIT · SELF-HOSTED</text>
   <text class="h" x="68" y="170">Sandboxes for AI agents,</text>
   <text class="h hl" x="68" y="240">on your own servers.</text>
   <text class="p" x="72" y="292">Each agent gets its own small, safe computer. Ready in</text>
