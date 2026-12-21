@@ -218,18 +218,18 @@ impl Inner {
         usage
     }
 
-    fn reserved_mib(&self) -> u64 {
+    fn reserved_mib(&self, overhead_mib: u64) -> u64 {
         let running = self
             .records
             .values()
             .filter(|r| matches!(r.vm, VmState::Running(_) | VmState::Changing))
-            .map(|r| r.limits.memory_mib);
+            .map(|r| u64::from(r.limits.memory_mib) + overhead_mib);
         let starting = self
             .starting
             .values()
             .filter(|s| s.here)
-            .map(|s| s.limits.memory_mib);
-        running.chain(starting).map(u64::from).sum()
+            .map(|s| u64::from(s.limits.memory_mib) + overhead_mib);
+        running.chain(starting).sum()
     }
 
     fn snapshot_bytes(&self, tenant: &str) -> u64 {
@@ -335,6 +335,7 @@ pub struct Settings {
     pub warm_min: usize,
     pub warm_reserve: usize,
     pub memory_limit_mib: u64,
+    pub memory_overhead_mib: u64,
     pub memory_pressure_pct: u8,
     pub shutdown_pause_s: u64,
     pub cold_starts: bool,
@@ -733,8 +734,10 @@ impl Sandboxes {
         if here && self.under_pressure() {
             return Err(Self::pressure_error());
         }
+        let overhead = self.settings.memory_overhead_mib;
         if here
-            && inner.reserved_mib() + u64::from(limits.memory_mib) > self.settings.memory_limit_mib
+            && inner.reserved_mib(overhead) + u64::from(limits.memory_mib) + overhead
+                > self.settings.memory_limit_mib
         {
             return Err(Self::no_memory());
         }
@@ -772,7 +775,10 @@ impl Sandboxes {
     }
 
     pub fn memory_reserved(&self) -> (u64, u64) {
-        (self.inner().reserved_mib(), self.settings.memory_limit_mib)
+        (
+            self.inner().reserved_mib(self.settings.memory_overhead_mib),
+            self.settings.memory_limit_mib,
+        )
     }
 
     pub fn total_slots(&self) -> usize {

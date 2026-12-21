@@ -1,6 +1,7 @@
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -14,7 +15,8 @@ use crate::volume::{self, Attach};
 
 const GUEST_INIT: &str = "/usr/local/bin/spawn-guest";
 const GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const SENTRY_OVERHEAD_MIB: u64 = 256;
+const SENTRY_OVERHEAD_MIB: u64 = crate::GVISOR_MEMORY_OVERHEAD_MIB;
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(60);
 const CAPS: &[&str] = &[
     "CAP_AUDIT_WRITE",
     "CAP_CHOWN",
@@ -95,6 +97,13 @@ impl Runsc {
         let mut all = vec!["--root", state.to_str().context("state path")?];
         all.extend_from_slice(args);
         run(self.bin.to_str().context("runsc path")?, &all).await
+    }
+
+    async fn cmd_with_timeout(&self, args: &[&str], limit: Duration) -> Result<String> {
+        let state = self.state();
+        let mut all = vec!["--root", state.to_str().context("state path")?];
+        all.extend_from_slice(args);
+        crate::sh::run_with_timeout(self.bin.to_str().context("runsc path")?, &all, limit).await
     }
 }
 
@@ -244,7 +253,10 @@ impl Container {
     pub async fn checkpoint(&self, dir: &Path) -> Result<()> {
         let image = dir.to_str().context("checkpoint path")?;
         self.runsc
-            .cmd(&["checkpoint", "--image-path", image, &self.id])
+            .cmd_with_timeout(
+                &["checkpoint", "--image-path", image, &self.id],
+                CHECKPOINT_TIMEOUT,
+            )
             .await?;
         Ok(())
     }
@@ -252,13 +264,16 @@ impl Container {
     pub async fn checkpoint_running(&self, dir: &Path) -> Result<()> {
         let image = dir.to_str().context("checkpoint path")?;
         self.runsc
-            .cmd(&[
-                "checkpoint",
-                "--leave-running",
-                "--image-path",
-                image,
-                &self.id,
-            ])
+            .cmd_with_timeout(
+                &[
+                    "checkpoint",
+                    "--leave-running",
+                    "--image-path",
+                    image,
+                    &self.id,
+                ],
+                CHECKPOINT_TIMEOUT,
+            )
             .await?;
         Ok(())
     }

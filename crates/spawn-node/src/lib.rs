@@ -1,5 +1,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+pub const GVISOR_MEMORY_OVERHEAD_MIB: u64 = 256;
+
 mod handshake;
 pub mod io;
 pub mod netplan;

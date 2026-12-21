@@ -822,7 +822,12 @@ fn candidates(
                 || wanted.as_deref() == Some(template.spec_sha256.as_str());
             let warm = !cold && capacity.warm_ready(key, network) > 0;
             let room = capacity.free_slots.saturating_sub(placing) > 0;
-            let asked = u64::from(template.memory_mib);
+            let overhead = if capacity.backend == "gvisor" {
+                spawn_node::GVISOR_MEMORY_OVERHEAD_MIB
+            } else {
+                0
+            };
+            let asked = u64::from(template.memory_mib) + overhead;
             let memory = capacity.memory_unreserved_mib() >= asked
                 && (warm || capacity.memory_available_mib >= asked);
             if !(current && (warm || room) && memory) {

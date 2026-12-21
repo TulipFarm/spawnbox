@@ -115,7 +115,12 @@ impl Sandboxes {
             .inner()
             .records
             .iter()
-            .filter(|(_, r)| matches!(r.vm, VmState::Running(_)) && !r.is_moving() && r.busy == 0)
+            .filter(|(_, r)| {
+                matches!(r.vm, VmState::Running(_))
+                    && !r.is_moving()
+                    && r.busy == 0
+                    && r.idle_pause_s > 0
+            })
             .min_by_key(|(_, r)| r.last_active)
             .map(|(id, r)| (id.clone(), Arc::clone(&r.lock)));
         let Some((id, lock)) = victim else {
