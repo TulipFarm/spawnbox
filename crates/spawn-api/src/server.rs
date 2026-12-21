@@ -208,7 +208,7 @@ pub struct Args {
     otlp_endpoint: Option<String>,
     #[arg(long)]
     metrics_listen: Option<SocketAddr>,
-    #[arg(long, default_value_t = 150, value_parser = clap::value_parser!(u16).range(10..=1000))]
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(10..=1000))]
     memory_overcommit_pct: u16,
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(0..=50))]
     memory_pressure_pct: u8,
@@ -769,7 +769,16 @@ async fn run(
                 warm_memory_mib: host_memory_mib()? * u64::from(args.warm_pool_memory_pct) / 100,
                 warm_min: usize::try_from(args.warm_pool_min)?,
                 warm_reserve: usize::try_from(args.max_builds)?,
-                memory_limit_mib: host_memory_mib()? * u64::from(args.memory_overcommit_pct) / 100,
+                memory_limit_mib: usable_host_memory_mib(
+                    host_memory_mib()?,
+                    HOST_MEMORY_RESERVE_MIB,
+                    args.memory_overcommit_pct,
+                ),
+                memory_overhead_mib: if matches!(args.backend, BackendArg::Gvisor) {
+                    spawn_node::GVISOR_MEMORY_OVERHEAD_MIB
+                } else {
+                    0
+                },
                 memory_pressure_pct: args.memory_pressure_pct,
                 shutdown_pause_s: args.shutdown_pause_s,
                 cold_starts: !matches!(role, Role::Worker(_)),
@@ -1125,6 +1134,13 @@ async fn metrics_text(
         metrics::render(&samples),
     )
         .into_response()
+}
+
+const HOST_MEMORY_RESERVE_MIB: u64 = 768;
+
+fn usable_host_memory_mib(total_mib: u64, reserve_mib: u64, overcommit_pct: u16) -> u64 {
+    let reserve = reserve_mib.min(total_mib / 4);
+    total_mib.saturating_sub(reserve) * u64::from(overcommit_pct) / 100
 }
 
 fn host_memory_mib() -> Result<u64> {
