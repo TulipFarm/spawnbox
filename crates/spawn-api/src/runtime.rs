@@ -904,14 +904,13 @@ impl Sandboxes {
         }
         let memory = u64::from(limits.memory_mib);
         let begin = Instant::now();
-        let mounts = self.volumes.prepare(&volumes).await?;
-        if !mounts.is_empty() {
+        let prepared = self.volumes.prepare(&volumes).await?;
+        if !prepared.is_empty() {
             span.step("volumes", begin, Instant::now());
         }
         let claiming = Instant::now();
-        let attaches: Vec<_> = mounts.iter().map(|(attach, _)| attach.clone()).collect();
         let warm = if !custom_limits
-            && (mounts.is_empty() || self.volumes.backend() == Backend::Firecracker)
+            && (prepared.is_empty() || self.volumes.backend() == Backend::Firecracker)
         {
             self.warm
                 .claim(&key, template, &ready, memory, Instant::now())
@@ -973,10 +972,10 @@ impl Sandboxes {
                 .and_then(|spec| {
                     self.start_record(&sandbox, &ready.id, spec, &own_env, &service_ports)
                 })
-                .and_then(|start| self.insert_persistent(&tenant, &sandbox, &start))
+                .and_then(|start| self.insert_persistent(&tenant, &mut sandbox, &start))
                 .inspect(|()| self.templates.hold(&ready))
         } else {
-            match self.db.insert_sandbox(&sandbox) {
+            match self.db.insert_sandbox_resolving(&mut sandbox) {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(name)) => Err(refused(&tenant, db::Refused::Volume(name))),
                 Err(error) => Err(error.into()),
@@ -993,6 +992,8 @@ impl Sandboxes {
             }
             return Err(error);
         }
+        let mounts = self.volumes.attachments(&sandbox.volumes);
+        let attaches: Vec<_> = mounts.iter().map(|(attach, _)| attach.clone()).collect();
         span.step_with(
             "claim",
             claiming,
@@ -1279,12 +1280,12 @@ impl Sandboxes {
     fn insert_persistent(
         &self,
         tenant: &Tenant,
-        sandbox: &db::Sandbox,
+        sandbox: &mut db::Sandbox,
         start: &db::StartRecord,
     ) -> Result<(), ApiError> {
         let limit = tenant.quotas.persistent_sandboxes;
         self.db
-            .insert_persistent(sandbox, start, limit)?
+            .insert_persistent_resolving(sandbox, start, limit)?
             .map_err(|r| refused(tenant, r))
     }
 
@@ -1310,7 +1311,7 @@ impl Sandboxes {
         tenant
             .quotas
             .admit_egress(self.meter.month_egress(&tenant.id, now_ms())?)?;
-        let sandbox = db::Sandbox {
+        let mut sandbox = db::Sandbox {
             id: ids::new_id("sbx").map_err(ApiError::internal)?,
             tenant: tenant.id.clone(),
             state: state::COLD.into(),
@@ -1333,8 +1334,9 @@ impl Sandboxes {
             last_cold_start_at: None,
             first_start: true,
         };
-        let start = self.start_record(&sandbox, build, spec, &own_env, &service_ports)?;
-        self.insert_persistent(tenant, &sandbox, &start)?;
+        let mut start = self.start_record(&sandbox, build, spec, &own_env, &service_ports)?;
+        self.insert_persistent(tenant, &mut sandbox, &start)?;
+        start.volumes = sandbox.volumes.clone();
         Ok((sandbox, start))
     }
 

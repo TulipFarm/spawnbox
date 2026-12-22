@@ -138,6 +138,21 @@ impl Service {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeConflict {
+    #[default]
+    Fail,
+    ReadOnly,
+    Skip,
+}
+
+impl VolumeConflict {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Fail)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeMount {
@@ -145,6 +160,8 @@ pub struct VolumeMount {
     pub path: String,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "VolumeConflict::is_default")]
+    pub on_conflict: VolumeConflict,
 }
 
 impl CreateSandbox {
@@ -1448,6 +1465,7 @@ mod tests {
             volume: volume.into(),
             path: path.into(),
             read_only: false,
+            on_conflict: VolumeConflict::Fail,
         };
         assert!(check_volume_mounts(&[mount("a", "/data"), mount("b", "/database")]).is_ok());
         assert!(check_volume_mounts(&[mount("a", "/data"), mount("b", "/data/x")]).is_err());
