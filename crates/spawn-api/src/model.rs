@@ -64,6 +64,8 @@ const RESERVED_HEADERS: &[&str] = &[
 pub struct CreateSandbox {
     pub template: Option<String>,
     pub timeout_s: Option<u64>,
+    pub vcpus: Option<u32>,
+    pub memory_mib: Option<u32>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -146,6 +148,28 @@ pub struct VolumeMount {
 }
 
 impl CreateSandbox {
+    pub fn check_resources(&self) -> Result<(), ApiError> {
+        if let Some(vcpus) = self.vcpus
+            && !VCPUS.contains(&vcpus)
+        {
+            return Err(ApiError::invalid(format!(
+                "vcpus must be {} to {}",
+                VCPUS.start(),
+                VCPUS.end()
+            )));
+        }
+        if let Some(memory_mib) = self.memory_mib
+            && !MEMORY_MIB.contains(&memory_mib)
+        {
+            return Err(ApiError::invalid(format!(
+                "memory_mib must be {} to {}",
+                MEMORY_MIB.start(),
+                MEMORY_MIB.end()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn check(&mut self, max_timeout_s: u64) -> Result<u64, ApiError> {
         if let Some(tenant) = &self.tenant
             && !crate::tenancy::is_tenant_id(tenant)
@@ -188,6 +212,7 @@ impl CreateSandbox {
                 "idle_pause_s must be 0 to {MAX_IDLE_PAUSE_S}"
             )));
         }
+        self.check_resources()?;
         check_env(&self.env)?;
         if self.labels.len() > MAX_LABELS {
             return Err(ApiError::invalid(format!("at most {MAX_LABELS} labels")));
@@ -1505,7 +1530,7 @@ mod tests {
         assert_eq!(req.egress.unwrap().allow, ["github.com", "*.npmjs.org"]);
         assert_eq!(
             create(
-                r#"{"template":"base","timeout_s":60,"env":{"CI":"1","_X2":""},"labels":{"run.id":"r-42"}}"#
+                r#"{"template":"base","timeout_s":60,"vcpus":2,"memory_mib":4096,"env":{"CI":"1","_X2":""},"labels":{"run.id":"r-42"}}"#
             ),
             Ok(60)
         );
@@ -1593,6 +1618,10 @@ mod tests {
         for json in [
             r#"{"template":"Node_22"}"#,
             r#"{"timeout_s":0}"#,
+            r#"{"vcpus":0}"#,
+            r#"{"vcpus":17}"#,
+            r#"{"memory_mib":255}"#,
+            r#"{"memory_mib":32769}"#,
             r#"{"idle_pause_s":604801}"#,
             r#"{"timeout_s":86401}"#,
             r#"{"env":{"1X":"a"}}"#,
