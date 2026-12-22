@@ -1,6 +1,9 @@
 {
   "name": "copilot",
-  "setup": ["npm install -g --no-fund --no-audit @github/copilot@1.0.109"],
+  "setup": [
+    "apt-get update && apt-get install -y --no-install-recommends fonts-liberation libasound2t64 libatk-bridge2.0-0t64 libcairo2 libcups2t64 libgbm1 libnss3 libpango-1.0-0 libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 libxrandr2 && apt-get clean",
+    "npm install -g --no-fund --no-audit @github/copilot@1.0.109"
+  ],
   "warmup": ["copilot --version"],
   "resources": {"vcpus": 2, "memory_mib": 4096, "disk_gib": 20}
 }
