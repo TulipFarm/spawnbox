@@ -568,6 +568,11 @@ pub struct VolumeRef {
     pub path: String,
     pub read_only: bool,
     pub size_gib: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model::VolumeConflict::is_default"
+    )]
+    pub on_conflict: crate::model::VolumeConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -948,6 +953,17 @@ impl Db {
     }
 
     pub fn insert_sandbox(&self, sandbox: &Sandbox) -> Result<Result<(), String>> {
+        let mut copy = sandbox.clone();
+        Ok(self
+            .insert(&mut copy, None)?
+            .map_err(|refused| match refused {
+                Refused::Volume(name) => name,
+                Refused::Persistent(_) => unreachable!("only persistent sandboxes count"),
+            }))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn insert_sandbox_resolving(&self, sandbox: &mut Sandbox) -> Result<Result<(), String>> {
         Ok(self
             .insert(sandbox, None)?
             .map_err(|refused| match refused {
@@ -956,9 +972,21 @@ impl Db {
             }))
     }
 
+    #[cfg(test)]
     pub fn insert_persistent(
         &self,
         sandbox: &Sandbox,
+        start: &StartRecord,
+        limit: Option<u64>,
+    ) -> Result<Result<(), Refused>> {
+        let mut copy = sandbox.clone();
+        self.insert_persistent_resolving(&mut copy, start, limit)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn insert_persistent_resolving(
+        &self,
+        sandbox: &mut Sandbox,
         start: &StartRecord,
         limit: Option<u64>,
     ) -> Result<Result<(), Refused>> {
@@ -967,16 +995,29 @@ impl Db {
 
     fn insert(
         &self,
-        sandbox: &Sandbox,
+        sandbox: &mut Sandbox,
         start: Option<(&StartRecord, Option<u64>)>,
     ) -> Result<Result<(), Refused>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let mut resolved = Vec::with_capacity(sandbox.volumes.len());
         for volume in &sandbox.volumes {
-            if let Some(name) = volume_taken(&tx, volume, &sandbox.id)? {
-                return Ok(Err(Refused::Volume(name)));
+            let mut volume = volume.clone();
+            if let Some(name) = volume_taken(&tx, &volume, &sandbox.id)? {
+                match volume.on_conflict {
+                    crate::model::VolumeConflict::Fail => return Ok(Err(Refused::Volume(name))),
+                    crate::model::VolumeConflict::Skip => continue,
+                    crate::model::VolumeConflict::ReadOnly => {
+                        volume.read_only = true;
+                        if volume_taken(&tx, &volume, &sandbox.id)?.is_some() {
+                            continue;
+                        }
+                    }
+                }
             }
+            resolved.push(volume);
         }
+        sandbox.volumes = resolved;
         if let Some((_, Some(limit))) = start {
             let in_use: i64 = tx.query_row(
                 "SELECT count(*) FROM sandboxes
@@ -1033,7 +1074,7 @@ impl Db {
                     start.memory_mib,
                     to_json(&start.egress),
                     to_json(&start.secrets),
-                    to_json(&start.volumes),
+                    to_json(&sandbox.volumes),
                     start.ports,
                     i64::try_from(start.idle_pause_s).unwrap_or(i64::MAX),
                     start.env.clone(),
@@ -1301,7 +1342,8 @@ impl Db {
                 [&sandbox.id],
             )?;
         }
-        self.insert(sandbox, Some((start, None)))?
+        let mut copy = sandbox.clone();
+        self.insert(&mut copy, Some((start, None)))?
             .map_err(|_| Error::Connection(format!("{}: a volume is taken", sandbox.id)))
     }
 
@@ -3903,7 +3945,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn with_volume(id: &str, read_only: bool) -> Sandbox {
+    fn with_volume_conflict(
+        id: &str,
+        read_only: bool,
+        on_conflict: crate::model::VolumeConflict,
+    ) -> Sandbox {
         let mut s = sandbox(id, state::RUNNING);
         s.volumes = vec![VolumeRef {
             volume: "vol_1".into(),
@@ -3911,8 +3957,57 @@ pub(crate) mod tests {
             path: "/data".into(),
             read_only,
             size_gib: 1,
+            on_conflict,
         }];
         s
+    }
+
+    fn with_volume(id: &str, read_only: bool) -> Sandbox {
+        with_volume_conflict(id, read_only, crate::model::VolumeConflict::Fail)
+    }
+
+    #[test]
+    fn volume_on_conflict_skip_and_read_only() {
+        let db = Db::memory().unwrap();
+        assert!(db.insert_volume(&volume("vol_1", "data")).unwrap());
+
+        let mut writer = with_volume_conflict("sbx_w", false, crate::model::VolumeConflict::Skip);
+        db.insert_sandbox_resolving(&mut writer).unwrap().unwrap();
+        assert_eq!(writer.volumes.len(), 1);
+        assert!(!writer.volumes[0].read_only);
+
+        let mut skipped =
+            with_volume_conflict("sbx_skip", false, crate::model::VolumeConflict::Skip);
+        db.insert_sandbox_resolving(&mut skipped).unwrap().unwrap();
+        assert!(skipped.volumes.is_empty());
+        assert!(
+            db.get_sandbox("sbx_skip")
+                .unwrap()
+                .unwrap()
+                .volumes
+                .is_empty()
+        );
+
+        let mut ro_while_writer =
+            with_volume_conflict("sbx_ro_w", false, crate::model::VolumeConflict::ReadOnly);
+        db.insert_sandbox_resolving(&mut ro_while_writer)
+            .unwrap()
+            .unwrap();
+        assert!(ro_while_writer.volumes.is_empty());
+
+        db.set_state("sbx_w", 1, state::DELETED, 5).unwrap();
+        db.insert_sandbox(&with_volume("sbx_r1", true))
+            .unwrap()
+            .unwrap();
+
+        let mut downgraded =
+            with_volume_conflict("sbx_ro_r", false, crate::model::VolumeConflict::ReadOnly);
+        db.insert_sandbox_resolving(&mut downgraded)
+            .unwrap()
+            .unwrap();
+        assert_eq!(downgraded.volumes.len(), 1);
+        assert!(downgraded.volumes[0].read_only);
+        assert!(db.get_sandbox("sbx_ro_r").unwrap().unwrap().volumes[0].read_only);
     }
 
     #[test]

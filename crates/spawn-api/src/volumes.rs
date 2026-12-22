@@ -131,6 +131,7 @@ impl Volumes {
                     path: mount.path.clone(),
                     read_only: mount.read_only,
                     size_gib: volume.size_gib,
+                    on_conflict: mount.on_conflict,
                 })
             })
             .collect()

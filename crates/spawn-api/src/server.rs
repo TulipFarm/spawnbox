@@ -1618,6 +1618,7 @@ pub fn view(sandbox: db::Sandbox, timings_ms: Option<Timings>) -> SandboxView {
                 volume: v.name,
                 path: v.path,
                 read_only: v.read_only,
+                on_conflict: v.on_conflict,
             })
             .collect(),
         egress: sandbox.egress,
