@@ -954,9 +954,15 @@ impl Db {
 
     pub fn insert_sandbox(&self, sandbox: &Sandbox) -> Result<Result<(), String>> {
         let mut copy = sandbox.clone();
-        self.insert_sandbox_resolving(&mut copy)
+        Ok(self
+            .insert(&mut copy, None)?
+            .map_err(|refused| match refused {
+                Refused::Volume(name) => name,
+                Refused::Persistent(_) => unreachable!("only persistent sandboxes count"),
+            }))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn insert_sandbox_resolving(&self, sandbox: &mut Sandbox) -> Result<Result<(), String>> {
         Ok(self
             .insert(sandbox, None)?
@@ -966,6 +972,7 @@ impl Db {
             }))
     }
 
+    #[cfg(test)]
     pub fn insert_persistent(
         &self,
         sandbox: &Sandbox,
@@ -976,6 +983,7 @@ impl Db {
         self.insert_persistent_resolving(&mut copy, start, limit)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn insert_persistent_resolving(
         &self,
         sandbox: &mut Sandbox,
