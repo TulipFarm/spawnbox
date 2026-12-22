@@ -763,6 +763,12 @@ struct Candidate {
     memory_mib: u32,
 }
 
+struct Placement {
+    cold: bool,
+    vcpus: Option<u32>,
+    memory_mib: Option<u32>,
+}
+
 fn candidates(
     app: &App,
     p: &Primary,
@@ -770,8 +776,9 @@ fn candidates(
     key: &str,
     network: &str,
     need: Option<&Need>,
-    cold: bool,
+    placement: Placement,
 ) -> Vec<Candidate> {
+    let cold = placement.cold;
     let wanted = (cold || key != BASE_TEMPLATE)
         .then(|| app.db.get_template(key).ok().flatten())
         .flatten()
@@ -817,17 +824,25 @@ fn candidates(
             #[expect(clippy::cast_precision_loss, reason = "a score")]
             let near = need.map_or(0.0, |need| 1000.0 * need.gib_on(id) as f64);
             let template = capacity.template(key)?;
+            let req_vcpus = placement
+                .vcpus
+                .map_or(template.vcpus, |v| u8::try_from(v).unwrap_or(u8::MAX));
+            let req_memory_mib = placement.memory_mib.unwrap_or(template.memory_mib);
+            let custom = req_vcpus != template.vcpus || req_memory_mib != template.memory_mib;
+            if custom && capacity.backend == "firecracker" {
+                return None;
+            }
             let current = node.is_none()
                 || (key == BASE_TEMPLATE && !cold)
                 || wanted.as_deref() == Some(template.spec_sha256.as_str());
-            let warm = !cold && capacity.warm_ready(key, network) > 0;
+            let warm = !cold && !custom && capacity.warm_ready(key, network) > 0;
             let room = capacity.free_slots.saturating_sub(placing) > 0;
             let overhead = if capacity.backend == "gvisor" {
                 spawn_node::GVISOR_MEMORY_OVERHEAD_MIB
             } else {
                 0
             };
-            let asked = u64::from(template.memory_mib) + overhead;
+            let asked = u64::from(req_memory_mib) + overhead;
             let memory = capacity.memory_unreserved_mib() >= asked
                 && (warm || capacity.memory_available_mib >= asked);
             if !(current && (warm || room) && memory) {
@@ -843,8 +858,8 @@ fn candidates(
                 node,
                 backend: capacity.backend.clone(),
                 score,
-                vcpus: template.vcpus,
-                memory_mib: template.memory_mib,
+                vcpus: req_vcpus,
+                memory_mib: req_memory_mib,
             })
         })
         .collect();
@@ -954,13 +969,25 @@ pub async fn wake_cold(app: &App, id: &str, here: bool) -> Result<(), ApiError> 
                         .and_then(|l| l.capacity.template(&key).cloned())
                         .is_some_and(|t| t.spec_sha256 == wanted)
                 };
-                candidates(app, p, &tenant, &key, network, need.as_ref(), true)
-                    .into_iter()
-                    .find(|c| {
-                        c.node.as_ref().is_none_or(|n| {
-                            same_build(n) && !p.failed_builds.recent(&n.id, &wanted)
-                        })
-                    })
+                candidates(
+                    app,
+                    p,
+                    &tenant,
+                    &key,
+                    network,
+                    need.as_ref(),
+                    Placement {
+                        cold: true,
+                        vcpus: Some(start.vcpus),
+                        memory_mib: Some(start.memory_mib),
+                    },
+                )
+                .into_iter()
+                .find(|c| {
+                    c.node
+                        .as_ref()
+                        .is_none_or(|n| same_build(n) && !p.failed_builds.recent(&n.id, &wanted))
+                })
             })
             .and_then(|c| c.node)
     };
@@ -1391,6 +1418,7 @@ async fn place_any(
             need = Some(Need::of(app, &refs)?);
         }
     }
+    req.check_resources()?;
     let candidates = candidates(
         app,
         p,
@@ -1398,7 +1426,11 @@ async fn place_any(
         &key,
         network,
         need.as_ref(),
-        req.persistent,
+        Placement {
+            cold: req.persistent,
+            vcpus: req.vcpus,
+            memory_mib: req.memory_mib,
+        },
     );
     if req.persistent {
         if p.persistent_anywhere
@@ -1592,7 +1624,12 @@ async fn place(
                 .key(Some(&tenant.id), &created.template)
                 .ok()?;
             let t = l.capacity.template(&key)?;
-            Some((created, t.vcpus, t.memory_mib))
+            let vcpus = req
+                .vcpus
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(t.vcpus);
+            let memory_mib = req.memory_mib.unwrap_or(t.memory_mib);
+            Some((created, vcpus, memory_mib))
         });
         drop(live);
         if let Some((created, vcpus, memory_mib)) = template

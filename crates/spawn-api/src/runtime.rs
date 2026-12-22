@@ -887,7 +887,22 @@ impl Sandboxes {
             build: ready.id.clone(),
             kind: mode,
         };
-        let memory = u64::from(ready.build.limits.memory_mib);
+        let mut limits = ready.build.limits;
+        if let Some(vcpus) = req.vcpus {
+            limits.vcpus =
+                u8::try_from(vcpus).map_err(|_| ApiError::invalid("vcpus out of range"))?;
+        }
+        if let Some(memory_mib) = req.memory_mib {
+            limits.memory_mib = memory_mib;
+        }
+        let custom_limits = limits.vcpus != ready.build.limits.vcpus
+            || limits.memory_mib != ready.build.limits.memory_mib;
+        if custom_limits && self.volumes.backend() == Backend::Firecracker {
+            return Err(ApiError::invalid(
+                "vcpus and memory_mib overrides are not supported on Firecracker; set resources on the template",
+            ));
+        }
+        let memory = u64::from(limits.memory_mib);
         let begin = Instant::now();
         let mounts = self.volumes.prepare(&volumes).await?;
         if !mounts.is_empty() {
@@ -895,7 +910,9 @@ impl Sandboxes {
         }
         let claiming = Instant::now();
         let attaches: Vec<_> = mounts.iter().map(|(attach, _)| attach.clone()).collect();
-        let warm = if mounts.is_empty() || self.volumes.backend() == Backend::Firecracker {
+        let warm = if !custom_limits
+            && (mounts.is_empty() || self.volumes.backend() == Backend::Firecracker)
+        {
             self.warm
                 .claim(&key, template, &ready, memory, Instant::now())
         } else {
@@ -911,7 +928,7 @@ impl Sandboxes {
             Some(warm) => warm.id.clone(),
             None => ids::new_id("sbx").map_err(ApiError::internal)?,
         };
-        let admitted = self.admit(&tenant.id, &tenant.quotas, &id, ready.build.limits, true);
+        let admitted = self.admit(&tenant.id, &tenant.quotas, &id, limits, true);
         let (_admission, index) = match (admitted, warm.as_ref().map(|w| w.index)) {
             (Ok(admission), Some(index)) => (admission, index),
             (Ok(admission), None) => (admission, self.take_slot(Some(&key)).await?),
@@ -941,8 +958,8 @@ impl Sandboxes {
             idle_pause_s,
             paused_at: None,
             node: None,
-            vcpus: u32::from(ready.build.limits.vcpus),
-            memory_mib: ready.build.limits.memory_mib,
+            vcpus: u32::from(limits.vcpus),
+            memory_mib: limits.memory_mib,
             volumes,
             persistent,
             generation: 1,
@@ -1003,18 +1020,20 @@ impl Sandboxes {
         env.extend(req.env);
         env.extend(placeholders);
         let restoring = Instant::now();
+        let mut build = ready.build.clone();
+        build.limits = limits;
         let started = async {
             let cold = async {
                 match &lazy {
                     Some(lazy) => {
                         let pages: Arc<dyn PageSource> = lazy.clone();
                         self.node
-                            .restore_lazy(&ready.build, &name, index, mode, &attaches, pages)
+                            .restore_lazy(&build, &name, index, mode, &attaches, pages)
                             .await
                     }
                     None => {
                         self.node
-                            .restore(&ready.build, &name, index, mode, &attaches)
+                            .restore(&build, &name, index, mode, &attaches)
                             .await
                     }
                 }
@@ -1093,7 +1112,6 @@ impl Sandboxes {
         let applying = started + apply_start;
         span.step("restore", restoring, applying);
         span.step("fixups", applying, Instant::now());
-        let limits = ready.build.limits;
         drop(ready);
         let ms = |d: Duration| round(d.as_secs_f64() * 1000.0);
         let timings = Timings {
