@@ -6,7 +6,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import AsyncIterator, Iterator
+import uuid
+from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -15,6 +17,14 @@ class SpawnboxError(Exception):
         super().__init__(message or f"Spawnbox API error ({status}): {body}")
         self.status = status
         self.body = body
+
+
+@dataclass(frozen=True)
+class JobOutput:
+    data: bytes
+    next_offset: int
+    end: bool
+    truncated: bool
 
 
 class CodeInterpreter:
@@ -177,6 +187,53 @@ class Sandbox:
         if no_new_privs is not None:
             payload["no_new_privs"] = no_new_privs
         return self._client.exec_stream(self.id, payload)
+
+    def start_job(
+        self,
+        cmd: str,
+        *,
+        id: str | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        user: str | None = None,
+        timeout_s: int | None = None,
+        no_new_privs: bool | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"cmd": cmd}
+        if id is not None:
+            payload["id"] = id
+        if cwd is not None:
+            payload["cwd"] = cwd
+        if env is not None:
+            payload["env"] = env
+        if user is not None:
+            payload["user"] = user
+        if timeout_s is not None:
+            payload["timeout_s"] = timeout_s
+        if no_new_privs is not None:
+            payload["no_new_privs"] = no_new_privs
+        return self._client.start_job(self.id, payload)
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        return self._client.list_jobs(self.id)
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        return self._client.get_job(self.id, job_id)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        return self._client.cancel_job(self.id, job_id)
+
+    def job_output(
+        self,
+        job_id: str,
+        *,
+        stream: str = "stdout",
+        offset: int = 0,
+        wait_s: int = 0,
+    ) -> JobOutput:
+        return self._client.job_output(
+            self.id, job_id, stream=stream, offset=offset, wait_s=wait_s
+        )
 
     def code_interpreter(self, *, port: int = 8888) -> CodeInterpreter:
         return CodeInterpreter(self, port=port)
@@ -406,6 +463,54 @@ class SpawnboxClient:
                 except json.JSONDecodeError:
                     parsed = raw_data
                 yield {"event": event_name, "data": parsed}
+
+    def start_job(self, sandbox_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+        spec = {"id": f"job_{uuid.uuid4().hex}", **spec}
+        return self._request_json("POST", self._jobs_path(sandbox_id), spec)
+
+    def list_jobs(self, sandbox_id: str) -> list[dict[str, Any]]:
+        return list(self._request_json("GET", self._jobs_path(sandbox_id)).get("jobs", []))
+
+    def get_job(self, sandbox_id: str, job_id: str) -> dict[str, Any] | None:
+        status, body = self._raw_request("GET", self._job_path(sandbox_id, job_id))
+        if status == 404:
+            return None
+        return self._parse_json(status, body)
+
+    def cancel_job(self, sandbox_id: str, job_id: str) -> dict[str, Any]:
+        return self._request_json("POST", f"{self._job_path(sandbox_id, job_id)}:cancel")
+
+    def job_output(
+        self,
+        sandbox_id: str,
+        job_id: str,
+        *,
+        stream: str = "stdout",
+        offset: int = 0,
+        wait_s: int = 0,
+    ) -> JobOutput:
+        query = urllib.parse.urlencode(
+            {"stream": stream, "offset": offset, "wait_s": wait_s}
+        )
+        status, headers, body = self._send(
+            "GET",
+            f"{self._job_path(sandbox_id, job_id)}/output?{query}",
+            timeout_s=self.timeout_s + wait_s,
+        )
+        if not (200 <= status < 300):
+            raise SpawnboxError(status, body.decode("utf-8", errors="replace"))
+        return JobOutput(
+            data=body,
+            next_offset=int(headers["X-Spawnbox-Next-Offset"]),
+            end=headers["X-Spawnbox-Output-End"] == "true",
+            truncated=headers["X-Spawnbox-Output-Truncated"] == "true",
+        )
+
+    def _jobs_path(self, sandbox_id: str) -> str:
+        return f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/jobs"
+
+    def _job_path(self, sandbox_id: str, job_id: str) -> str:
+        return f"{self._jobs_path(sandbox_id)}/{urllib.parse.quote(job_id, safe='')}"
 
     def read_file(self, sandbox_id: str, path: str) -> bytes:
         query = urllib.parse.urlencode({"path": path})
@@ -716,6 +821,18 @@ class SpawnboxClient:
         content_type: str | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, bytes]:
+        status, _, data = self._send(method, path, body, content_type, extra_headers)
+        return status, data
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        content_type: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[int, Mapping[str, str], bytes]:
         url = f"{self.base_url}{path}"
         headers: dict[str, str] = dict(extra_headers or {})
         if self.api_key:
@@ -727,11 +844,15 @@ class SpawnboxClient:
         while True:
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                with urllib.request.urlopen(
+                    req, timeout=self.timeout_s if timeout_s is None else timeout_s
+                ) as resp:
                     status = resp.status
+                    reply_headers = resp.headers
                     data = resp.read()
             except urllib.error.HTTPError as err:
                 status = err.code
+                reply_headers = err.headers
                 data = err.read()
                 err.close()
 
@@ -739,7 +860,7 @@ class SpawnboxClient:
                 attempt += 1
                 time.sleep(0.1 * attempt)
                 continue
-            return status, data
+            return status, reply_headers, data
 
 
 class AsyncCodeInterpreter:
@@ -818,6 +939,21 @@ class AsyncSandbox:
             if item is sentinel:
                 break
             yield item  # type: ignore[misc]
+
+    async def start_job(self, cmd: str, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self._inner.start_job, cmd, **kwargs)
+
+    async def list_jobs(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._inner.list_jobs)
+
+    async def get_job(self, job_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._inner.get_job, job_id)
+
+    async def cancel_job(self, job_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._inner.cancel_job, job_id)
+
+    async def job_output(self, job_id: str, **kwargs: Any) -> JobOutput:
+        return await asyncio.to_thread(self._inner.job_output, job_id, **kwargs)
 
     def code_interpreter(self, *, port: int = 8888) -> AsyncCodeInterpreter:
         return AsyncCodeInterpreter(self._inner.code_interpreter(port=port))

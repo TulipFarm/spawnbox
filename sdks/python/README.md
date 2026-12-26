@@ -126,6 +126,28 @@ for ev in sb.exec_stream("seq 1 5"):
     print(ev["event"], ev["data"])
 ```
 
+### Background jobs
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `sb.start_job(cmd, *, id=None, cwd=None, env=None, user=None, timeout_s=None, no_new_privs=None)` | `dict[str, Any]` | Start a command in the background. A repeat with the same `id` and fields gives the same job. Without `id`, the SDK makes one |
+| `sb.list_jobs()` | `list[dict[str, Any]]` | List the jobs, the oldest first |
+| `sb.get_job(job_id)` | `dict[str, Any] \| None` | Get a job, or `None` if `404`. `state` is `running`, `finished` or `lost` |
+| `sb.cancel_job(job_id)` | `dict[str, Any]` | Stop a job |
+| `sb.job_output(job_id, *, stream="stdout", offset=0, wait_s=0)` | `JobOutput` | Read up to 1 MiB of output from `offset`, and wait up to `wait_s` seconds for it (`data`, `next_offset`, `end`, `truncated`) |
+
+`SpawnboxClient` has the same methods with `sandbox_id` first; its `start_job(sandbox_id, spec)` takes a `dict`.
+
+```python
+job = sb.start_job("make test", timeout_s=7200)
+offset, end = 0, False
+while not end:
+    out = sb.job_output(job["id"], offset=offset, wait_s=30)
+    print(out.data.decode(errors="replace"), end="")
+    offset, end = out.next_offset, out.end
+print(sb.get_job(job["id"])["exit_code"])
+```
+
 ### Files & archives
 
 | Method | Returns | Description |

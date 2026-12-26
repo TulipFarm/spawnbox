@@ -241,6 +241,13 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (tenant, key)
     );
     CREATE INDEX create_keys_created ON create_keys (created_at);",
+    "CREATE TABLE jobs (
+        sandbox TEXT NOT NULL,
+        id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (sandbox, id)
+    );",
 ];
 
 const PG_MIGRATIONS: &[&str] = &[
@@ -498,6 +505,14 @@ const PG_MIGRATIONS: &[&str] = &[
         PRIMARY KEY (tenant, key)
     );
     CREATE INDEX create_keys_created ON create_keys (created_at);"#,
+    r#"
+    CREATE TABLE jobs (
+        sandbox TEXT COLLATE "C" NOT NULL,
+        id TEXT COLLATE "C" NOT NULL,
+        generation BIGINT NOT NULL,
+        created_at BIGINT NOT NULL,
+        PRIMARY KEY (sandbox, id)
+    );"#,
 ];
 
 pub mod state {
@@ -603,6 +618,12 @@ pub struct VolumeRef {
 pub struct VolumeUser {
     pub sandbox: String,
     pub read_only: bool,
+}
+
+pub struct JobRow {
+    pub id: String,
+    pub generation: i64,
+    pub created_at: i64,
 }
 
 pub struct CreateKey {
@@ -1198,6 +1219,73 @@ impl Db {
     pub fn prune_create_keys(&self, before: i64) -> Result<usize> {
         self.conn()
             .execute("DELETE FROM create_keys WHERE created_at < ?1", [before])
+    }
+
+    pub fn add_job(&self, job: &JobRow, sandbox: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "INSERT INTO jobs (sandbox, id, generation, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (sandbox, id) DO NOTHING",
+            params![sandbox, job.id, job.generation, job.created_at],
+        )? > 0)
+    }
+
+    pub fn jobs(&self, sandbox: &str) -> Result<Vec<JobRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, generation, created_at FROM jobs WHERE sandbox = ?1
+             ORDER BY created_at, id",
+        )?;
+        stmt.query_map([sandbox], |r| {
+            Ok(JobRow {
+                id: r.get(0)?,
+                generation: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn job(&self, sandbox: &str, id: &str) -> Result<Option<JobRow>> {
+        self.conn()
+            .query_row(
+                "SELECT id, generation, created_at FROM jobs WHERE sandbox = ?1 AND id = ?2",
+                [sandbox, id],
+                |r| {
+                    Ok(JobRow {
+                        id: r.get(0)?,
+                        generation: r.get(1)?,
+                        created_at: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn remove_job(&self, sandbox: &str, id: &str) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM jobs WHERE sandbox = ?1 AND id = ?2",
+            [sandbox, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_jobs(&self, keep: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM jobs WHERE sandbox NOT IN
+                 (SELECT id FROM sandboxes WHERE state NOT IN ('deleted', 'failed'))",
+            (),
+        )?;
+        conn.execute(
+            "DELETE FROM jobs WHERE (sandbox, id) IN
+                 (SELECT sandbox, id FROM
+                     (SELECT sandbox, id, row_number() OVER
+                         (PARTITION BY sandbox ORDER BY created_at DESC, id DESC) AS place
+                      FROM jobs) AS ranked
+                  WHERE place > ?1)",
+            [keep],
+        )?;
+        Ok(())
     }
 
     pub fn get_start_record(&self, sandbox: &str) -> Result<Option<StartRecord>> {
@@ -3378,6 +3466,7 @@ const IMPORT_TABLES: &[&str] = &[
     "retirements",
     "endpoints",
     "create_keys",
+    "jobs",
 ];
 
 impl Db {

@@ -6,6 +6,8 @@ use spawn_proto::guest::v1::files_server::{Files, FilesServer};
 use spawn_proto::guest::v1::health_server::{Health, HealthServer};
 use spawn_proto::guest::v1::identity_server::{Identity, IdentityServer};
 use spawn_proto::guest::v1::image_server::{Image, ImageServer};
+use spawn_proto::guest::v1::jobs_client::JobsClient;
+use spawn_proto::guest::v1::jobs_server::{Jobs, JobsServer};
 use spawn_proto::guest::v1::ports_server::{Ports, PortsServer};
 use spawn_proto::guest::v1::process_server::{Process, ProcessServer};
 use spawn_proto::guest::v1::pty_server::{Pty, PtyServer};
@@ -14,12 +16,13 @@ use spawn_proto::guest::v1::services_server::{Services, ServicesServer};
 use spawn_proto::guest::v1::volumes_server::{Volumes, VolumesServer};
 use spawn_proto::guest::v1::{
     ApplyRequest, ApplyResponse, ArchiveChunk, ArchiveSummary, ArchiveWriteChunk, ExecEvent,
-    ExecRequest, FileInfo, HelloRequest, HelloResponse, ListResponse, MountRequest, MountResponse,
-    PathRequest, PortInput, PortOutput, PtyInput, PtyOutput, ReadChunk, RemoveRequest,
-    RemoveResponse, SealRequest, SealResponse, ServiceEvent, ServiceLogChunk, ServiceLogsRequest,
-    ServiceRestartRequest, ServiceRestartResponse, ServicesListRequest, ServicesListResponse,
-    ServicesStartRequest, ServicesStartResponse, ServicesWatchRequest, UnpackEvent, UnpackRequest,
-    WriteChunk, port_input, pty_input,
+    ExecRequest, FileInfo, HelloRequest, HelloResponse, JobOutputRequest, JobOutputResponse,
+    JobRequest, JobStartRequest, JobStartResponse, JobStatus, JobsListRequest, JobsListResponse,
+    ListResponse, MountRequest, MountResponse, PathRequest, PortInput, PortOutput, PtyInput,
+    PtyOutput, ReadChunk, RemoveRequest, RemoveResponse, SealRequest, SealResponse, ServiceEvent,
+    ServiceLogChunk, ServiceLogsRequest, ServiceRestartRequest, ServiceRestartResponse,
+    ServicesListRequest, ServicesListResponse, ServicesStartRequest, ServicesStartResponse,
+    ServicesWatchRequest, UnpackEvent, UnpackRequest, WriteChunk, port_input, pty_input,
 };
 use spawn_proto::{GUEST_TCP_PORT, GUEST_VSOCK_PORT, PROTOCOL_VERSION};
 use tokio::net::TcpListener;
@@ -86,6 +89,7 @@ fn services() -> tonic::transport::server::Router {
         .add_service(PortsServer::new(Agent))
         .add_service(VolumesServer::new(Agent))
         .add_service(ServicesServer::new(Agent))
+        .add_service(JobsServer::new(Agent))
 }
 
 struct Agent;
@@ -286,16 +290,51 @@ impl Ports for Agent {
     }
 }
 
-async fn supervisor() -> Result<ServicesClient<Channel>, Status> {
-    let channel = Endpoint::from_static("http://supervisor")
+async fn pid1() -> Result<Channel, Status> {
+    Endpoint::from_static("http://supervisor")
         .connect_with_connector(tower::service_fn(|_: Uri| async {
             tokio::net::UnixStream::connect(crate::supervisor::SOCKET)
                 .await
                 .map(hyper_util::rt::TokioIo::new)
         }))
         .await
-        .map_err(|e| Status::unavailable(format!("the services supervisor is not running: {e}")))?;
-    Ok(ServicesClient::new(channel))
+        .map_err(|e| Status::unavailable(format!("the services supervisor is not running: {e}")))
+}
+
+async fn supervisor() -> Result<ServicesClient<Channel>, Status> {
+    Ok(ServicesClient::new(pid1().await?))
+}
+
+#[tonic::async_trait]
+impl Jobs for Agent {
+    async fn start(
+        &self,
+        req: Request<JobStartRequest>,
+    ) -> Result<Response<JobStartResponse>, Status> {
+        JobsClient::new(pid1().await?).start(req.into_inner()).await
+    }
+
+    async fn list(
+        &self,
+        req: Request<JobsListRequest>,
+    ) -> Result<Response<JobsListResponse>, Status> {
+        JobsClient::new(pid1().await?).list(req.into_inner()).await
+    }
+
+    async fn cancel(&self, req: Request<JobRequest>) -> Result<Response<JobStatus>, Status> {
+        JobsClient::new(pid1().await?)
+            .cancel(req.into_inner())
+            .await
+    }
+
+    async fn output(
+        &self,
+        req: Request<JobOutputRequest>,
+    ) -> Result<Response<JobOutputResponse>, Status> {
+        JobsClient::new(pid1().await?)
+            .output(req.into_inner())
+            .await
+    }
 }
 
 #[tonic::async_trait]

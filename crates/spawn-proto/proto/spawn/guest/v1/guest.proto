@@ -88,6 +88,22 @@ service Services {
   rpc Watch(ServicesWatchRequest) returns (stream ServiceEvent);
 }
 
+// Commands that run in the background. PID 1 runs them, so they outlive a
+// restart of the agent, which forwards these calls to it. Guests before
+// protocol 0.8 answer UNIMPLEMENTED.
+service Jobs {
+  // Starts a job. If `owner` already has a job with this `id`, nothing
+  // starts: the same `digest` returns that job, another ALREADY_EXISTS.
+  rpc Start(JobStartRequest) returns (JobStartResponse);
+  // The jobs that changed after `after`, oldest first.
+  rpc List(JobsListRequest) returns (JobsListResponse);
+  // Sends SIGTERM to the job's process group, then SIGKILL after 5 s.
+  // Returns at once. Does nothing to a job that has finished.
+  rpc Cancel(JobRequest) returns (JobStatus);
+  // Output bytes from an offset, at most 1 MiB.
+  rpc Output(JobOutputRequest) returns (JobOutputResponse);
+}
+
 message ProtocolVersion {
   uint32 major = 1;
   uint32 minor = 2;
@@ -418,4 +434,89 @@ message ServiceEvent {
   string reason = 6;
   // `restarted`: the count so far. `unhealthy`: failed checks in a row.
   uint32 count = 7;
+}
+
+message JobStartRequest {
+  // The sandbox. A fork has its source's processes, but not its jobs.
+  string owner = 1;
+  string id = 2;
+  // Tells a repeated request from another one with the same id.
+  bytes digest = 3;
+  // Run with `bash -lc`.
+  string cmd = 4;
+  // Empty means /workspace.
+  string cwd = 5;
+  map<string, string> env = 6;
+  // Empty means `user` (uid 1000).
+  string user = 7;
+  // Zero means no timeout.
+  uint32 timeout_ms = 8;
+  bool no_new_privs = 9;
+}
+
+message JobStartResponse {
+  JobStatus job = 1;
+  // False when the job was there already.
+  bool created = 2;
+  // The last change before this start. List after it to see its changes.
+  uint64 seq = 3;
+}
+
+message JobRequest {
+  string owner = 1;
+  string id = 2;
+}
+
+message JobsListRequest {
+  string owner = 1;
+  uint64 after = 2;
+  // How long to wait for a change when there is none. At most 60 s.
+  uint32 wait_ms = 3;
+  // Only this job, whatever `after` says. NOT_FOUND if unknown.
+  string id = 4;
+}
+
+message JobsListResponse {
+  uint64 seq = 1;
+  repeated JobStatus jobs = 2;
+}
+
+message JobStatus {
+  string id = 1;
+  // The change that this status is from.
+  uint64 seq = 2;
+  bool running = 3;
+  // Set when the process exited normally.
+  optional int32 exit_code = 4;
+  // Set when the process was killed by a signal.
+  optional int32 signal = 5;
+  bool timed_out = 6;
+  bool cancelled = 7;
+  int64 started_at_ms = 8;
+  // 0 while it runs.
+  int64 finished_at_ms = 9;
+  uint64 duration_ms = 10;
+  // Bytes kept. Output past the limit is dropped and flagged.
+  uint64 stdout_bytes = 11;
+  uint64 stderr_bytes = 12;
+  bool stdout_truncated = 13;
+  bool stderr_truncated = 14;
+  // The output was removed to make room for newer jobs.
+  bool output_removed = 15;
+}
+
+message JobOutputRequest {
+  string owner = 1;
+  string id = 2;
+  bool stderr = 3;
+  uint64 offset = 4;
+  // How long to wait for bytes when there are none. At most 60 s.
+  uint32 wait_ms = 5;
+}
+
+message JobOutputResponse {
+  bytes data = 1;
+  // No more bytes will come after these.
+  bool end = 2;
+  bool truncated = 3;
 }

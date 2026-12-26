@@ -50,6 +50,7 @@ use crate::fleet::worker::{self, Worker};
 use crate::fleet::{self, EgressCa, Role};
 use crate::hub::{ExecLog, Hub};
 use crate::ids;
+use crate::jobs;
 use crate::metering::{HOUR_MS, Meter, Totals, hour_start, month_start};
 use crate::metrics;
 use crate::model::{
@@ -346,7 +347,8 @@ pub struct App {
     pub role: Role,
     pub sessions: crate::session::Sessions,
     pub gateway: crate::gateway::Gateway,
-    pub creates: creates::Creates,
+    pub creates: creates::Turns,
+    pub job_starts: creates::Turns,
     pub endpoint_propagation: Duration,
 }
 
@@ -510,7 +512,7 @@ pub async fn serve(args: Args) -> Result<()> {
     if let Some(runsc) = &runsc {
         runsc.remove_all().await;
     }
-    net::remove_stale_namespaces().await?;
+    net::remove_stale_networks().await?;
     host.remove_all().await;
     host.setup()?;
     if let Some(runsc) = &runsc {
@@ -532,7 +534,7 @@ pub async fn serve(args: Args) -> Result<()> {
     if let Some(runsc) = &runsc {
         runsc.remove_all().await;
     }
-    let _ = net::remove_stale_namespaces().await;
+    let _ = net::remove_stale_networks().await;
     host.remove_all().await;
     if let Some(guard) = &guard {
         guard.disarm();
@@ -799,7 +801,8 @@ async fn run(
             max_in_flight: args.forward_max_in_flight,
             max_response: Duration::from_secs(args.forward_max_response_s),
         }),
-        creates: creates::Creates::default(),
+        creates: creates::Turns::default(),
+        job_starts: creates::Turns::default(),
         endpoint_propagation: Duration::from_secs(args.endpoint_propagation_s),
     });
     let paused = app
@@ -839,6 +842,9 @@ async fn run(
                     next_keys = Instant::now() + Duration::from_secs(60);
                     if let Err(error) = creates::prune(&app) {
                         eprintln!("prune idempotency keys: {error}");
+                    }
+                    if let Err(error) = app.db.prune_jobs(jobs::KEEP) {
+                        eprintln!("prune jobs: {error}");
                     }
                 }
                 if retention_ms > 0 && Instant::now() >= next_prune {
@@ -1213,6 +1219,17 @@ pub fn router(app: AppState) -> Router {
             get(get_one).delete(delete).post(pause_or_resume),
         )
         .route("/v1/sandboxes/{id}/exec", post(exec))
+        .route(
+            "/v1/sandboxes/{id}/jobs",
+            post(jobs::start)
+                .get(jobs::list)
+                .layer(DefaultBodyLimit::max(jobs::MAX_BODY)),
+        )
+        .route(
+            "/v1/sandboxes/{id}/jobs/{job}",
+            get(jobs::get_one).post(jobs::action),
+        )
+        .route("/v1/sandboxes/{id}/jobs/{job}/output", get(jobs::output))
         .route("/v1/sandboxes/{id}/pty", get(terminal::open))
         .route("/v1/sandboxes/{id}/session-tokens", post(session_token))
         .route("/v1/sandboxes/{id}/git:clone", post(git_clone))
@@ -1327,6 +1344,11 @@ async fn auth(State(app): State<AppState>, mut req: Request, next: Next) -> Resp
         Ok(found) => found,
         Err(error) => return error.into_response(),
     };
+    if !matches!(app.role, Role::Worker(_))
+        && let Some(call) = jobs::Call::of(&req)
+    {
+        return jobs::front(app, call, req, caller, origin, next).await;
+    }
     if let Some((node, id)) = remote {
         let (first, again) = match replayable(&id, req).await {
             Ok(split) => split,

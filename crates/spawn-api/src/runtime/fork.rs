@@ -459,6 +459,7 @@ impl Sandboxes {
             index,
             expires_at: source.expires_at,
             volumes: !source.volumes.is_empty(),
+            alive: tokio::sync::watch::Sender::default(),
         };
         let disk_bytes = disk_bytes(&live.vm);
         self.inner().records.insert(

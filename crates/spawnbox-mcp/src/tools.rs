@@ -3,7 +3,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::Method;
 use serde_json::{Value, json};
-use spawnbox::SpawnboxClient;
+use spawnbox::{JobStream, SpawnboxClient};
 use url::form_urlencoded;
 
 pub fn definitions() -> Value {
@@ -71,6 +71,74 @@ pub fn definitions() -> Value {
                     "no_new_privs": { "type": "boolean", "description": "Block privilege escalation (sudo/setuid) for this command." }
                 },
                 "required": ["sandbox_id", "cmd"]
+            }
+        },
+        {
+            "name": "sandbox_job_start",
+            "description": "Start a command in the background and return at once. The command keeps running if this connection ends. Calling again with the same id returns the job that already exists.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "id": { "type": "string", "description": "Your own job ID, so a repeated call doesn't start the command twice." },
+                    "cmd": { "type": "string", "description": "Shell command string to run inside the sandbox." },
+                    "cwd": { "type": "string" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "user": { "type": "string" },
+                    "timeout_s": { "type": "integer", "description": "Seconds until the job is stopped (default 3600, at most 86400)." },
+                    "no_new_privs": { "type": "boolean", "description": "Block privilege escalation (sudo/setuid) for this command." }
+                },
+                "required": ["sandbox_id", "cmd"]
+            }
+        },
+        {
+            "name": "sandbox_job_list",
+            "description": "List the background jobs of a sandbox and their states.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" }
+                },
+                "required": ["sandbox_id"]
+            }
+        },
+        {
+            "name": "sandbox_job_get",
+            "description": "Get the state and exit code of a background job.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "job_id": { "type": "string" }
+                },
+                "required": ["sandbox_id", "job_id"]
+            }
+        },
+        {
+            "name": "sandbox_job_cancel",
+            "description": "Stop a background job and the processes it started.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "job_id": { "type": "string" }
+                },
+                "required": ["sandbox_id", "job_id"]
+            }
+        },
+        {
+            "name": "sandbox_job_output",
+            "description": "Read the output of a background job from an offset. Pass next_offset in the next call until end is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "job_id": { "type": "string" },
+                    "stream": { "type": "string", "enum": ["stdout", "stderr"] },
+                    "offset": { "type": "integer", "description": "Bytes to skip (default 0)." },
+                    "wait_s": { "type": "integer", "description": "Seconds to wait for new output (0 to 60, default 0)." }
+                },
+                "required": ["sandbox_id", "job_id"]
             }
         },
         {
@@ -367,6 +435,64 @@ pub async fn dispatch(client: &SpawnboxClient, name: &str, args: Value) -> Resul
                 obj.remove("sandbox_id");
             }
             Ok(client.exec(id, &body).await?)
+        }
+        "sandbox_job_start" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let mut body = args.clone();
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("sandbox_id");
+            }
+            Ok(client.start_job(id, &body).await?)
+        }
+        "sandbox_job_list" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let jobs = client.list_jobs(id).await?;
+            Ok(Value::Array(
+                jobs.ok_or_else(|| anyhow!("sandbox {id} not found"))?,
+            ))
+        }
+        "sandbox_job_get" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let job = req_str(&args, "job_id")?;
+            client
+                .get_job(id, job)
+                .await?
+                .ok_or_else(|| anyhow!("job {job} not found in sandbox {id}"))
+        }
+        "sandbox_job_cancel" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let job = req_str(&args, "job_id")?;
+            client
+                .cancel_job(id, job)
+                .await?
+                .ok_or_else(|| anyhow!("job {job} not found in sandbox {id}"))
+        }
+        "sandbox_job_output" => {
+            let id = req_str(&args, "sandbox_id")?;
+            let job = req_str(&args, "job_id")?;
+            let stream = match args.get("stream").and_then(Value::as_str) {
+                None | Some("stdout") => JobStream::Stdout,
+                Some("stderr") => JobStream::Stderr,
+                Some(other) => bail!("stream must be stdout or stderr, not {other}"),
+            };
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let wait_s = args.get("wait_s").and_then(Value::as_u64).unwrap_or(0);
+            let wait_s = u32::try_from(wait_s).context("wait_s is too large")?;
+            let output = client
+                .job_output(id, job, stream, offset, wait_s)
+                .await?
+                .ok_or_else(|| anyhow!("job {job} not found in sandbox {id}"))?;
+            let (encoding, content) = match std::str::from_utf8(&output.data) {
+                Ok(text) => ("utf-8", text.to_owned()),
+                Err(_) => ("base64", BASE64.encode(&output.data)),
+            };
+            Ok(json!({
+                "encoding": encoding,
+                "content": content,
+                "next_offset": output.next_offset,
+                "end": output.end,
+                "truncated": output.truncated
+            }))
         }
         "sandbox_file_read" => {
             let id = req_str(&args, "sandbox_id")?;

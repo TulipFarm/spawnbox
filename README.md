@@ -146,6 +146,7 @@ These functions operate now:
 | Persistent sandboxes | Keep a sandbox until you delete it. If its VM is lost, the next request starts it again from its template, with the same ID, env, secrets, volumes and ports. One host only. |
 | Fork and snapshot | Start up to 16 copies of a running sandbox, with its memory, processes, files, and any read-only volumes, in less than 1 s. Save a running sandbox as a new template. The sandbox continues to run. |
 | Preview URLs | Show a web app from a sandbox at a `public`, `token` or `private` URL. |
+| Jobs | Run long commands in the background. Repeat a start safely, read the output from any point, wait for new output, and stop a job. Jobs continue when the client disconnects, the server restarts or the sandbox pauses. |
 | Services | Keep programs such as web servers running in a sandbox. Restart them when they stop or fail a health check. Keep their recent output. |
 | Network control | Allow all hosts, only listed hosts, or no hosts. Set a speed limit for each direction. Under restricted policies (`allowlist`, `deny_all`), DNS is limited to `A`, `CNAME`, `AAAA`, `SVCB`, and `HTTPS` queries. Spawnbox records each connection and each DNS query. |
 | Secrets | Keep secrets encrypted. Add them to outbound HTTPS requests (HTTP/1.1, HTTP/2, and WebSocket `Upgrade`) only for allowed hosts. Missing-header injection is opt-in (`inject_missing`, default `false` for `http_header`, `true` for `git_https`). |
@@ -402,6 +403,10 @@ spawnbox cp $S:/workspace/out.txt .           # copy files from a sandbox
 spawnbox clone $S https://github.com/octocat/Hello-World
 spawnbox ports publish $S 3000                # show the preview URL
 spawnbox create --service-file services.json  # start services in a new sandbox
+spawnbox jobs start $S -- make test           # run a command in the background
+spawnbox jobs logs $S JOB -f                  # follow its output and get its exit code
+spawnbox jobs ls $S
+spawnbox jobs cancel $S JOB
 spawnbox services $S                          # show the state of its services
 spawnbox services restart $S web
 spawnbox services logs $S web --follow
@@ -468,9 +473,9 @@ The `0.1.x` crate targets the Spawnbox `v0.1.x` (`/v1`) API. See
 
 ### TypeScript, Python & MCP
 
-- **TypeScript SDK** ([`sdks/typescript`](sdks/typescript/README.md)): zero runtime dependencies; supports `execStream` (SSE), snapshots, ports, services, git clone, volumes, templates, secrets, events, and `sb.codeInterpreter()` / `sb.browser()` helpers.
+- **TypeScript SDK** ([`sdks/typescript`](sdks/typescript/README.md)): zero runtime dependencies; supports `execStream` (SSE), background jobs, snapshots, ports, services, git clone, volumes, templates, secrets, events, and `sb.codeInterpreter()` / `sb.browser()` helpers.
 - **Python SDK** ([`sdks/python`](sdks/python/README.md)): zero runtime dependencies; provides both sync (`SpawnboxClient`, `Sandbox`) and `asyncio` (`AsyncSpawnboxClient`, `AsyncSandbox`) clients with `exec_stream`, full API parity, and `sb.code_interpreter()` / `sb.browser()` helpers.
-- **MCP server** (`spawnbox-mcp`): exposes sandbox lifecycle, `exec`, files, snapshots, ports, services, git clone, volumes, and templates over stdio or Streamable HTTP:
+- **MCP server** (`spawnbox-mcp`): exposes sandbox lifecycle, `exec`, background jobs, files, snapshots, ports, services, git clone, volumes, and templates over stdio or Streamable HTTP:
 
 ```sh
 # stdio (default, for local MCP clients)
@@ -506,6 +511,28 @@ curl -N -H "$A" -H "Accept: text/event-stream" \
 curl -s -H "$A" -d '{"cmd": "setsid python3 -m http.server 3000 >/dev/null 2>&1 &"}' \
   $B/sandboxes/$S/exec
 ```
+
+### Run long commands as jobs
+
+A job continues when your request ends. Set `id`, so that you can send
+the start again without running the command two times.
+
+```sh
+# Start a job
+curl -s -H "$A" -d '{"id": "tests-1", "cmd": "make test", "timeout_s": 7200}' $B/sandboxes/$S/jobs
+
+# Get its state: running, finished or lost
+curl -s -H "$A" $B/sandboxes/$S/jobs/tests-1
+
+# Get the output from byte 0, and wait up to 30 s for it
+curl -si -H "$A" "$B/sandboxes/$S/jobs/tests-1/output?offset=0&wait_s=30"
+
+# Stop it
+curl -s -H "$A" -X POST $B/sandboxes/$S/jobs/tests-1:cancel
+```
+
+Refer to [Jobs](docs/api-reference.md#jobs) for the limits, and for when a
+job is `lost`.
 
 ### Read and write files
 
@@ -846,8 +873,8 @@ occurs when the server crashes, the VM stops on its own, a pause or a
 resume fails, the `snapshot_storage_gib` quota has no room for its idle
 pause, or the server stops before the sandbox can pause. The `sandbox.cold`
 event has the reason. The next
-exec, file, terminal, clone, preview or resume request starts it again
-from its template build. The processes and the files outside its volumes
+exec, new job, file, terminal, clone, preview or resume request starts it
+again from its template build. The processes and the files outside its volumes
 are gone. Its ID, env, secrets, network rules, volumes and published
 ports are the same.
 
@@ -1151,8 +1178,9 @@ scripts/m1-smoke.sh    # the full API, with a restart, a crash and HTTPS
 > service runs. The two use the same firewall table. First, type
 > `sudo systemctl stop spawnbox`.
 
-`scripts/fleet_smoke.py` tests repeated creates on a fleet: lost replies,
-crashes of the primary and the worker, and an upgrade from an older worker.
+`scripts/fleet_smoke.py` tests repeated creates and jobs on a fleet: lost
+replies, crashes of the primary and the worker, and an upgrade from an
+older worker.
 Run it on your computer. It connects with SSH to two test hosts in one
 private network, which must allow TCP ports 7443 and 7545 between them:
 

@@ -71,6 +71,8 @@ pub enum Command {
         name: String,
     },
     Exec(ExecArgs),
+    #[command(subcommand, alias = "job")]
+    Jobs(JobsCommand),
     Sh {
         id: String,
         #[arg(long)]
@@ -184,6 +186,47 @@ pub struct ExecArgs {
     pub timeout: Option<u32>,
     #[arg(long, short = 'i')]
     pub stdin: bool,
+    #[arg(last = true, required = true)]
+    pub cmd: Vec<String>,
+}
+
+#[derive(Subcommand)]
+pub enum JobsCommand {
+    Start(StartJobArgs),
+    Ls {
+        id: String,
+    },
+    Get {
+        id: String,
+        job: String,
+    },
+    Cancel {
+        id: String,
+        job: String,
+    },
+    Logs {
+        id: String,
+        job: String,
+        #[arg(long)]
+        stderr: bool,
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+}
+
+#[derive(Args)]
+pub struct StartJobArgs {
+    pub id: String,
+    #[arg(long, value_name = "ID")]
+    pub job: Option<String>,
+    #[arg(long)]
+    pub cwd: Option<String>,
+    #[arg(long)]
+    pub user: Option<String>,
+    #[arg(long = "env", short = 'e', value_name = "KEY=VALUE")]
+    pub env: Vec<String>,
+    #[arg(long)]
+    pub timeout: Option<u32>,
     #[arg(last = true, required = true)]
     pub cmd: Vec<String>,
 }

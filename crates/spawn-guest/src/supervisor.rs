@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nix::fcntl::OFlag;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+use spawn_proto::guest::v1::jobs_server::JobsServer;
 use spawn_proto::guest::v1::service_health::Check as ProtoCheck;
 use spawn_proto::guest::v1::services_server::{Services, ServicesServer};
 use spawn_proto::guest::v1::{
@@ -30,6 +31,7 @@ use tonic::{Request, Response, Status};
 
 use self::health::Check;
 use self::log::Log;
+use crate::jobs::Jobs;
 use crate::reaper::Reaper;
 
 pub const SOCKET: &str = "/run/spawn/services.sock";
@@ -112,13 +114,13 @@ enum Ended {
     NotStarted,
 }
 
-const KILLED: i32 = libc::SIGKILL;
+pub const KILLED: i32 = libc::SIGKILL;
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -140,7 +142,7 @@ fn event(name: &str, kind: &str) -> ServiceEvent {
     }
 }
 
-fn signal_group(pid: u32, signal: Signal) {
+pub fn signal_group(pid: u32, signal: Signal) {
     if let Ok(pid) = i32::try_from(pid) {
         let _ = killpg(Pid::from_raw(pid), signal);
     }
@@ -640,7 +642,7 @@ impl Shared {
     }
 }
 
-pub async fn serve(supervisor: Supervisor, path: &Path) -> std::io::Result<()> {
+pub async fn serve(supervisor: Supervisor, jobs: Jobs, path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -649,6 +651,7 @@ pub async fn serve(supervisor: Supervisor, path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     tonic::transport::Server::builder()
         .add_service(ServicesServer::new(supervisor))
+        .add_service(JobsServer::new(jobs))
         .serve_with_incoming(UnixListenerStream::new(listener))
         .await
         .map_err(std::io::Error::other)

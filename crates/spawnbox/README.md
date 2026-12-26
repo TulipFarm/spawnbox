@@ -82,6 +82,11 @@ async fn main() -> spawnbox::Result<()> {
 | `list_sandboxes` | `(&self) -> Result<Vec<Value>>` | List sandboxes (`GET /sandboxes`) |
 | `delete_sandbox` | `(&self, sandbox_id: &str) -> Result<bool>` | Delete a sandbox (`Ok(false)` on `404`) |
 | `exec` | `(&self, sandbox_id: &str, spec: &Value) -> Result<Value>` | Execute a command (`POST /sandboxes/{id}/exec`) |
+| `start_job` | `(&self, sandbox_id: &str, spec: &Value) -> Result<Value>` | Start a background job. A repeat with the same `id` and fields gives the same job; without `id`, the client makes one |
+| `list_jobs` | `(&self, sandbox_id: &str) -> Result<Option<Vec<Value>>>` | List the jobs of a sandbox (`Ok(None)` on `404`) |
+| `get_job` | `(&self, sandbox_id: &str, job_id: &str) -> Result<Option<Value>>` | Fetch a job (`Ok(None)` on `404`) |
+| `cancel_job` | `(&self, sandbox_id: &str, job_id: &str) -> Result<Option<Value>>` | Stop a job (`Ok(None)` on `404`) |
+| `job_output` | `(&self, sandbox_id: &str, job_id: &str, stream: JobStream, offset: u64, wait_s: u32) -> Result<Option<JobOutput>>` | Read up to 1 MiB of output, and wait up to `wait_s` seconds for it |
 | `upload_archive` | `(&self, sandbox_id: &str, remote_path: &str, tar_zst: Bytes, user: Option<&str>, auth_override: Option<&str>) -> Result<Value>` | Upload and extract a `.tar.zst` archive (`PUT /sandboxes/{id}/files:archive`) |
 | `download_archive` | `(&self, sandbox_id: &str, remote_path: &str, user: Option<&str>, auth_override: Option<&str>) -> Result<Option<Bytes>>` | Download a `.tar.zst` archive (`Ok(None)` on `404`) |
 

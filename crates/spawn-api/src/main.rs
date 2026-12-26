@@ -31,6 +31,8 @@ mod gateway;
 #[cfg(target_os = "linux")]
 mod hub;
 #[cfg(target_os = "linux")]
+mod jobs;
+#[cfg(target_os = "linux")]
 mod otlp;
 #[cfg(target_os = "linux")]
 mod pages;

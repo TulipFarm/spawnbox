@@ -17,7 +17,7 @@ this format: `{"error": {"code", "message", "request_id", "retryable"}}`.
 | `conflict` | 409 | No | The resource is not in a state that allows this call, or the name is already used. |
 | `protected_env` | 409 | No | A snapshot would show env values of the sandbox. |
 | `build_failed` | 409 | No | A build that the sandbox needs could not be made. The same error is given for 5 minutes. |
-| `quota_exceeded` | 429 | Yes | A tenant quota is full. Try again after other sandboxes end. |
+| `quota_exceeded` | 429 | Yes | A tenant quota is full, or the sandbox runs its maximum number of jobs. Try again after other sandboxes or jobs end. |
 | `no_capacity` | 503 | Yes | No host has room. The response has `Retry-After: 30`. |
 | `node_unreachable` | 503 | Yes | The host of the sandbox cannot be reached. |
 | `volume_unavailable` | 503 | Yes | The only copy of a volume is on a host that cannot be reached. |
@@ -45,7 +45,7 @@ after a short wait, with backoff.
 | `starting` | The VM starts, for a create, a fork or a cold start. | `running`; `failed` if the start fails; `deleted` if it is deleted meanwhile; `cold` for a persistent sandbox |
 | `running` | The VM runs. | `paused`, `deleted`; `cold` (persistent) or `failed`/`deleted` (ephemeral) when the VM is lost |
 | `paused` | Memory and disk are saved in `<data-dir>/paused/<id>`, and the VM is stopped. | `running` at a resume; `deleted`; `cold` (persistent) or `failed` (ephemeral) if the files cannot be used |
-| `cold` | Persistent only. No VM and no saved memory. The start record (template build, env, secrets, network rules, volumes, services, ports) is kept. | `starting` at the next exec, file, terminal, clone, preview or resume call; `deleted` |
+| `cold` | Persistent only. No VM and no saved memory. The start record (template build, env, secrets, network rules, volumes, services, ports) is kept. | `starting` at the next exec, new job, file, terminal, clone, preview or resume call; `deleted` |
 | `failed` | The sandbox could not start or lost its VM. It ends. | None |
 | `deleted` | The sandbox was deleted, expired or lost. It ends. | None |
 
@@ -213,6 +213,90 @@ deleted. The files of `outdated` and `removed` builds are deleted.
   command started can continue.
 - Environment variables come from the template, then the sandbox, then
   the command. A later value replaces an earlier value.
+
+### Jobs
+
+A job is a command that runs in the background. It does not need an open
+request. It continues when a request or a connection ends, when the server
+restarts, and through a pause or a move of the sandbox.
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/sandboxes/{id}/jobs` | Start a job. `201` for a new job, `200` for a repeat. |
+| `GET /v1/sandboxes/{id}/jobs` | `{"jobs": [...]}`, the oldest first. |
+| `GET /v1/sandboxes/{id}/jobs/{job}` | One job. |
+| `POST /v1/sandboxes/{id}/jobs/{job}:cancel` | Stop a job. The response is the job. |
+| `GET /v1/sandboxes/{id}/jobs/{job}/output` | A part of the output, as raw bytes. |
+
+**Start a job**
+
+- Fields: `cmd` (required), `id`, `cwd`, `env`, `user`, `timeout_s` and
+  `no_new_privs`. `timeout_s` is 1 to 86400, default 3600. A job has no
+  `stdin`. The request can have a maximum of 1 MiB.
+- `id` has 1 to 64 letters, digits, `-`, `_` or `.`. It starts with a
+  letter or a digit. If you do not set it, Spawnbox makes one.
+- Set `id` to repeat the request safely, for example after a lost response.
+  A repeat with the same fields gives the job and does not run the command
+  again. A repeat with other fields gives `409 conflict`. This works while
+  the job is one of the last 1000 of its sandbox.
+- A sandbox can run 32 jobs at the same time. One more gives
+  `429 quota_exceeded`.
+- A wrong field, a `cwd` that does not exist, or an unknown `user` gives
+  `400 invalid_request`.
+- A sandbox with a guest from before v0.3.0 gives `409 conflict`. Build
+  the template again and use a new sandbox. In a fleet, upgrade all hosts
+  to v0.3.0 before you use jobs.
+
+**A job has these fields**
+
+- `id` and `state`. The state is one of these:
+  - `running`.
+  - `finished`: the command ended, with any result.
+  - `lost`: the VM stopped, and the persistent sandbox started or starts
+    again without its processes. The result is not known. Spawnbox does not
+    run the command again, also when you repeat the start.
+- `exit_code`, or `signal` if a signal stopped the command.
+- `timed_out` and `cancelled`.
+- `started_at`, `finished_at` and `duration_ms`.
+- `stdout_bytes` and `stderr_bytes`: the size of the output that is kept.
+- `stdout_truncated` and `stderr_truncated`: the output was cut.
+- `output_removed`: the output is gone.
+
+**Read the output**
+
+- The query has `stream` (`stdout`, the default, or `stderr`), `offset`
+  (default 0) and `wait_s` (0 to 60, default 0). A response has a maximum
+  of 1 MiB.
+- If there is no output after `offset`, the request waits up to `wait_s`
+  for more.
+- Send the `X-Spawnbox-Next-Offset` header of a response as the `offset`
+  of the next request. Stop when `X-Spawnbox-Output-End` is `true`. The
+  job then has its final state.
+- `X-Spawnbox-Output-Truncated` shows if the output was cut.
+- An `offset` after the end of the output gives `400 invalid_request`.
+  Output that is gone gives `409 conflict`.
+- A pause ends a request that waits. The response is empty, with the same
+  offset. The next request resumes the sandbox.
+
+**Limits and rules**
+
+- Spawnbox keeps the first 8 MiB of `stdout` and of `stderr` of each job.
+  The job continues after that, but its other output is not kept.
+- The output of all jobs of a sandbox can have a total of 256 MiB. Above
+  this, the output of the oldest finished jobs is removed. The jobs stay
+  in the list.
+- The output is on the disk of the sandbox, and counts toward its size.
+- Spawnbox keeps the last 1000 jobs of a sandbox.
+- A cancel or a timeout sends `SIGTERM` to the process group of the job,
+  and `SIGKILL` after 5 s.
+- A job ends when its command ends. A background process that the command
+  started can continue, but its later output is not kept.
+- A job that runs keeps the sandbox awake: an idle pause waits for it. You
+  can still pause the sandbox. The job then continues after the resume, and
+  the time of the pause does not count toward `timeout_s`.
+- The `timeout_s` of the sandbox still applies.
+- A fork copies the processes of the jobs, but not the list of jobs.
+- To start a job starts a `cold` sandbox. To read or cancel a job does not.
 
 ### Files
 
@@ -684,6 +768,9 @@ switch the endpoint to the new one. Gateways send requests to
     `.retiring`, `.retired`, `.removed`, `.fenced` (with `node` and
     `reason`), primary only
   - `exec.started`, `exec.finished` (with the last 64 KiB of output)
+  - `job.started` (with `job`, `cmd`, `cwd`, `user` and `timeout_s`),
+    `job.finished` (with `job`, `exit_code`, `signal`, `timed_out`,
+    `cancelled` and `duration_ms`)
   - `pty.opened`, `pty.closed`
   - `service.started` (with `pid`), `service.exited` (with `exit`),
     `service.unhealthy` (with `failures`), `service.restarted` (with
