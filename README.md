@@ -130,7 +130,7 @@ These functions operate now:
 
 | Area | Function |
 | --- | --- |
-| Sandboxes | Create, list, get and delete sandboxes. Set a timeout, environment variables and labels. |
+| Sandboxes | Create, list, get and delete sandboxes. Set a timeout, environment variables and labels. Repeat a create safely with an `Idempotency-Key`. Find sandboxes by label. |
 | Commands | Run commands. Get the output as JSON or as a live stream. Send stdin. Pass `no_new_privs: true` to enforce `PR_SET_NO_NEW_PRIVS` and block setuid/`sudo` escalation. |
 | Files | Read, write, list and delete files and directories, plus single-round-trip `tar.zst` archive upload/download (`/v1/sandboxes/{id}/files:archive`). |
 | Terminals | Open an interactive shell through a WebSocket. |
@@ -394,6 +394,8 @@ These are the other commands:
 
 ```sh
 spawnbox ls                                   # list sandboxes
+spawnbox ls --label job=42                    # list sandboxes with a label
+spawnbox create --idempotency-key job-42      # safe to repeat
 spawnbox sh $S                                # open a terminal
 spawnbox cp ./src $S:/workspace/src           # copy files into a sandbox
 spawnbox cp $S:/workspace/out.txt .           # copy files from a sandbox

@@ -87,9 +87,9 @@ The SDK does not read environment variables automatically; pass `SPAWNBOX_URL` a
 
 | Method | Returns | Description |
 | --- | --- | --- |
-| `create_sandbox(template, *, timeout_s=None, idle_pause_s=None, persistent=None, labels=None, env=None, secrets=None, egress=None, volumes=None, services=None, extra=None)` | `Sandbox` / `AsyncSandbox` | Create a sandbox and return a handle (`sb.id`, `sb.info`) |
+| `create_sandbox(template, *, timeout_s=None, idle_pause_s=None, persistent=None, labels=None, env=None, secrets=None, egress=None, volumes=None, services=None, extra=None, idempotency_key=None)` | `Sandbox` / `AsyncSandbox` | Create a sandbox and return a handle (`sb.id`, `sb.info`). A repeat with the same `idempotency_key` and fields gives the same sandbox |
 | `get_sandbox(sandbox_id)` | `dict[str, Any] \| None` | Fetch sandbox metadata, or `None` if `404` |
-| `list_sandboxes()` | `list[dict[str, Any]]` | List all visible sandboxes |
+| `list_sandboxes(*, labels=None)` | `list[dict[str, Any]]` | List visible sandboxes, or only those that have all of `labels` |
 | `delete_sandbox(sandbox_id)` / `sb.delete()` | `bool` | Delete a sandbox (`False` if `404`) |
 | `fork_sandbox(sandbox_id, *, count=None)` / `sb.fork(*, count=None)` | `dict[str, Any]` | Fork a sandbox; returns `{"sandboxes": [...], "failed": [...]}` |
 | `snapshot_sandbox(sandbox_id, name)` / `sb.snapshot(name)` | `dict[str, Any]` | Save a sandbox snapshot as a named template |

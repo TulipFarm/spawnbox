@@ -298,6 +298,7 @@ class SpawnboxClient:
         volumes: list[dict[str, Any]] | None = None,
         services: list[dict[str, Any]] | None = None,
         extra: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Sandbox:
         payload: dict[str, Any] = {"template": template}
         if timeout_s is not None:
@@ -320,7 +321,8 @@ class SpawnboxClient:
             payload["services"] = services
         if extra:
             payload.update(extra)
-        info = self._request_json("POST", "/v1/sandboxes", payload)
+        headers = None if idempotency_key is None else {"Idempotency-Key": idempotency_key}
+        info = self._request_json("POST", "/v1/sandboxes", payload, headers)
         return Sandbox(self, info)
 
     def get_sandbox(self, sandbox_id: str) -> dict[str, Any] | None:
@@ -329,8 +331,13 @@ class SpawnboxClient:
             return None
         return self._parse_json(status, body)
 
-    def list_sandboxes(self) -> list[dict[str, Any]]:
-        data = self._request_json("GET", "/v1/sandboxes")
+    def list_sandboxes(
+        self, *, labels: dict[str, str] | None = None
+    ) -> list[dict[str, Any]]:
+        query = urllib.parse.urlencode(
+            [("label", f"{key}={value}") for key, value in (labels or {}).items()]
+        )
+        data = self._request_json("GET", f"/v1/sandboxes?{query}" if query else "/v1/sandboxes")
         if isinstance(data, list):
             return data
         return list(data.get("sandboxes", []))
@@ -684,11 +691,15 @@ class SpawnboxClient:
         return True
 
     def _request_json(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> Any:
         raw = None if payload is None else json.dumps(payload).encode("utf-8")
         content_type = None if payload is None else "application/json"
-        status, body = self._raw_request(method, path, raw, content_type)
+        status, body = self._raw_request(method, path, raw, content_type, extra_headers)
         return self._parse_json(status, body)
 
     def _parse_json(self, status: int, body: bytes) -> Any:
@@ -703,9 +714,10 @@ class SpawnboxClient:
         path: str,
         body: bytes | None = None,
         content_type: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, bytes]:
         url = f"{self.base_url}{path}"
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = dict(extra_headers or {})
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         if content_type is not None:
@@ -933,8 +945,10 @@ class AsyncSpawnboxClient:
     async def get_sandbox(self, sandbox_id: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._sync.get_sandbox, sandbox_id)
 
-    async def list_sandboxes(self) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._sync.list_sandboxes)
+    async def list_sandboxes(
+        self, *, labels: dict[str, str] | None = None
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._sync.list_sandboxes, labels=labels)
 
     async def delete_sandbox(self, sandbox_id: str) -> bool:
         return await asyncio.to_thread(self._sync.delete_sandbox, sandbox_id)

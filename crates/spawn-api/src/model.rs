@@ -81,6 +81,8 @@ pub struct CreateSandbox {
     pub persistent: bool,
     #[serde(default)]
     pub services: Vec<Service>,
+    #[serde(skip)]
+    pub create_key: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -164,6 +166,42 @@ pub struct VolumeMount {
     pub on_conflict: VolumeConflict,
 }
 
+pub fn check_label(key: &str, value: &str) -> Result<(), ApiError> {
+    let key_ok = (1..=MAX_LABEL_KEY).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b));
+    if !key_ok {
+        return Err(ApiError::invalid(format!(
+            "label key {key:?} must be 1 to {MAX_LABEL_KEY} of a-z, 0-9, _ . -"
+        )));
+    }
+    if value.len() > MAX_LABEL_VALUE {
+        return Err(ApiError::invalid(format!(
+            "label {key:?} is longer than {MAX_LABEL_VALUE} bytes"
+        )));
+    }
+    Ok(())
+}
+
+pub fn label_filters(given: &[&str]) -> Result<Vec<(String, String)>, ApiError> {
+    if given.len() > MAX_LABELS {
+        return Err(ApiError::invalid(format!(
+            "at most {MAX_LABELS} label filters"
+        )));
+    }
+    given
+        .iter()
+        .map(|text| {
+            let (key, value) = text.split_once('=').ok_or_else(|| {
+                ApiError::invalid(format!("label filter {text:?} must be key=value"))
+            })?;
+            check_label(key, value)?;
+            Ok((key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 impl CreateSandbox {
     pub fn check_resources(&self) -> Result<(), ApiError> {
         if let Some(vcpus) = self.vcpus
@@ -235,20 +273,7 @@ impl CreateSandbox {
             return Err(ApiError::invalid(format!("at most {MAX_LABELS} labels")));
         }
         for (key, value) in &self.labels {
-            let key_ok = (1..=MAX_LABEL_KEY).contains(&key.len())
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b));
-            if !key_ok {
-                return Err(ApiError::invalid(format!(
-                    "label key {key:?} must be 1 to {MAX_LABEL_KEY} of a-z, 0-9, _ . -"
-                )));
-            }
-            if value.len() > MAX_LABEL_VALUE {
-                return Err(ApiError::invalid(format!(
-                    "label {key:?} is longer than {MAX_LABEL_VALUE} bytes"
-                )));
-            }
+            check_label(key, value)?;
         }
         if self.secrets.len() > MAX_SANDBOX_SECRETS {
             return Err(ApiError::invalid(format!(
@@ -1236,11 +1261,12 @@ pub enum Code {
     UpstreamUnreachable,
     Draining,
     GenerationConflict,
+    IdempotencyMismatch,
     Internal,
 }
 
 impl Code {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::InvalidRequest,
         Self::Unauthorized,
         Self::NotFound,
@@ -1264,6 +1290,7 @@ impl Code {
         Self::UpstreamUnreachable,
         Self::Draining,
         Self::GenerationConflict,
+        Self::IdempotencyMismatch,
         Self::Internal,
     ];
 
@@ -1296,6 +1323,7 @@ impl Code {
             Self::UpstreamUnreachable => "upstream_unreachable",
             Self::Draining => "draining",
             Self::GenerationConflict => "generation_conflict",
+            Self::IdempotencyMismatch => "idempotency_mismatch",
             Self::Internal => "internal",
         }
     }
@@ -1310,7 +1338,8 @@ impl Code {
             | Self::ProtectedEnv
             | Self::BuildFailed
             | Self::StaleRoute
-            | Self::GenerationConflict => 409,
+            | Self::GenerationConflict
+            | Self::IdempotencyMismatch => 409,
             Self::QuotaExceeded => 429,
             Self::NoCapacity
             | Self::NodeUnreachable

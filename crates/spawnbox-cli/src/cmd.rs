@@ -39,7 +39,11 @@ pub async fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Login | Command::Doctor { .. } => unreachable!("handled before"),
         Command::Create(args) => create(&api, &out, args).await,
-        Command::Ls { tenant, state } => list(&api, &out, tenant, state).await,
+        Command::Ls {
+            tenant,
+            state,
+            labels,
+        } => list(&api, &out, tenant, state, labels).await,
         Command::Get { id } => {
             out.json(&api.get(&format!("/sandboxes/{}", seg(&id))).await?);
             Ok(0)
@@ -308,18 +312,29 @@ async fn create(api: &Api, out: &Out, args: CreateArgs) -> Result<i32> {
         ("services", (!services.is_empty()).then(|| json!(services))),
         ("egress", egress(args.egress)),
     ]);
-    let sandbox = api.post("/sandboxes", &body).await?;
+    let mut request = api.request(Method::POST, "/sandboxes").json(&body);
+    if let Some(key) = args.idempotency_key {
+        request = request.header("Idempotency-Key", key);
+    }
+    let sandbox = api.json(request).await?;
     out.show(&sandbox, || text(&sandbox["id"]));
     Ok(0)
 }
 
-async fn list(api: &Api, out: &Out, tenant: Option<String>, state: Option<String>) -> Result<i32> {
+async fn list(
+    api: &Api,
+    out: &Out,
+    tenant: Option<String>,
+    state: Option<String>,
+    labels: Vec<String>,
+) -> Result<i32> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
         let mut query = vec![("limit", "200".to_owned())];
         query.extend(tenant.clone().map(|t| ("tenant", t)));
         query.extend(state.clone().map(|s| ("state", s)));
+        query.extend(labels.iter().map(|l| ("label", l.clone())));
         query.extend(cursor.take().map(|c| ("cursor", c)));
         let page = api
             .json(api.request(Method::GET, "/sandboxes").query(&query))

@@ -41,6 +41,8 @@ pub enum Command {
         tenant: Option<String>,
         #[arg(long)]
         state: Option<String>,
+        #[arg(long = "label", value_name = "KEY=VALUE")]
+        labels: Vec<String>,
     },
     Get {
         id: String,
@@ -153,6 +155,8 @@ pub struct CreateArgs {
     pub services: Vec<String>,
     #[arg(long, value_name = "PATH")]
     pub service_file: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "KEY")]
+    pub idempotency_key: Option<String>,
     #[command(flatten)]
     pub egress: EgressArgs,
 }
