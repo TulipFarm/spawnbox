@@ -1,5 +1,6 @@
 use axum::Json;
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -114,8 +115,9 @@ pub async fn output(
     State(app): State<AppState>,
     Extension(origin): Extension<Origin>,
     Path((sandbox, id)): Path<(String, String)>,
-    Query(query): Query<OutputQuery>,
+    query: Result<Query<OutputQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|e| ApiError::invalid(e.body_text()))?;
     if query.wait_s > MAX_WAIT_S {
         return Err(ApiError::invalid(format!(
             "wait_s must be at most {MAX_WAIT_S}"

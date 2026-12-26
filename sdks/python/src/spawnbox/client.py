@@ -6,6 +6,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -464,6 +465,7 @@ class SpawnboxClient:
                 yield {"event": event_name, "data": parsed}
 
     def start_job(self, sandbox_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+        spec = {"id": f"job_{uuid.uuid4().hex}", **spec}
         return self._request_json("POST", self._jobs_path(sandbox_id), spec)
 
     def list_jobs(self, sandbox_id: str) -> list[dict[str, Any]]:

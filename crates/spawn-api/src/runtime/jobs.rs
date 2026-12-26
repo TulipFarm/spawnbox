@@ -8,7 +8,7 @@ use spawn_proto::guest::v1::{
     JobOutputRequest, JobOutputResponse, JobRequest, JobStartRequest, JobStatus, JobsListRequest,
     JobsListResponse,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tonic::transport::Channel;
 use tonic::{Code as GrpcCode, Status};
 
@@ -21,6 +21,8 @@ const WATCH_WAIT: Duration = Duration::from_secs(30);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(45);
 
 const RETRY: Duration = Duration::from_secs(1);
+
+const GONE_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) struct Started {
     before: u64,
@@ -78,6 +80,15 @@ fn refused(status: &Status) -> ApiError {
     }
 }
 
+fn broken(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        GrpcCode::Unavailable | GrpcCode::Unknown | GrpcCode::Internal | GrpcCode::Cancelled
+    )
+}
+
+type Connection = (Channel, watch::Receiver<()>, String);
+
 impl Sandboxes {
     pub async fn start_job(
         &self,
@@ -93,6 +104,7 @@ impl Sandboxes {
             channel,
             mut env,
             busy,
+            ..
         } = self.open(sandbox, origin).await?;
         if generation.is_some_and(|wanted| wanted != busy.generation()) {
             return Err(ApiError::new(
@@ -125,6 +137,7 @@ impl Sandboxes {
             .await
             .map_err(|status| match status.code() {
                 GrpcCode::FailedPrecondition => ApiError::invalid(status.message()),
+                GrpcCode::ResourceExhausted => ApiError::new(Code::QuotaExceeded, status.message()),
                 _ => refused(&status),
             })?
             .into_inner();
@@ -205,12 +218,28 @@ impl Sandboxes {
         request: JobOutputRequest,
         origin: &Origin,
     ) -> Result<JobOutputResponse, ApiError> {
-        let opened = self.open(&request.owner, origin).await?;
-        JobsClient::new(opened.channel)
-            .output(request)
-            .await
-            .map(tonic::Response::into_inner)
-            .map_err(|status| refused(&status))
+        let Opened {
+            channel,
+            mut gone,
+            busy: _busy,
+            ..
+        } = self.open(&request.owner, origin).await?;
+        let mut client = JobsClient::new(channel);
+        let status = tokio::select! {
+            read = client.output(request) => match read {
+                Ok(output) => return Ok(output.into_inner()),
+                Err(status) => status,
+            },
+            _ = gone.changed() => return Ok(JobOutputResponse::default()),
+        };
+        if broken(&status)
+            && tokio::time::timeout(GONE_WAIT, gone.changed())
+                .await
+                .is_ok()
+        {
+            return Ok(JobOutputResponse::default());
+        }
+        Err(refused(&status))
     }
 
     pub(super) fn watch_jobs(&self, id: &str, started: Option<Started>) {
@@ -275,14 +304,18 @@ impl Sandboxes {
             while let Ok(started) = starts.try_recv() {
                 held.push(started);
             }
-            let found = {
+            let found: Option<Option<Connection>> = {
                 let inner = self.inner();
                 let record = inner
                     .records
                     .get(id)
                     .filter(|record| record.generation == generation);
                 record.map(|record| match &record.vm {
-                    VmState::Running(live) => Some((live.channel.clone(), record.tenant.clone())),
+                    VmState::Running(live) => Some((
+                        live.channel.clone(),
+                        live.alive.subscribe(),
+                        record.tenant.clone(),
+                    )),
                     _ => None,
                 })
             };
@@ -290,7 +323,7 @@ impl Sandboxes {
                 self.unwatch_jobs(id, generation, None);
                 return;
             };
-            let Some((channel, tenant)) = found else {
+            let Some((channel, mut gone, tenant)) = found else {
                 tokio::time::sleep(RETRY).await;
                 continue;
             };
@@ -300,8 +333,11 @@ impl Sandboxes {
                 wait_ms: after.map_or(0, |_| WATCH_WAIT.as_millis() as u32),
                 id: String::new(),
             };
-            let listed =
-                tokio::time::timeout(WATCH_TIMEOUT, Self::list_jobs(channel, request)).await;
+            let list = tokio::time::timeout(WATCH_TIMEOUT, Self::list_jobs(channel, request));
+            let listed = tokio::select! {
+                listed = list => listed,
+                _ = gone.changed() => continue,
+            };
             let listed = match listed {
                 Ok(Ok(listed)) => listed,
                 Ok(Err(status)) if status.code() == GrpcCode::Unimplemented => {

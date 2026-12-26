@@ -512,7 +512,7 @@ pub async fn serve(args: Args) -> Result<()> {
     if let Some(runsc) = &runsc {
         runsc.remove_all().await;
     }
-    net::remove_stale_namespaces().await?;
+    net::remove_stale_networks().await?;
     host.remove_all().await;
     host.setup()?;
     if let Some(runsc) = &runsc {
@@ -534,7 +534,7 @@ pub async fn serve(args: Args) -> Result<()> {
     if let Some(runsc) = &runsc {
         runsc.remove_all().await;
     }
-    let _ = net::remove_stale_namespaces().await;
+    let _ = net::remove_stale_networks().await;
     host.remove_all().await;
     if let Some(guard) = &guard {
         guard.disarm();

@@ -527,7 +527,8 @@ export class SpawnboxClient {
   }
 
   startJob(sandboxId: string, request: StartJobRequest): Promise<Job> {
-    return this.requestJson<Job>("POST", this.jobsPath(sandboxId), request);
+    const id = request.id ?? `job_${crypto.randomUUID().replaceAll("-", "")}`;
+    return this.requestJson<Job>("POST", this.jobsPath(sandboxId), { ...request, id });
   }
 
   async listJobs(sandboxId: string): Promise<Job[]> {

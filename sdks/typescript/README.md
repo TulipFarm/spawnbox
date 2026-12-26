@@ -110,6 +110,31 @@ for await (const ev of sandbox.execStream({ cmd: "seq 1 5" })) {
 }
 ```
 
+### Background jobs
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `startJob(sandboxId, request)` / `sandbox.startJob(request)` | `Promise<Job>` | Start a command in the background. A repeat with the same `id` and fields gives the same job. Without `id`, the SDK makes one |
+| `listJobs(sandboxId)` / `sandbox.listJobs()` | `Promise<Job[]>` | List the jobs, the oldest first |
+| `getJob(sandboxId, jobId)` / `sandbox.getJob(jobId)` | `Promise<Job \| null>` | Get a job, or `null` if `404`. `state` is `running`, `finished` or `lost` |
+| `cancelJob(sandboxId, jobId)` / `sandbox.cancelJob(jobId)` | `Promise<Job>` | Stop a job |
+| `jobOutput(sandboxId, jobId, options?)` / `sandbox.jobOutput(jobId, options?)` | `Promise<JobOutput>` | Read up to 1 MiB of output (`{ data, nextOffset, end, truncated }`). Options: `stream`, `offset` and `waitS`, the seconds to wait for output |
+
+`StartJobRequest` fields: `cmd` (required), `id`, `cwd`, `env`, `user`, `timeout_s`, `no_new_privs`.
+
+```ts
+const job = await sandbox.startJob({ cmd: "make test", timeout_s: 7200 });
+const decoder = new TextDecoder();
+let offset = 0;
+for (let end = false; !end; ) {
+  const out = await sandbox.jobOutput(job.id, { offset, waitS: 30 });
+  process.stdout.write(decoder.decode(out.data, { stream: true }));
+  offset = out.nextOffset;
+  end = out.end;
+}
+console.log((await sandbox.getJob(job.id))?.exit_code);
+```
+
 ### Files & archives
 
 | Method | Returns | Description |

@@ -2,7 +2,7 @@
 """End-to-end checks for the spawn-api HTTP API. Uses only the standard
 library. Prints a JSON report and exits non-zero on the first failed check.
 
-Usage: m1_smoke.py <base-url> <api-key> [api|templates|interactive|pause|egress|tenants|events|restart <build-id> <paused-id>]
+Usage: m1_smoke.py <base-url> <api-key> [api|templates|interactive|pause|jobs|egress|tenants|events|restart <build-id> <paused-id>|jobs-restart <id>|jobs-lost <id>]
   api          sandboxes, exec and limits (the default)
   templates    custom template builds and file access
   interactive  terminals, git clone and preview URLs (needs internet and
@@ -11,6 +11,9 @@ Usage: m1_smoke.py <base-url> <api-key> [api|templates|interactive|pause|egress|
   pause      pause, resume, idle pause and waking on calls (needs the
              template from `templates`); leaves one paused sandbox for
              `restart`, its id in the report as `paused_id`
+  jobs       background jobs: repeats, output, cancel, timeout, limits,
+             pauses and forks; leaves a persistent sandbox with a running
+             job for `jobs-restart`, its id in the report as `jobs_kept_id`
   egress     secrets, injection and egress policies (needs internet)
   tenants    tenants, tenant keys, scopes, quotas and namespaced templates
              and secrets (needs internet and an org key)
@@ -22,7 +25,9 @@ Usage: m1_smoke.py <base-url> <api-key> [api|templates|interactive|pause|egress|
              readers, read-only mounts, pause and resume, and delete
              (uses the template from `templates` if it exists)
   restart    after a server restart: the template build from `templates`
-             is still current and works, and the paused sandbox resumes"""
+             is still current and works, and the paused sandbox resumes
+  jobs-restart  after a server restart: the job from `jobs` goes on
+  jobs-lost  after a server crash: the jobs from `jobs-restart` are lost"""
 
 import base64
 import concurrent.futures
@@ -1253,6 +1258,288 @@ def restart_checks(build_id, paused_id):
         "invalid_request",
     )
 
+def start_job(sid, cmd, want=201, **fields):
+    status, job = request("POST", f"/v1/sandboxes/{sid}/jobs", {"cmd": cmd, **fields})
+    check(f"start job {cmd[:40]!r}", status == want, (status, job))
+    return job
+
+def get_job(sid, job):
+    status, got = request("GET", f"/v1/sandboxes/{sid}/jobs/{job}")
+    check("get job", status == 200, (status, got))
+    return got
+
+def cancel_job(sid, job):
+    status, got = request("POST", f"/v1/sandboxes/{sid}/jobs/{job}:cancel")
+    check("cancel job", status == 200, (status, got))
+    return got
+
+def output_path(sid, job, stream="stdout", offset=0, wait_s=0):
+    return f"/v1/sandboxes/{sid}/jobs/{job}/output?stream={stream}&offset={offset}&wait_s={wait_s}"
+
+def job_output(sid, job, stream="stdout", offset=0, wait_s=0):
+    conn = http.client.HTTPConnection(URL.hostname, URL.port, timeout=120)
+    conn.request("GET", output_path(sid, job, stream, offset, wait_s), headers={"Authorization": "Bearer " + KEY})
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    check("read job output", resp.status == 200, (resp.status, data[:300]))
+    check("next offset", int(resp.getheader("X-Spawnbox-Next-Offset")) == offset + len(data), dict(resp.getheaders()))
+    return data, resp.getheader("X-Spawnbox-Output-End") == "true", resp.getheader("X-Spawnbox-Output-Truncated") == "true"
+
+def all_output(sid, job, stream="stdout", limit_s=120):
+    data, deadline = b"", time.monotonic() + limit_s
+    while True:
+        part, end, truncated = job_output(sid, job, stream, len(data), 30)
+        data += part
+        if end:
+            return data, truncated
+        check("job output ends in time", time.monotonic() < deadline, len(data))
+
+def finish_job(sid, job, limit_s=120):
+    all_output(sid, job, limit_s=limit_s)
+    got = get_job(sid, job)
+    check("a job is finished once its output ended", got["state"] == "finished" and got["finished_at"], got)
+    return got
+
+def persistent_sandbox(**fields):
+    status, got = request("PATCH", "/v1/tenants/default", {"quotas": {"persistent_sandboxes": 5}})
+    check("allow persistent sandboxes", status == 200, (status, got))
+    return create({"persistent": True, **fields})["id"]
+
+def job_checks():
+    sid = create({"timeout_s": 1800, "env": {"FROM_SANDBOX": "sandbox", "BOTH": "sandbox"}})["id"]
+
+    started = time.monotonic()
+    job = start_job(sid, "echo one; sleep 2; echo two; echo bad >&2; exit 3")
+    report["job_start_s"] = round(time.monotonic() - started, 3)
+    check("a start does not wait for the command", report["job_start_s"] < 1.5, report["job_start_s"])
+    check("a new job runs", job["id"].startswith("job_") and job["state"] == "running" and job["exit_code"] is None, job)
+    data, end, _ = job_output(sid, job["id"], wait_s=10)
+    check("output can be read while the job runs", data == b"one\n" and not end, (data, end))
+    started = time.monotonic()
+    data, end, _ = job_output(sid, job["id"], offset=4, wait_s=30)
+    waited = time.monotonic() - started
+    check("a waiting read returns with the new output", data == b"two\n" and 0.5 < waited < 5, (data, waited))
+    done = finish_job(sid, job["id"])
+    check(
+        "a finished job has its result",
+        done["exit_code"] == 3 and done["signal"] is None and 1900 < done["duration_ms"] < 5000
+        and done["stdout_bytes"] == 8 and done["stderr_bytes"] == 4 and not done["timed_out"] and not done["cancelled"],
+        done,
+    )
+    check("stderr is separate", all_output(sid, job["id"], "stderr") == (b"bad\n", False))
+    check("output can be read again", all_output(sid, job["id"]) == (b"one\ntwo\n", False))
+    expect_error("offset past the end", *request("GET", output_path(sid, job["id"], offset=9)), 400, "invalid_request")
+
+    job = start_job(sid, "echo $FROM_SANDBOX $BOTH $OWN; pwd; whoami", cwd="/tmp", user="root", env={"BOTH": "job", "OWN": "own"})
+    check("job env, cwd and user", all_output(sid, job["id"])[0] == b"sandbox job own\n/tmp\nroot\n", all_output(sid, job["id"]))
+    job = start_job(sid, "kill -KILL $$")
+    done = finish_job(sid, job["id"])
+    check("a killed job has its signal", done["signal"] == 9 and done["exit_code"] is None, done)
+    job = start_job(sid, "grep NoNewPrivs /proc/self/status; cat", no_new_privs=True)
+    data, _ = all_output(sid, job["id"])
+    check("a job has no stdin and can drop privileges", data in (b"NoNewPrivs:\t1\n", b""), data)
+
+    same = {"id": "build-1", "env": {"A": "1", "B": "2"}}
+    line = "echo ran >> /workspace/ran; sleep 1; echo built"
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        replies = list(pool.map(lambda _: request("POST", f"/v1/sandboxes/{sid}/jobs", {"cmd": line, **same}), range(6)))
+    check("one of six equal starts is new", sorted(s for s, _ in replies) == [200] * 5 + [201], replies)
+    finish_job(sid, "build-1")
+    again = start_job(sid, line, want=200, **same)
+    check("a repeat gives the finished job", again["state"] == "finished" and again["exit_code"] == 0, again)
+    check("the command ran once", run(sid, "cat /workspace/ran")["stdout"] == "ran\n")
+    for name, body in [
+        ("command", {"cmd": "echo other", **same}),
+        ("env", {"cmd": line, "id": "build-1"}),
+        ("timeout", {"cmd": line, "timeout_s": 5, **same}),
+    ]:
+        expect_error(f"same id, other {name}", *request("POST", f"/v1/sandboxes/{sid}/jobs", body), 409, "conflict")
+
+    conn = socket.create_connection((URL.hostname, URL.port), timeout=10)
+    body = json.dumps({"id": "gone", "cmd": "sleep 1; echo still here"}).encode()
+    conn.sendall(
+        f"POST /v1/sandboxes/{sid}/jobs HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {KEY}\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+    )
+    time.sleep(0.05)
+    conn.close()
+    status, got = request("POST", f"/v1/sandboxes/{sid}/jobs", json.loads(body))
+    check("start after a dropped connection", status in (200, 201), (status, got))
+    check("the job outlives its caller", all_output(sid, "gone")[0] == b"still here\n")
+
+    job = start_job(sid, "head -c 9000000 /dev/zero | tr '\\0' x; echo end >&2")
+    data, truncated = all_output(sid, job["id"])
+    done = get_job(sid, job["id"])
+    check(
+        "output is cut at 8 MiB",
+        truncated and len(data) == 8 << 20 and set(data) == {120} and done["stdout_truncated"]
+        and done["stdout_bytes"] == 8 << 20 and done["exit_code"] == 0 and not done["stderr_truncated"],
+        (len(data), done),
+    )
+    check("one read has at most 1 MiB", len(job_output(sid, job["id"])[0]) == 1 << 20)
+    job = start_job(sid, "head -c 3000000 /dev/urandom > /workspace/blob; cat /workspace/blob")
+    data, truncated = all_output(sid, job["id"])
+    want = run(sid, "sha256sum < /workspace/blob")["stdout"].split()[0]
+    check("binary output is exact", hashlib.sha256(data).hexdigest() == want and not truncated, len(data))
+
+    tree = "sh -c 'sleep 301 & sleep 302' & sleep 303"
+    alive = "ps ax -o args | grep -c '^sleep 30[0-9]' || true"
+    job = start_job(sid, f"echo up; {tree}")
+    job_output(sid, job["id"], wait_s=10)
+    time.sleep(0.5)
+    check("the job's processes run", run(sid, alive)["stdout"] == "3\n", run(sid, alive))
+    got = cancel_job(sid, job["id"])
+    check("a cancel is recorded", got["cancelled"] is True, got)
+    done = finish_job(sid, job["id"])
+    check("a cancelled job ends", done["signal"] == 15 and done["cancelled"] and not done["timed_out"] and done["duration_ms"] < 5000, done)
+    check("a cancel stops the whole tree", run(sid, alive)["stdout"] == "0\n", run(sid, "ps ax"))
+    check("a second cancel changes nothing", cancel_job(sid, job["id"]) == done)
+    job = start_job(sid, "trap '' TERM; echo up; while :; do sleep 0.2; done")
+    job_output(sid, job["id"], wait_s=10)
+    started = time.monotonic()
+    cancel_job(sid, job["id"])
+    done = finish_job(sid, job["id"])
+    took = time.monotonic() - started
+    check("a job that ignores SIGTERM is killed", done["signal"] == 9 and 4 < took < 8, (done, took))
+    job = start_job(sid, "echo up; sleep 304", timeout_s=1)
+    done = finish_job(sid, job["id"])
+    check("a job times out", done["timed_out"] and not done["cancelled"] and done["signal"] == 15 and 900 < done["duration_ms"] < 3000, done)
+
+    started = time.monotonic()
+    job = start_job(sid, "(while :; do echo tick; sleep 0.1; done) & echo $! > /workspace/child; echo parent")
+    done = finish_job(sid, job["id"])
+    check("a child in the background does not hold the job", time.monotonic() - started < 5 and done["exit_code"] == 0, done)
+    size = get_job(sid, job["id"])["stdout_bytes"]
+    time.sleep(1)
+    check("the child keeps running", run(sid, "kill -0 $(cat /workspace/child) && echo yes")["stdout"] == "yes\n")
+    check("a finished job's output does not change", get_job(sid, job["id"])["stdout_bytes"] == size)
+    run(sid, "kill $(cat /workspace/child)")
+
+    for name, body in [
+        ("no command", {}),
+        ("empty command", {"cmd": ""}),
+        ("bad id", {"cmd": "true", "id": "../x"}),
+        ("long id", {"cmd": "true", "id": "x" * 65}),
+        ("zero timeout", {"cmd": "true", "timeout_s": 0}),
+        ("long timeout", {"cmd": "true", "timeout_s": 86401}),
+        ("stdin", {"cmd": "true", "stdin": "x"}),
+        ("unknown user", {"cmd": "true", "user": "nobody-here", "id": "retry"}),
+        ("missing cwd", {"cmd": "true", "cwd": "/no/such/dir", "id": "retry"}),
+    ]:
+        expect_error(f"start with {name}", *request("POST", f"/v1/sandboxes/{sid}/jobs", body), 400, "invalid_request")
+    start_job(sid, "true", id="retry")
+    expect_error("unknown job", *request("GET", f"/v1/sandboxes/{sid}/jobs/nope"), 404, "not_found")
+    expect_error("cancel an unknown job", *request("POST", f"/v1/sandboxes/{sid}/jobs/nope:cancel"), 404, "not_found")
+    expect_error("output of an unknown job", *request("GET", output_path(sid, "nope")), 404, "not_found")
+    expect_error("job in an unknown sandbox", *request("POST", "/v1/sandboxes/sbx_0000000000000000/jobs", {"cmd": "true"}), 404, "not_found")
+    expect_error("a long wait", *request("GET", output_path(sid, "retry", wait_s=61)), 400, "invalid_request")
+    expect_error("an unknown stream", *request("GET", output_path(sid, "retry", stream="both")), 400, "invalid_request")
+
+    many = [start_job(sid, "sleep 305", id=f"many-{i}")["id"] for i in range(32)]
+    expect_error("33 jobs at once", *request("POST", f"/v1/sandboxes/{sid}/jobs", {"cmd": "true", "id": "over"}), 429, "quota_exceeded")
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda job: cancel_job(sid, job), many))
+    for job in many:
+        finish_job(sid, job)
+    finish_job(sid, start_job(sid, "true", id="over")["id"])
+
+    status, got = request("GET", f"/v1/sandboxes/{sid}/jobs")
+    ids = [job["id"] for job in got["jobs"]]
+    check("list has every job in order", status == 200 and ids[-1] == "over" and set(many) < set(ids) and len(set(ids)) == len(ids), ids)
+
+    for i in range(34):
+        finish_job(sid, start_job(sid, "head -c 8388608 /dev/zero", id=f"big-{i}")["id"])
+    first = get_job(sid, "build-1")
+    check("old output goes when 256 MiB are stored", first["output_removed"] and first["exit_code"] == 0, first)
+    expect_error("removed output", *request("GET", output_path(sid, "build-1")), 409, "conflict")
+    check("new output stays", not get_job(sid, "big-33")["output_removed"])
+    check("a repeat still finds the old job", start_job(sid, line, want=200, **same)["output_removed"])
+
+    job = start_job(sid, "i=0; while [ $i -lt 60 ]; do i=$((i+1)); echo $i; sleep 0.2; done", id="paused")
+    data, _, _ = job_output(sid, "paused", wait_s=10)
+    pause(sid)
+    time.sleep(3)
+    rest, _ = all_output(sid, "paused")
+    check("a job goes on after a pause", rest == b"".join(b"%d\n" % i for i in range(1, 61)) and rest.startswith(data), rest[-50:])
+    check("a job read wakes the sandbox", get_sandbox(sid)["state"] == "running")
+
+    start_job(sid, "sleep 6; echo late", id="waits")
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        started = time.monotonic()
+        reading = pool.submit(job_output, sid, "waits", wait_s=60)
+        time.sleep(1)
+        pause(sid)
+        got, took = reading.result(), time.monotonic() - started
+    check("a pause ends a waiting read", got == (b"", False, False) and took < 5, (got, took))
+    check("the ended read does not wake the sandbox", get_sandbox(sid)["state"] == "paused")
+    check("the next read goes on", all_output(sid, "waits")[0] == b"late\n")
+
+    start_job(sid, "echo source; sleep 306", id="forked")
+    status, got = request("POST", f"/v1/sandboxes/{sid}:fork", {"count": 1})
+    if status in (200, 201):
+        copy = got["sandboxes"][0]["id"]
+        status, got = request("GET", f"/v1/sandboxes/{copy}/jobs")
+        check("a copy does not list its source's jobs", status == 200 and got["jobs"] == [], got)
+        start_job(copy, "echo copy", id="forked")
+        check("a copy has its own job IDs", all_output(copy, "forked")[0] == b"copy\n")
+        check("the source keeps its job", get_job(sid, "forked")["state"] == "running")
+        request("DELETE", f"/v1/sandboxes/{copy}")
+    report["fork_status"] = status
+    time.sleep(2)
+    status, page = request("GET", f"/v1/sandboxes/{sid}/events?type=job.*&limit=1000")
+    seen = [(e["type"], e["attrs"]["job"]) for e in page["events"]]
+    check("job events", seen.count(("job.started", "build-1")) == 1 and seen.count(("job.finished", "build-1")) == 1, seen[:10])
+    ended = next(e["attrs"] for e in page["events"] if e["type"] == "job.finished" and e["attrs"]["job"] == "paused")
+    check("the event has the result", ended["exit_code"] == 0 and ended["duration_ms"] > 0, ended)
+    status, _ = request("DELETE", f"/v1/sandboxes/{sid}")
+    check("delete a sandbox with a running job", status == 204, status)
+
+    idle = create({"idle_pause_s": 2})["id"]
+    start_job(idle, "sleep 8; echo slept", id="quiet")
+    time.sleep(6)
+    check("a running job keeps the sandbox awake", get_sandbox(idle)["state"] == "running")
+    deadline = time.monotonic() + 25
+    while get_sandbox(idle)["state"] != "paused" and time.monotonic() < deadline:
+        time.sleep(0.5)
+    check("the sandbox pauses after the job", get_sandbox(idle)["state"] == "paused")
+    check("the result is there after an idle pause", all_output(idle, "quiet")[0] == b"slept\n")
+    request("DELETE", f"/v1/sandboxes/{idle}")
+
+    kept = persistent_sandbox()
+    start_job(kept, "echo first", id="done")
+    finish_job(kept, "done")
+    start_job(kept, "i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo $i; sleep 0.2; done", id="long")
+    report["jobs_kept_id"] = kept
+
+def job_restart_checks(sid):
+    got = get_job(sid, "long")
+    check("a job survives a server restart", got["state"] in ("running", "finished") and not got["cancelled"], got)
+    data, _ = all_output(sid, "long")
+    check("its output has no gap", data == b"".join(b"%d\n" % i for i in range(1, 151)), data[-50:])
+    check("a job from before the restart is not run again", start_job(sid, "echo first", want=200, id="done")["exit_code"] == 0)
+    start_job(sid, "sleep 307", id="running")
+    start_job(sid, "echo saved; echo > /workspace/crash", id="finished")
+    finish_job(sid, "finished")
+
+def job_lost_checks(sid):
+    check("the sandbox is cold after a crash", get_sandbox(sid)["state"] == "cold", get_sandbox(sid))
+    for job in ("running", "finished", "done"):
+        got = get_job(sid, job)
+        check(f"job {job} is lost", got["state"] == "lost" and got["exit_code"] is None and got["output_removed"], got)
+    expect_error("output of a lost job", *request("GET", output_path(sid, "running")), 409, "conflict")
+    check("cancel a lost job", cancel_job(sid, "running")["state"] == "lost")
+    check("a repeat of a lost job does not run it", start_job(sid, "sleep 307", want=200, id="running")["state"] == "lost")
+    check("reads do not start a cold sandbox", get_sandbox(sid)["state"] == "cold")
+    start_job(sid, "ls /workspace; echo new", id="fresh")
+    check("a new job starts the sandbox", all_output(sid, "fresh")[0] == b"new\n" and get_sandbox(sid)["generation"] > 1, get_sandbox(sid))
+    status, got = request("GET", f"/v1/sandboxes/{sid}/jobs")
+    states = {job["id"]: job["state"] for job in got["jobs"]}
+    check("the list has lost and new jobs", states == {"done": "lost", "long": "lost", "running": "lost", "finished": "lost", "fresh": "finished"}, states)
+    check("a lost job stays lost", get_job(sid, "finished")["state"] == "lost")
+    status, _ = request("DELETE", f"/v1/sandboxes/{sid}")
+    check("delete the persistent sandbox", status == 204, status)
+
 def tenant_checks():
     def as_key(key):
         def call(method, path, body=None):
@@ -1337,6 +1624,7 @@ def tenant_checks():
     status, got = reader("GET", f"/v1/sandboxes/{a['id']}")
     check("read-only key reads its tenant's sandbox", status == 200, (status, got))
     expect_error("read-only key cannot exec", *reader("POST", f"/v1/sandboxes/{a['id']}/exec", {"cmd": "true"}), 403, "forbidden")
+    expect_error("read-only key cannot start a job", *reader("POST", f"/v1/sandboxes/{a['id']}/jobs", {"cmd": "true"}), 403, "forbidden")
 
     d = make(org, name="org key creates in default")
     check("org sandbox defaults to default tenant", d["tenant"] == "default", d)
@@ -1344,6 +1632,9 @@ def tenant_checks():
         ("get", "GET", "", None),
         ("exec", "POST", "/exec", {"cmd": "true"}),
         ("files", "GET", "/files?path=/etc/hostname", None),
+        ("start a job", "POST", "/jobs", {"cmd": "true"}),
+        ("jobs", "GET", "/jobs", None),
+        ("job output", "GET", "/jobs/x/output", None),
         ("pause", "POST", ":pause", None),
         ("delete", "DELETE", "", None),
     ]:
@@ -1893,6 +2184,12 @@ elif MODE == "interactive":
     interactive_checks()
 elif MODE == "pause":
     pause_checks()
+elif MODE == "jobs":
+    job_checks()
+elif MODE == "jobs-restart":
+    job_restart_checks(sys.argv[4])
+elif MODE == "jobs-lost":
+    job_lost_checks(sys.argv[4])
 elif MODE == "egress":
     egress_checks()
 elif MODE == "tenants":

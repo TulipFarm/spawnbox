@@ -367,7 +367,18 @@ impl HostNet {
     }
 }
 
-pub async fn remove_stale_namespaces() -> Result<()> {
+fn host_link(line: &str) -> Option<&str> {
+    let name = line.split_whitespace().nth(1)?;
+    let name = name.split(['@', ':']).next()?;
+    let index = name.strip_prefix(HOST_LINK_PREFIX)?;
+    index.parse::<u32>().is_ok().then_some(name)
+}
+
+pub async fn remove_stale_networks() -> Result<()> {
+    let links = run("ip", &["-o", "link", "show", "type", "veth"]).await?;
+    for link in links.lines().filter_map(host_link) {
+        let _ = run("ip", &["link", "del", link]).await;
+    }
     for line in run("ip", &["netns", "list"]).await?.lines() {
         if let Some(name) = line
             .split_whitespace()

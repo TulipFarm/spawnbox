@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end checks for repeated creates on a fleet of two real hosts. Uses
-only the standard library. Prints a JSON report and exits non-zero on the
-first failed check.
+"""End-to-end checks for repeated creates and for background jobs on a fleet of
+two real hosts. Uses only the standard library. Prints a JSON report and exits
+non-zero on the first failed check.
 
 It starts a gVisor primary on one host and a Firecracker worker on the other
 over ssh, so a `microvm-only` tenant always lands on the worker. A small TCP
@@ -502,6 +502,11 @@ def old_worker(f, new_bin):
     c.one("old worker", got["id"], f.worker)
     f.works(got["id"])
     c.done(got["id"])
+    kept, sid = sandbox(f, node["id"], "old-jobs", persistent=True, timeout_s=None)
+    status, got = Job(f, sid, "early").start("true")
+    report["old_worker_job"] = [status, got]
+    check("old worker: a job is refused", status in (404, 409), (status, got))
+    kept.done(sid)
     lost = Case(f, "old-lost", "fc")
     f.proxy("lose-once")
     status, got = lost.create()
@@ -516,6 +521,124 @@ def old_worker(f, new_bin):
     f.ready()
     on_worker(f, node["id"])
     lost_reply(f, node["id"], "upgraded")
+    jobs(f, node["id"])
+
+
+class Job:
+    def __init__(self, fleet, sid, name):
+        self.f = fleet
+        self.sid = sid
+        self.id = name
+        self.path = f"/v1/sandboxes/{sid}/jobs"
+
+    def start(self, cmd, **fields):
+        return self.f.call("POST", self.path, {"id": self.id, "cmd": cmd, **fields})
+
+    def get(self):
+        status, got = self.f.call("GET", f"{self.path}/{self.id}")
+        check(f"{self.id}: get the job", status == 200, (status, got))
+        return got
+
+    def read(self, offset=0, wait_s=0):
+        return self.f.call("GET", f"{self.path}/{self.id}/output?offset={offset}&wait_s={wait_s}")
+
+    def finished(self, limit_s=60):
+        return until(f"{self.id}: the job ends", limit_s, lambda: (
+            lambda job: job if job["state"] != "running" else None)(self.get()))
+
+    def runs(self):
+        status, got = self.f.call("POST", f"/v1/sandboxes/{self.sid}/exec", {"cmd": f"cat /workspace/{self.id}"})
+        check(f"{self.id}: count its runs", status == 200, (status, got))
+        return got["stdout"].count("ran")
+
+    def line(self, rest):
+        return f"echo ran >> /workspace/{self.id}; {rest}"
+
+
+def sandbox(f, node, name, **fields):
+    c = Case(f, name, "fc", **fields)
+    status, got = c.create()
+    check(f"{name}: create", status == 201 and got["node"] == node, (status, got))
+    return c, got["id"]
+
+
+def lost_start(f, sid, name):
+    job = Job(f, sid, name)
+    line = job.line("sleep 3; echo built")
+    f.proxy("lose-once")
+    status, got = job.start(line)
+    check(f"{name}: a lost reply is an error", status in (502, 503), (status, got))
+    status, got = job.start(line)
+    check(f"{name}: a retry finds the job", status == 200 and got["id"] == name, (status, got))
+    done = job.finished()
+    check(f"{name}: it ended", done["state"] == "finished" and done["exit_code"] == 0, done)
+    check(f"{name}: its output", job.read() == (200, "built\n"), job.read())
+    check(f"{name}: it ran once", job.runs() == 1)
+
+
+def jobs(f, node):
+    c, sid = sandbox(f, node, "jobs-plain")
+    lost_start(f, sid, "lost-start-plain")
+    c.done(sid)
+
+    c, sid = sandbox(f, node, "jobs-kept", persistent=True, timeout_s=None)
+    lost_start(f, sid, "lost-start-kept")
+    job = Job(f, sid, "quiet")
+    status, got = job.start("sleep 45; echo woke; sleep 1")
+    check("quiet: start", status == 201 and got["state"] == "running", (status, got))
+    started = time.monotonic()
+    status, got = job.read(wait_s=60)
+    waited = round(time.monotonic() - started, 1)
+    check("quiet: a long wait goes through the primary", (status, got) == (200, "woke\n") and 40 < waited < 50,
+          (status, got, waited))
+    check("quiet: other fields are refused", job.start("echo other")[0] == 409)
+
+    job = Job(f, sid, "over-crash")
+    status, got = job.start(job.line("i=0; while [ $i -lt 100 ]; do i=$((i+1)); echo $i; sleep 0.3; done"))
+    check("over-crash: start", status == 201, (status, got))
+    f.primary.stop("sbx-fleet", "KILL")
+    f.start_primary()
+    f.ready()
+    status, got = f.call("GET", f"/v1/sandboxes/{sid}")
+    check("over-crash: the sandbox did not start again", status == 200 and got["generation"] == 1, (status, got))
+    done = job.finished(90)
+    check("over-crash: the job ended", done["state"] == "finished" and done["exit_code"] == 0, done)
+    want = "".join(f"{i}\n" for i in range(1, 101))
+    check("over-crash: no output is missing", job.read() == (200, want), job.read())
+    check("over-crash: it ran once", job.runs() == 1)
+
+    def ended():
+        status, got = f.call("GET", f"/v1/sandboxes/{sid}/events?type=job.finished&limit=1000")
+        return [e["attrs"]["job"] for e in got["events"]].count("over-crash") if status == 200 else 0
+    until("over-crash: the primary has the event", 60, ended)
+    check("over-crash: one event", ended() == 1, ended())
+
+    job = Job(f, sid, "over-worker")
+    line = job.line("sleep 600")
+    status, got = job.start(line)
+    check("over-worker: start", status == 201, (status, got))
+    f.worker.stop("sbx-fleet", "KILL")
+    f.start_worker()
+    f.ready()
+    lost = until("over-worker: the job is lost", 60, lambda: (
+        lambda job: job if job["state"] == "lost" else None)(job.get()))
+    check("over-worker: no result", lost["exit_code"] is None and lost["output_removed"], lost)
+    status, got = job.start(line)
+    check("over-worker: a repeat does not run it again", status == 200 and got["state"] == "lost", (status, got))
+    status, got = f.call("GET", f"/v1/sandboxes/{sid}")
+    check("over-worker: reads leave the sandbox cold", got["state"] == "cold", got)
+
+    fresh = [Job(f, sid, "after-cold") for _ in range(4)]
+    line = fresh[0].line("echo up")
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        replies = list(pool.map(lambda job: job.start(line), fresh))
+    check("after-cold: one of four starts is new", sorted(s for s, _ in replies) == [200, 200, 200, 201], replies)
+    check("after-cold: it ended", fresh[0].finished()["exit_code"] == 0)
+    check("after-cold: it ran once", fresh[0].runs() == 1)
+    status, got = f.call("GET", f"/v1/sandboxes/{sid}")
+    check("after-cold: one cold start", got["generation"] == 2, got)
+    check("after-cold: the lost job stays lost", job.get()["state"] == "lost")
+    c.done(sid)
 
 
 def main():
@@ -526,6 +649,7 @@ def main():
     p.add_argument("--worker-address", required=True, help="private IP address of the worker")
     p.add_argument("--bin", required=True, help="path of spawn-api on both hosts")
     p.add_argument("--old-worker-bin", help="path of an older spawn-api on the worker")
+    p.add_argument("--only", choices=["creates", "jobs"], help="run only these checks")
     p.add_argument("--artifacts", required=True, help="path of the artifacts on both hosts")
     p.add_argument("--ssh-config", help="ssh config file")
     p.add_argument("--port", type=int, default=28080, help="local port for the tunnel to the API")
@@ -539,16 +663,19 @@ def main():
         f.up(args.bin)
         make_tenant(f)
         node = f.ready()["id"]
-        on_worker(f, node)
-        lost_reply(f, node, "lost")
-        lost_reply(f, node, "lost-persistent", persistent=True, timeout_s=None)
-        late_reply(f, node)
-        cut_reply(f, node)
-        primary_crash(f, "primary-crash")
-        primary_crash(f, "primary-crash-persistent", persistent=True, timeout_s=None)
-        worker_restart(f)
-        worker_down(f)
-        local_crash(f, node)
+        if args.only != "jobs":
+            on_worker(f, node)
+            lost_reply(f, node, "lost")
+            lost_reply(f, node, "lost-persistent", persistent=True, timeout_s=None)
+            late_reply(f, node)
+            cut_reply(f, node)
+            primary_crash(f, "primary-crash")
+            primary_crash(f, "primary-crash-persistent", persistent=True, timeout_s=None)
+            worker_restart(f)
+            worker_down(f)
+            local_crash(f, node)
+        if args.only != "creates":
+            jobs(f, node)
         f.clean()
     finally:
         if f.tunnel:

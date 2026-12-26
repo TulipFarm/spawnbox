@@ -17,6 +17,7 @@ use spawn_node::uffd::PageSource;
 use spawn_node::{Backend, Vm};
 use spawn_node::{Node, RestoreSteps, Restored, ResumeError, guest, new_identity};
 use spawn_proto::guest::v1::{ExecEvent, ExecRequest};
+use tokio::sync::watch;
 use tonic::transport::Channel;
 use tonic::{Code as GrpcCode, Streaming};
 
@@ -50,6 +51,7 @@ struct Live {
     index: u32,
     expires_at: i64,
     volumes: bool,
+    alive: watch::Sender<()>,
 }
 
 enum VmState {
@@ -306,6 +308,7 @@ impl Drop for Pausing {
 pub struct Opened {
     pub tenant: String,
     pub channel: Channel,
+    pub gone: watch::Receiver<()>,
     pub env: BTreeMap<String, String>,
     pub busy: Busy,
 }
@@ -1162,6 +1165,7 @@ impl Sandboxes {
             index,
             expires_at: sandbox.expires_at,
             volumes: !mounts.is_empty(),
+            alive: watch::Sender::default(),
         };
         if self.closing.load(Ordering::SeqCst) {
             self.stop(&sandbox.id, 1, live, state::DELETED).await;
@@ -1630,12 +1634,13 @@ impl Sandboxes {
             channel,
             index,
             volumes,
+            alive,
             ..
         } = live;
         if volumes {
             flush(&channel).await;
         }
-        drop(channel);
+        drop((channel, alive));
         vm.stop().await;
         self.release(index);
         if final_state == state::COLD {
@@ -1657,6 +1662,7 @@ impl Sandboxes {
                             return Ok(Opened {
                                 tenant: record.tenant.clone(),
                                 channel: live.channel.clone(),
+                                gone: live.alive.subscribe(),
                                 env: record.env.clone(),
                                 busy: Busy {
                                     inner: Arc::clone(&self.inner),
@@ -1863,6 +1869,7 @@ impl Sandboxes {
             index,
             expires_at: i64::MAX,
             volumes: mounted,
+            alive: watch::Sender::default(),
         };
         let disk_bytes = disk_bytes(&live.vm);
         let lock: Arc<tokio::sync::Mutex<()>> = Arc::default();
@@ -1917,9 +1924,13 @@ impl Sandboxes {
             }) = record
             {
                 let Live {
-                    vm, channel, index, ..
+                    vm,
+                    channel,
+                    index,
+                    alive,
+                    ..
                 } = *live;
-                drop(channel);
+                drop((channel, alive));
                 vm.stop().await;
                 self.release(index);
             }
@@ -2211,9 +2222,13 @@ impl Sandboxes {
         let saved_ms = begin.elapsed().as_millis();
         let remaining_ms = (live.expires_at - now_ms()).max(0);
         let Live {
-            vm, channel, index, ..
+            vm,
+            channel,
+            index,
+            alive,
+            ..
         } = *live;
-        drop(channel);
+        drop((channel, alive));
         vm.stop().await;
         self.release(index);
         let stopped_ms = begin.elapsed().as_millis();
@@ -2456,6 +2471,7 @@ impl Sandboxes {
             index,
             expires_at,
             volumes: !volumes.is_empty(),
+            alive: watch::Sender::default(),
         };
         if let Err(error) = self.db.set_resumed(id, generation, expires_at) {
             eprintln!("record {id} as resumed: {error}");
@@ -2637,6 +2653,7 @@ impl Sandboxes {
             channel,
             mut env,
             busy,
+            ..
         } = opened.inspect_err(|error| span.fail(error.message.clone()))?;
         let started = json!({
             "cmd": req.cmd,
@@ -2952,9 +2969,13 @@ impl Sandboxes {
                 self.settle(id, &mut record, now_ms());
                 if let VmState::Running(live) = record.vm {
                     let Live {
-                        vm, channel, index, ..
+                        vm,
+                        channel,
+                        index,
+                        alive,
+                        ..
                     } = *live;
-                    drop(channel);
+                    drop((channel, alive));
                     vm.stop().await;
                     self.release(index);
                 }
@@ -2989,9 +3010,13 @@ impl Sandboxes {
             held = Some((record.tenant.clone(), record.generation));
             if let VmState::Running(live) = record.vm {
                 let Live {
-                    vm, channel, index, ..
+                    vm,
+                    channel,
+                    index,
+                    alive,
+                    ..
                 } = *live;
-                drop(channel);
+                drop((channel, alive));
                 vm.stop().await;
                 self.release(index);
             }
@@ -3134,12 +3159,13 @@ impl Sandboxes {
                 channel,
                 index,
                 volumes,
+                alive,
                 ..
             } = *live;
             if volumes {
                 flush(&channel).await;
             }
-            drop(channel);
+            drop((channel, alive));
             vm.stop().await;
             self.release(index);
         }

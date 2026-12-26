@@ -126,6 +126,8 @@ python3 scripts/m1_smoke.py "$base" "$key" templates | tee "$data.templates.json
 python3 scripts/m1_smoke.py "$base" "$key" interactive | tee "$data.interactive.json"
 python3 scripts/m1_smoke.py "$base" "$key" pause | tee "$data.pause.json"
 python3 scripts/m1_smoke.py "$base" "$key" volumes | tee "$data.volumes.json"
+python3 scripts/m1_smoke.py "$base" "$key" jobs | tee "$data.jobs.json"
+jobs_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["jobs_kept_id"])' "$data.jobs.json")"
 grep -q 'sbx_[a-z0-9]* paused in [0-9]* ms' "$log" || { echo "no pause timing log" >&2; exit 1; }
 grep -q 'sbx_[a-z0-9]* resumed in [0-9]* ms' "$log" || { echo "no resume timing log" >&2; exit 1; }
 grep -q 'sbx_[a-z0-9]* is idle; pausing' "$log" || { echo "no idle pause log" >&2; exit 1; }
@@ -157,6 +159,7 @@ echo "clean shutdown: ok"
 mark="$(wc -l <"$log")"
 start_server
 python3 scripts/m1_smoke.py "$base" "$key" restart "$build" "$paused" >/dev/null
+python3 scripts/m1_smoke.py "$base" "$key" jobs-restart "$jobs_id" >/dev/null
 vcpu_s="$(curl -fsS -H "Authorization: Bearer $key" "$base/v1/usage" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["total"]["vcpu_s"])')"
 python3 -c 'import sys; sys.exit(float(sys.argv[1]) <= 0)' "$vcpu_s" ||
@@ -173,11 +176,14 @@ echo "restart keeps builds and paused sandboxes: ok"
 start_server
 id="$(curl -fsS -X POST -H "Authorization: Bearer $key" "$base/v1/sandboxes" -d '{}' |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+curl -fsS -o /dev/null -H "Authorization: Bearer $key" "$base/v1/sandboxes/$jobs_id/jobs/running"
 pgrep -x "$vm_process" >/dev/null || { echo "no sandbox running before the crash" >&2; exit 1; }
 stop_server KILL
 echo "killed server with sandbox $id running"
 
+sudo ip link add sbx99999 type veth peer name sbxpeer
 start_server
+ip link show sbx99999 >/dev/null 2>&1 && { echo "a host link from the crashed run was kept" >&2; exit 1; }
 state="$(curl -fsS -H "Authorization: Bearer $key" "$base/v1/sandboxes/$id" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')"
 [[ "$state" == "deleted" ]] || { echo "after crash, $id is $state" >&2; exit 1; }
@@ -185,6 +191,7 @@ lost="$(curl -fsS -H "Authorization: Bearer $key" "$base/v1/sandboxes/$id/events
   python3 -c 'import json,sys; print(len(json.load(sys.stdin)["events"]))')"
 [[ "$lost" == "1" ]] || { echo "no sandbox.lost event after the crash" >&2; exit 1; }
 [[ "$(pgrep -xc "$vm_process" || true)" == "0" ]] || { echo "sandbox from the crashed run survived" >&2; exit 1; }
+python3 scripts/m1_smoke.py "$base" "$key" jobs-lost "$jobs_id" >/dev/null
 stop_server TERM
 leftovers
 echo "crash recovery: ok"

@@ -91,7 +91,7 @@ The Rust workspace has one crate per part:
 | `spawn-api` | Host | HTTP API, auth, tenants, quotas, sandbox lifecycle, templates, secrets, previews, events, usage, SQLite |
 | `spawn-node` | Host (library) | Builds template snapshots and restores, pauses and resumes jailed Firecracker VMs or gVisor containers; per-sandbox network namespaces and firewall rules |
 | `spawn-egress` | Host (library) | Transparent TCP proxy: egress policy, connection logging, TLS interception for secret injection |
-| `spawn-guest` | Inside every VM | PID 1: mounts the root overlay, sets up the network, keeps services running and starts the agent, which serves gRPC (exec, files, terminals, ports, identity, services) |
+| `spawn-guest` | Inside every VM | PID 1: mounts the root overlay, sets up the network, keeps services running and starts the agent, which serves gRPC (exec, files, terminals, ports, identity, services, jobs) |
 | `spawn-proto` | Both | The gRPC contract between host and guest |
 | `spawn-bench` | Host | Boot, snapshot and restore benchmark |
 | `spawnbox-cli` | Anywhere | The `spawnbox` command: an HTTP and WebSocket client for the API, and `doctor` host checks, including whether the data directory is on an encrypted disk |
@@ -305,6 +305,7 @@ instead (see [gVisor](#hosts-without-kvm-gvisor)).
 | `Ports.Dial` | The preview proxy, to reach a port inside the VM |
 | `Image.Seal` | Template builds |
 | `Services` (`Start`, `List`, `Restart`, `Logs`, `Watch`) | Services; see [Services](#services) |
+| `Jobs` (`Start`, `List`, `Cancel`, `Output`) | Background jobs; see [Jobs](#jobs) |
 
 The agent runs commands with the user's uid and gid, so file permissions
 work as usual. The host treats everything the guest sends as untrusted:
@@ -521,6 +522,42 @@ flowchart LR
   for the service's state and waits up to 30 s for it to be healthy.
 - **Fleet.** Service calls are routed to the sandbox's host like exec.
   A move sends the services with the saved state.
+
+## Jobs
+
+A job is a command that runs without an open request. The guest runs it
+and keeps its output. The host only starts it, reads it and watches it.
+
+- **Where it runs.** PID 1 starts jobs and keeps their state in memory,
+  like the service supervisor. Jobs outlive the agent, a dropped
+  connection and a restart of the server. A pause keeps them in the memory
+  of the VM.
+- **Names.** The guest finds a job by the sandbox ID and the job ID. After
+  a fork, the copy has another sandbox ID, so it does not list the jobs of
+  its source.
+- **Repeats.** The host sends a SHA-256 of the fields with each start. The
+  guest gives the job that it has if the ID and the hash are the same, and
+  refuses another hash. It checks and starts under one lock, so equal
+  starts at the same time run the command once.
+- **Output.** Each stream goes to a file in `/var/log/spawnbox/jobs`. The
+  files are only for root. When the command ends, the guest waits up to
+  500 ms for the last output. Then the sizes do not change, also when a
+  background process still has the pipe. Reads use an offset, so a reader
+  can stop and continue without a gap.
+- **Watching.** While a sandbox has jobs that run, one task on its host
+  waits for changes from the guest. It records `job.finished`, and it
+  keeps the sandbox busy, so no idle pause starts. After a restart of the
+  server, the task starts again for each sandbox that still runs.
+- **Lost jobs.** A cold start loses the processes. For a persistent
+  sandbox, the primary therefore writes the job ID with the `generation`
+  of the sandbox to its database before it sends the start. A job from an
+  older generation is `lost`. The host refuses a start for another
+  generation, so a job never runs in a VM that its row does not name. The
+  row is removed when the start was refused, and stays when the result is
+  not known.
+- **Fleet.** Job calls are routed to the sandbox's host like exec. The
+  primary answers for lost jobs, so a client must use the primary for
+  jobs of persistent sandboxes.
 
 ## Volumes
 

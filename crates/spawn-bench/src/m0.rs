@@ -70,7 +70,7 @@ pub async fn run(args: Args) -> Result<()> {
         io_engine: IoEngine::Sync,
         huge_pages: None,
     };
-    net::remove_stale_namespaces().await?;
+    net::remove_stale_networks().await?;
     host.remove_all().await;
     host.setup()?;
     let host_net = HostNet::setup(args.dns, None).await?;
@@ -141,7 +141,7 @@ async fn run_checks(args: &Args, host: Host, work: &Path) -> Result<Value> {
     }
     .await;
 
-    let _ = net::remove_stale_namespaces().await;
+    let _ = net::remove_stale_networks().await;
     host.remove_all().await;
     result
 }

@@ -442,7 +442,13 @@ impl SpawnboxClient {
     }
 
     pub async fn start_job(&self, sandbox_id: &str, spec: &Value) -> Result<Value> {
-        self.post_json(&jobs_path(sandbox_id), spec, None)
+        let mut spec = spec.clone();
+        if let Some(fields) = spec.as_object_mut() {
+            fields
+                .entry("id")
+                .or_insert_with(|| json!(format!("job_{:032x}", rand::random::<u128>())));
+        }
+        self.post_json(&jobs_path(sandbox_id), &spec, None)
             .await?
             .ok_or_else(|| SpawnboxError::Api {
                 status: 404,
