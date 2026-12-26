@@ -34,6 +34,21 @@ pub enum SpawnboxError {
     Timeout(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JobStream {
+    #[default]
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobOutput {
+    pub data: Bytes,
+    pub next_offset: u64,
+    pub end: bool,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SpawnboxClient {
     http: reqwest::Client,
@@ -425,6 +440,73 @@ impl SpawnboxClient {
                 message: format!("sandbox {sandbox_id:?} not found"),
             })
     }
+
+    pub async fn start_job(&self, sandbox_id: &str, spec: &Value) -> Result<Value> {
+        self.post_json(&jobs_path(sandbox_id), spec, None)
+            .await?
+            .ok_or_else(|| SpawnboxError::Api {
+                status: 404,
+                code: "not_found".to_owned(),
+                message: format!("sandbox {sandbox_id:?} not found"),
+            })
+    }
+
+    pub async fn list_jobs(&self, sandbox_id: &str) -> Result<Option<Vec<Value>>> {
+        let Some(value) = self.get_json(&jobs_path(sandbox_id), None).await? else {
+            return Ok(None);
+        };
+        let jobs = value.get("jobs").and_then(Value::as_array);
+        Ok(Some(jobs.cloned().unwrap_or_default()))
+    }
+
+    pub async fn get_job(&self, sandbox_id: &str, job_id: &str) -> Result<Option<Value>> {
+        self.get_json(&job_path(sandbox_id, job_id), None).await
+    }
+
+    pub async fn cancel_job(&self, sandbox_id: &str, job_id: &str) -> Result<Option<Value>> {
+        let path = format!("{}:cancel", job_path(sandbox_id, job_id));
+        self.post_json(&path, &json!({}), None).await
+    }
+
+    pub async fn job_output(
+        &self,
+        sandbox_id: &str,
+        job_id: &str,
+        stream: JobStream,
+        offset: u64,
+        wait_s: u32,
+    ) -> Result<Option<JobOutput>> {
+        let stream = match stream {
+            JobStream::Stdout => "stdout",
+            JobStream::Stderr => "stderr",
+        };
+        let path = format!(
+            "{}/output?stream={stream}&offset={offset}&wait_s={wait_s}",
+            job_path(sandbox_id, job_id)
+        );
+        let Some(response) = self.call(Method::GET, &path, None, None, None).await? else {
+            return Ok(None);
+        };
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
+        let next_offset = header("x-spawnbox-next-offset").and_then(|v| v.parse().ok());
+        let end = header("x-spawnbox-output-end") == Some("true");
+        let truncated = header("x-spawnbox-output-truncated") == Some("true");
+        let data = response.bytes().await?;
+        Ok(Some(JobOutput {
+            next_offset: next_offset.unwrap_or(offset + data.len() as u64),
+            data,
+            end,
+            truncated,
+        }))
+    }
+}
+
+fn jobs_path(sandbox_id: &str) -> String {
+    format!("/sandboxes/{}/jobs", encode_path_segment(sandbox_id))
+}
+
+fn job_path(sandbox_id: &str, job_id: &str) -> String {
+    format!("{}/{}", jobs_path(sandbox_id), encode_path_segment(job_id))
 }
 
 #[derive(Clone, Debug)]

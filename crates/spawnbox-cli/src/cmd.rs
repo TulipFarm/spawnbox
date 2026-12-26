@@ -8,13 +8,14 @@ use serde_json::{Map, Value, json};
 
 use crate::api::{Api, ApiError, seg};
 use crate::{
-    Cli, Command, CreateArgs, EgressArgs, EventsArgs, ExecArgs, KeysCommand, NodesCommand,
-    PortsCommand, SecretsCommand, ServicesArgs, ServicesCommand, TemplatesCommand, TenantsCommand,
-    VolumesCommand, config, files, pty,
+    Cli, Command, CreateArgs, EgressArgs, EventsArgs, ExecArgs, JobsCommand, KeysCommand,
+    NodesCommand, PortsCommand, SecretsCommand, ServicesArgs, ServicesCommand, StartJobArgs,
+    TemplatesCommand, TenantsCommand, VolumesCommand, config, files, pty,
 };
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8080";
 const MAX_STDIN: usize = 1024 * 1024;
+const JOB_WAIT_S: u32 = 30;
 
 pub async fn run(cli: Cli) -> Result<i32> {
     let path = config::path();
@@ -80,6 +81,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Exec(args) => exec(&api, &out, args).await,
+        Command::Jobs(command) => jobs(&api, &out, command).await,
         Command::Sh { id, user, cwd, cmd } => {
             let options = pty::Options {
                 user: user.as_deref(),
@@ -449,6 +451,100 @@ async fn exec(api: &Api, out: &Out, args: ExecArgs) -> Result<i32> {
         })
         .await?;
     code.context("the output stream ended without an exit status")
+}
+
+fn job_path(id: &str, job: &str) -> String {
+    format!("/sandboxes/{}/jobs/{}", seg(id), seg(job))
+}
+
+async fn jobs(api: &Api, out: &Out, command: JobsCommand) -> Result<i32> {
+    match command {
+        JobsCommand::Start(args) => {
+            let StartJobArgs {
+                id,
+                job,
+                cwd,
+                user,
+                env,
+                timeout,
+                cmd,
+            } = args;
+            let env = pairs(&env, "--env")?;
+            let body = object([
+                ("id", job.map(Value::from)),
+                ("cmd", Some(json!(shell_line(&cmd)))),
+                ("cwd", cwd.map(Value::from)),
+                ("user", user.map(Value::from)),
+                ("env", (!env.is_empty()).then(|| json!(env))),
+                ("timeout_s", timeout.map(Value::from)),
+            ]);
+            let started = api
+                .post(&format!("/sandboxes/{}/jobs", seg(&id)), &body)
+                .await?;
+            out.show(&started, || text(&started["id"]));
+        }
+        JobsCommand::Ls { id } => {
+            let list = api.get(&format!("/sandboxes/{}/jobs", seg(&id))).await?;
+            let items = list["jobs"].as_array().cloned().unwrap_or_default();
+            out.table(
+                &list,
+                &items,
+                &[
+                    ("ID", "id"),
+                    ("STATE", "state"),
+                    ("EXIT", "exit_code"),
+                    ("SIGNAL", "signal"),
+                    ("STARTED", "started_at"),
+                    ("FINISHED", "finished_at"),
+                ],
+            );
+        }
+        JobsCommand::Get { id, job } => out.json(&api.get(&job_path(&id, &job)).await?),
+        JobsCommand::Cancel { id, job } => {
+            let path = format!("{}:cancel", job_path(&id, &job));
+            let state = api.post(&path, &json!({})).await?;
+            out.show(&state, || text(&state["state"]));
+        }
+        JobsCommand::Logs {
+            id,
+            job,
+            stderr,
+            follow,
+        } => return job_logs(api, &job_path(&id, &job), stderr, follow).await,
+    }
+    Ok(0)
+}
+
+async fn job_logs(api: &Api, path: &str, stderr: bool, follow: bool) -> Result<i32> {
+    let stream = if stderr { "stderr" } else { "stdout" };
+    let wait_s = if follow { JOB_WAIT_S } else { 0 };
+    let mut stdout = std::io::stdout();
+    let mut offset = 0u64;
+    loop {
+        let query = format!("{path}/output?stream={stream}&offset={offset}&wait_s={wait_s}");
+        let response = api.send(api.request(Method::GET, &query)).await?;
+        let on = |name: &str| response.headers().get(name).is_some_and(|v| v == "true");
+        let end = on("x-spawnbox-output-end");
+        let truncated = on("x-spawnbox-output-truncated");
+        let data = response.bytes().await?;
+        stdout.write_all(&data)?;
+        stdout.flush()?;
+        offset += data.len() as u64;
+        if !end && (follow || !data.is_empty()) {
+            continue;
+        }
+        if truncated {
+            eprintln!("spawnbox: the job wrote more {stream} than Spawnbox keeps");
+        }
+        if !follow {
+            return Ok(0);
+        }
+        let done = api.get(path).await?;
+        if done["timed_out"] == true {
+            eprintln!("spawnbox: the job timed out");
+        }
+        return Ok(pty::exit_code(&done));
+    }
 }
 
 async fn ports(api: &Api, out: &Out, command: PortsCommand) -> Result<i32> {

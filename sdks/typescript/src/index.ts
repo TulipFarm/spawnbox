@@ -57,6 +57,46 @@ export interface ExecStreamEvent {
   data: unknown;
 }
 
+export interface StartJobRequest {
+  id?: string;
+  cmd: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  user?: string;
+  timeout_s?: number;
+  no_new_privs?: boolean;
+}
+
+export interface Job {
+  id: string;
+  state: "running" | "finished" | "lost";
+  exit_code: number | null;
+  signal: number | null;
+  timed_out: boolean;
+  cancelled: boolean;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  stdout_bytes: number;
+  stderr_bytes: number;
+  stdout_truncated: boolean;
+  stderr_truncated: boolean;
+  output_removed: boolean;
+}
+
+export interface JobOutputOptions {
+  stream?: "stdout" | "stderr";
+  offset?: number;
+  waitS?: number;
+}
+
+export interface JobOutput {
+  data: Uint8Array;
+  nextOffset: number;
+  end: boolean;
+  truncated: boolean;
+}
+
 export interface GitCloneRequest {
   url: string;
   path?: string;
@@ -240,6 +280,26 @@ export class Sandbox {
 
   execStream(request: ExecRequest): AsyncGenerator<ExecStreamEvent> {
     return this.client.execStream(this.id, request);
+  }
+
+  startJob(request: StartJobRequest): Promise<Job> {
+    return this.client.startJob(this.id, request);
+  }
+
+  listJobs(): Promise<Job[]> {
+    return this.client.listJobs(this.id);
+  }
+
+  getJob(jobId: string): Promise<Job | null> {
+    return this.client.getJob(this.id, jobId);
+  }
+
+  cancelJob(jobId: string): Promise<Job> {
+    return this.client.cancelJob(this.id, jobId);
+  }
+
+  jobOutput(jobId: string, options?: JobOutputOptions): Promise<JobOutput> {
+    return this.client.jobOutput(this.id, jobId, options);
   }
 
   codeInterpreter(port = 8888): CodeInterpreter {
@@ -464,6 +524,57 @@ export class SpawnboxClient {
       }
       yield { event: eventName, data: parsed };
     }
+  }
+
+  startJob(sandboxId: string, request: StartJobRequest): Promise<Job> {
+    return this.requestJson<Job>("POST", this.jobsPath(sandboxId), request);
+  }
+
+  async listJobs(sandboxId: string): Promise<Job[]> {
+    const data = await this.requestJson<{ jobs?: Job[] }>("GET", this.jobsPath(sandboxId));
+    return data.jobs ?? [];
+  }
+
+  async getJob(sandboxId: string, jobId: string): Promise<Job | null> {
+    const res = await this.rawRequest("GET", this.jobPath(sandboxId, jobId));
+    if (res.status === 404) {
+      return null;
+    }
+    return this.parseJson<Job>(res);
+  }
+
+  cancelJob(sandboxId: string, jobId: string): Promise<Job> {
+    return this.requestJson<Job>("POST", `${this.jobPath(sandboxId, jobId)}:cancel`);
+  }
+
+  async jobOutput(
+    sandboxId: string,
+    jobId: string,
+    options: JobOutputOptions = {},
+  ): Promise<JobOutput> {
+    const query = new URLSearchParams({
+      stream: options.stream ?? "stdout",
+      offset: String(options.offset ?? 0),
+      wait_s: String(options.waitS ?? 0),
+    }).toString();
+    const res = await this.rawRequest("GET", `${this.jobPath(sandboxId, jobId)}/output?${query}`);
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    return {
+      data: new Uint8Array(await res.arrayBuffer()),
+      nextOffset: Number(res.headers.get("x-spawnbox-next-offset")),
+      end: res.headers.get("x-spawnbox-output-end") === "true",
+      truncated: res.headers.get("x-spawnbox-output-truncated") === "true",
+    };
+  }
+
+  private jobsPath(sandboxId: string): string {
+    return `/v1/sandboxes/${encodeURIComponent(sandboxId)}/jobs`;
+  }
+
+  private jobPath(sandboxId: string, jobId: string): string {
+    return `${this.jobsPath(sandboxId)}/${encodeURIComponent(jobId)}`;
   }
 
   async readFile(sandboxId: string, path: string): Promise<Uint8Array> {
