@@ -1475,6 +1475,15 @@ def job_checks():
     check("the ended read does not wake the sandbox", get_sandbox(sid)["state"] == "paused")
     check("the next read goes on", all_output(sid, "waits")[0] == b"late\n")
 
+    start_job(sid, "sleep 100", id="slow", timeout_s=6)
+    time.sleep(1)
+    pause(sid)
+    time.sleep(8)
+    get_job(sid, "slow")
+    time.sleep(1)
+    check("paused time does not count toward a job's timeout", get_job(sid, "slow")["state"] == "running")
+    check("the job times out after the resume", finish_job(sid, "slow")["timed_out"])
+
     start_job(sid, "echo source; sleep 306", id="forked")
     status, got = request("POST", f"/v1/sandboxes/{sid}:fork", {"count": 1})
     if status in (200, 201):
