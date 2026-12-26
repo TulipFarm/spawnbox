@@ -2933,6 +2933,14 @@ impl Db {
         Ok(gone)
     }
 
+    pub fn is_up_on(&self, id: &str, node: &str, generation: i64) -> Result<bool> {
+        Ok(self.get_sandbox(id)?.is_some_and(|s| {
+            s.node.as_deref() == Some(node)
+                && s.generation == generation
+                && matches!(s.state.as_str(), state::RUNNING | state::PAUSED)
+        }))
+    }
+
     pub fn settle_claims(
         &self,
         node: &str,
@@ -2941,19 +2949,19 @@ impl Db {
     ) -> Result<Vec<(String, String)>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let expired: Vec<(String, String, i64)> = {
+        let claimed: Vec<(String, String, i64, bool)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, tenant, generation FROM sandboxes
-                 WHERE node = ?1 AND persistent = 1 AND state = 'starting'
-                   AND claim_deadline < ?2",
+                "SELECT id, tenant, generation, COALESCE(claim_deadline < ?2, FALSE)
+                 FROM sandboxes
+                 WHERE node = ?1 AND persistent = 1 AND state = 'starting'",
             )?;
             stmt.query_map(params![node, now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_>>()?
         };
         let mut cooled = Vec::new();
-        for (id, tenant, generation) in expired {
+        for (id, tenant, generation, expired) in claimed {
             let runs = reported.iter().find_map(|(rid, rgen, rstate)| {
                 (*rid == id
                     && *rgen == generation
@@ -2969,7 +2977,7 @@ impl Db {
                     ),
                     params![id, node, runs, now],
                 )?;
-            } else {
+            } else if expired {
                 tx.execute(
                     "UPDATE sandboxes
                      SET state = 'cold', node = NULL, claim = NULL, claim_deadline = NULL
@@ -5204,6 +5212,22 @@ pub(crate) mod tests {
             ("sbx_p", generation, state::RUNNING),
             ("sbx_q", generation - 1, state::RUNNING),
         ];
+        assert!(db.settle_claims("nod_a", &report, 50).unwrap().is_empty());
+        for (id, now) in [
+            ("sbx_p", state::RUNNING),
+            ("sbx_q", state::STARTING),
+            ("sbx_r", state::STARTING),
+        ] {
+            assert_eq!(db.get_sandbox(id).unwrap().unwrap().state, now);
+        }
+        assert!(
+            !db.finish_cold_start("sbx_p", Some("nod_a"), generation, "c", 51)
+                .unwrap()
+        );
+        assert!(db.is_up_on("sbx_p", "nod_a", generation).unwrap());
+        assert!(!db.is_up_on("sbx_p", "nod_b", generation).unwrap());
+        assert!(!db.is_up_on("sbx_p", "nod_a", generation - 1).unwrap());
+        assert!(!db.is_up_on("sbx_q", "nod_a", generation).unwrap());
         assert!(db.settle_claims("nod_a", &report, 100).unwrap().is_empty());
         let cooled = db.settle_claims("nod_a", &report, 101).unwrap();
         let ids: Vec<&str> = cooled.iter().map(|(id, _)| id.as_str()).collect();

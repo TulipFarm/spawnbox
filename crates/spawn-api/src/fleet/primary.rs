@@ -1120,6 +1120,7 @@ async fn start_on(
         Ok(_) => match app
             .db
             .finish_cold_start(&id, Some(&node.id), generation, &claim, now_ms())
+            .and_then(|done| Ok(done || app.db.is_up_on(&id, &node.id, generation)?))
         {
             Ok(true) => {
                 eprintln!(

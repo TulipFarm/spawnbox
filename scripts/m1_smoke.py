@@ -447,7 +447,8 @@ def template_checks():
     out = run(t["id"], "a=$(cat /workspace/tick); sleep 2; b=$(cat /workspace/tick); [ \"$a\" != \"$b\" ] && echo alive")
     check("warmup daemon keeps running", out["stdout"] == "alive\n", out)
     out = run(t["id"], "free -m | awk '/Mem:/ {print $2}'")
-    check("template memory", 1200 < int(out["stdout"]) <= 1536, out)
+    most = 1536 + (256 if os.environ.get("SPAWNBOX_BACKEND") == "gvisor" else 0)
+    check("template memory", 1200 < int(out["stdout"]) <= most, out)
     out = run(t["id"], "echo changed > /opt/marker", user="root")
     out = run(t["id"], "cat /opt/marker")
     check("layer files can be changed", out["stdout"] == "changed\n", out)
@@ -568,6 +569,7 @@ def egress_checks():
         "allowed_hosts": ["postman-echo.com"],
         "env": "ECHO_TOKEN",
         "value": value,
+        "inject_missing": True,
     }
     status, made = request("POST", "/v1/secrets", spec)
     check("create secret", status == 201 and made["version"] == 1, (status, made))
@@ -1502,7 +1504,7 @@ def event_checks():
     secret = f"ev-tok-{suffix}"
     status, got = request("POST", "/v1/secrets", {
         "name": secret, "type": "http_header", "value": f"s3cret-{suffix}",
-        "allowed_hosts": ["postman-echo.com"],
+        "allowed_hosts": ["postman-echo.com"], "inject_missing": True,
     })
     check("create secret", status == 201, (status, got))
 

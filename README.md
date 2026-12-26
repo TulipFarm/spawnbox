@@ -1151,6 +1151,18 @@ scripts/m1-smoke.sh    # the full API, with a restart, a crash and HTTPS
 > service runs. The two use the same firewall table. First, type
 > `sudo systemctl stop spawnbox`.
 
+`scripts/fleet_smoke.py` tests repeated creates on a fleet: lost replies,
+crashes of the primary and the worker, and an upgrade from an older worker.
+Run it on your computer. It connects with SSH to two test hosts in one
+private network, which must allow TCP ports 7443 and 7545 between them:
+
+```sh
+scripts/fleet_smoke.py --primary host1 --worker host2 \
+  --primary-address 10.0.0.1 --worker-address 10.0.0.2 \
+  --bin /home/ubuntu/spawnbox/target/release/spawn-api \
+  --artifacts /home/ubuntu/.cache/spawnbox/artifacts
+```
+
 To run the server without the installer:
 
 ```sh

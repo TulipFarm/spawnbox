@@ -1109,8 +1109,9 @@ flowchart TB
   `build_failed` or `no_capacity` it starts the sandbox locally, and skips
   that worker for that spec hash for 5 minutes after `build_failed`. If
   the call broke, or the worker gave another error, the claim stays: the
-  next heartbeat after its deadline makes the row `running` if the
-  worker reports that generation, or `cold`.
+  next heartbeat that reports that generation as up makes the row
+  `running`. Without such a report, the first heartbeat after the deadline
+  makes it `cold`.
 - **Paused on a worker.** A worker cannot cold-start. When a paused
   persistent sandbox there becomes `cold` (for example `guest_too_old`),
   the worker sends a heartbeat at once and answers `503 sandbox_cold`.

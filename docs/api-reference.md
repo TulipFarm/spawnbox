@@ -87,7 +87,8 @@ deleted. The files of `outdated` and `removed` builds are deleted.
   to a tenant and lasts 24 hours.
   - The first request gives `201`. A repeat with the same body gives `200`
     with the same sandbox in its current state, also when it was deleted
-    since. The repeat has no `timings_ms` and no `started_from`. The order
+    since. A server restart deletes a sandbox that is not persistent, so
+    check `state` after a lost reply. The repeat has no `timings_ms` and no `started_from`. The order
     of the JSON fields, the spaces and `tenant` do not matter.
   - A repeat that comes while the first request runs waits for it.
   - The same key with a different body gives `409 idempotency_mismatch`.
