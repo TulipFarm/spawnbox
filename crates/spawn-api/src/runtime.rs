@@ -38,6 +38,7 @@ use crate::volumes::Volumes;
 use crate::warm::{self, PoolView};
 
 mod fork;
+pub mod jobs;
 mod pressure;
 pub mod services;
 
@@ -200,6 +201,7 @@ struct Inner {
     starting: HashMap<String, Starting>,
     pausing: HashMap<String, (String, u64)>,
     waking: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    job_watchers: HashMap<String, jobs::Watcher>,
 }
 
 impl Inner {
@@ -418,6 +420,7 @@ impl Sandboxes {
                 starting: HashMap::new(),
                 pausing: HashMap::new(),
                 waking: HashMap::new(),
+                job_watchers: HashMap::new(),
             })),
             closing: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
@@ -2759,6 +2762,7 @@ impl Sandboxes {
             let watch = (!record.services.is_empty()).then_some(record.generation);
             loaded.insert(id.clone());
             self.inner().records.insert(id.clone(), record);
+            self.watch_jobs(&id, None);
             if let Some(generation) = watch {
                 self.watch_services(&id, generation, None);
             }
@@ -2911,6 +2915,7 @@ impl Sandboxes {
             }
             inner.records.insert(id.clone(), record);
         }
+        self.watch_jobs(&id, None);
         if let Some(generation) = watch {
             self.watch_services(&id, generation, None);
         }

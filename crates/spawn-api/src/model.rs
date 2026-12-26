@@ -11,6 +11,9 @@ pub const BASE_TEMPLATE: &str = "base";
 pub const DEFAULT_TIMEOUT_S: u64 = 1800;
 pub const DEFAULT_EXEC_TIMEOUT_S: u32 = 300;
 pub const MAX_EXEC_TIMEOUT_S: u32 = 3600;
+pub const DEFAULT_JOB_TIMEOUT_S: u32 = 3600;
+pub const MAX_JOB_TIMEOUT_S: u32 = 86_400;
+const MAX_JOB_ID: usize = 64;
 const MAX_IDLE_PAUSE_S: u64 = 7 * 86_400;
 pub const PERSISTENT_IDLE_PAUSE_S: u64 = 600;
 const MAX_CMD_BYTES: usize = 64 * 1024;
@@ -554,22 +557,44 @@ pub struct Exec {
     pub no_new_privs: bool,
 }
 
+fn check_command(
+    cmd: &str,
+    cwd: Option<&str>,
+    user: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+    if cmd.trim().is_empty() || cmd.len() > MAX_CMD_BYTES || cmd.contains('\0') {
+        return Err(ApiError::invalid(format!(
+            "cmd must be 1 to {MAX_CMD_BYTES} bytes with no NUL"
+        )));
+    }
+    if let Some(cwd) = cwd
+        && (!cwd.starts_with('/') || cwd.contains('\0'))
+    {
+        return Err(ApiError::invalid("cwd must be an absolute path"));
+    }
+    if let Some(user) = user {
+        check_user(user)?;
+    }
+    check_env(env)
+}
+
+fn check_timeout(timeout_s: Option<u32>, default: u32, max: u32) -> Result<u32, ApiError> {
+    let timeout = timeout_s.unwrap_or(default);
+    if timeout == 0 || timeout > max {
+        return Err(ApiError::invalid(format!("timeout_s must be 1 to {max}")));
+    }
+    Ok(timeout)
+}
+
 impl Exec {
     pub fn check(&self) -> Result<u32, ApiError> {
-        if self.cmd.trim().is_empty() || self.cmd.len() > MAX_CMD_BYTES || self.cmd.contains('\0') {
-            return Err(ApiError::invalid(format!(
-                "cmd must be 1 to {MAX_CMD_BYTES} bytes with no NUL"
-            )));
-        }
-        if let Some(cwd) = &self.cwd
-            && (!cwd.starts_with('/') || cwd.contains('\0'))
-        {
-            return Err(ApiError::invalid("cwd must be an absolute path"));
-        }
-        if let Some(user) = &self.user {
-            check_user(user)?;
-        }
-        check_env(&self.env)?;
+        check_command(
+            &self.cmd,
+            self.cwd.as_deref(),
+            self.user.as_deref(),
+            &self.env,
+        )?;
         if self
             .stdin
             .as_ref()
@@ -579,14 +604,48 @@ impl Exec {
                 "stdin must be at most {MAX_STDIN_BYTES} bytes"
             )));
         }
-        let timeout = self.timeout_s.unwrap_or(DEFAULT_EXEC_TIMEOUT_S);
-        if timeout == 0 || timeout > MAX_EXEC_TIMEOUT_S {
+        check_timeout(self.timeout_s, DEFAULT_EXEC_TIMEOUT_S, MAX_EXEC_TIMEOUT_S)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartJob {
+    pub id: Option<String>,
+    pub cmd: String,
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub user: Option<String>,
+    pub timeout_s: Option<u32>,
+    #[serde(default)]
+    pub no_new_privs: bool,
+}
+
+impl StartJob {
+    pub fn check(&self) -> Result<u32, ApiError> {
+        if self.id.as_deref().is_some_and(|id| !is_job_id(id)) {
             return Err(ApiError::invalid(format!(
-                "timeout_s must be 1 to {MAX_EXEC_TIMEOUT_S}"
+                "id must be 1 to {MAX_JOB_ID} letters, digits, '-', '_' or '.', \
+                 starting with a letter or a digit"
             )));
         }
-        Ok(timeout)
+        check_command(
+            &self.cmd,
+            self.cwd.as_deref(),
+            self.user.as_deref(),
+            &self.env,
+        )?;
+        check_timeout(self.timeout_s, DEFAULT_JOB_TIMEOUT_S, MAX_JOB_TIMEOUT_S)
     }
+}
+
+pub fn is_job_id(id: &str) -> bool {
+    (1..=MAX_JOB_ID).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 #[derive(Debug, Deserialize)]

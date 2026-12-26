@@ -22,15 +22,13 @@ const KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 type Gate = tokio::sync::Mutex<()>;
 
 #[derive(Default)]
-pub struct Creates(Mutex<HashMap<(String, String), Weak<Gate>>>);
+pub struct Turns(Mutex<HashMap<(String, String), Weak<Gate>>>);
 
-impl Creates {
-    fn gate(&self, tenant: &str, key: &str) -> Arc<Gate> {
+impl Turns {
+    pub fn gate(&self, owner: &str, key: &str) -> Arc<Gate> {
         let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         gates.retain(|_, gate| gate.strong_count() > 0);
-        let slot = gates
-            .entry((tenant.to_owned(), key.to_owned()))
-            .or_default();
+        let slot = gates.entry((owner.to_owned(), key.to_owned())).or_default();
         slot.upgrade().unwrap_or_else(|| {
             let gate = Arc::default();
             *slot = Arc::downgrade(&gate);

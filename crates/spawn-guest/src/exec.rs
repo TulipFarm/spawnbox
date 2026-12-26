@@ -1,4 +1,4 @@
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,18 @@ pub fn cwd(cwd: &str) -> &str {
     if cwd.is_empty() { DEFAULT_CWD } else { cwd }
 }
 
+pub fn no_new_privs(cmd: &mut std::process::Command) {
+    // SAFETY: runs in the forked child before exec and only calls async-signal-safe prctl.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub fn start(req: ExecRequest) -> Result<(Child, Instant), Status> {
     if req.cmd.is_empty() {
         return Err(Status::invalid_argument("cmd is empty"));
@@ -63,17 +75,8 @@ pub fn start(req: ExecRequest) -> Result<(Child, Instant), Status> {
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    #[cfg(target_os = "linux")]
     if req.no_new_privs {
-        // SAFETY: runs in the forked child before exec and only calls async-signal-safe prctl.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        no_new_privs(cmd.as_std_mut());
     }
     let mut child = cmd
         .spawn()

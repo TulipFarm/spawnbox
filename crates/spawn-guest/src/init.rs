@@ -7,6 +7,7 @@ use nix::errno::Errno;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::unistd::{chdir, pivot_root};
 
+use crate::jobs::Jobs;
 use crate::reaper::Reaper;
 use crate::supervisor::{self, Supervisor};
 
@@ -118,6 +119,7 @@ pub fn run() -> ExitCode {
 
 fn start_supervisor(reaper: &std::sync::Arc<Reaper>) {
     let supervisor = Supervisor::new(supervisor::Config::vm(), std::sync::Arc::clone(reaper));
+    let jobs = Jobs::new(crate::jobs::Config::vm(), std::sync::Arc::clone(reaper));
     let started = std::thread::Builder::new()
         .name("services".into())
         .spawn(move || {
@@ -131,9 +133,11 @@ fn start_supervisor(reaper: &std::sync::Arc<Reaper>) {
                     return;
                 }
             };
-            if let Err(error) =
-                runtime.block_on(supervisor::serve(supervisor, Path::new(supervisor::SOCKET)))
-            {
+            if let Err(error) = runtime.block_on(supervisor::serve(
+                supervisor,
+                jobs,
+                Path::new(supervisor::SOCKET),
+            )) {
                 eprintln!("spawn-guest: services stopped: {error}");
             }
         });
