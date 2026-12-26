@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -229,6 +230,17 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (tenant, name)
     );",
     "ALTER TABLE sandboxes ADD COLUMN first_start INTEGER NOT NULL DEFAULT 0;",
+    "CREATE TABLE create_keys (
+        tenant TEXT NOT NULL,
+        key TEXT NOT NULL,
+        body BLOB NOT NULL,
+        sandbox TEXT,
+        node TEXT,
+        created_at INTEGER NOT NULL,
+        completed_at INTEGER,
+        PRIMARY KEY (tenant, key)
+    );
+    CREATE INDEX create_keys_created ON create_keys (created_at);",
 ];
 
 const PG_MIGRATIONS: &[&str] = &[
@@ -474,6 +486,18 @@ const PG_MIGRATIONS: &[&str] = &[
         PRIMARY KEY (tenant, name)
     );"#,
     "ALTER TABLE sandboxes ADD COLUMN first_start BIGINT NOT NULL DEFAULT 0;",
+    r#"
+    CREATE TABLE create_keys (
+        tenant TEXT COLLATE "C" NOT NULL,
+        key TEXT COLLATE "C" NOT NULL,
+        body BYTEA NOT NULL,
+        sandbox TEXT COLLATE "C",
+        node TEXT COLLATE "C",
+        created_at BIGINT NOT NULL,
+        completed_at BIGINT,
+        PRIMARY KEY (tenant, key)
+    );
+    CREATE INDEX create_keys_created ON create_keys (created_at);"#,
 ];
 
 pub mod state {
@@ -579,6 +603,14 @@ pub struct VolumeRef {
 pub struct VolumeUser {
     pub sandbox: String,
     pub read_only: bool,
+}
+
+pub struct CreateKey {
+    pub body: Vec<u8>,
+    pub sandbox: Option<String>,
+    pub node: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -944,6 +976,7 @@ impl Db {
         if tx.execute("DELETE FROM tenants WHERE id = ?1", [id])? == 0 {
             return Ok(None);
         }
+        tx.execute("DELETE FROM create_keys WHERE tenant = ?1", [id])?;
         tx.execute(
             "UPDATE api_keys SET revoked_at = ?2 WHERE tenant = ?1 AND revoked_at IS NULL",
             params![id, now],
@@ -955,7 +988,7 @@ impl Db {
     pub fn insert_sandbox(&self, sandbox: &Sandbox) -> Result<Result<(), String>> {
         let mut copy = sandbox.clone();
         Ok(self
-            .insert(&mut copy, None)?
+            .insert(&mut copy, None, None)?
             .map_err(|refused| match refused {
                 Refused::Volume(name) => name,
                 Refused::Persistent(_) => unreachable!("only persistent sandboxes count"),
@@ -963,9 +996,13 @@ impl Db {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub fn insert_sandbox_resolving(&self, sandbox: &mut Sandbox) -> Result<Result<(), String>> {
+    pub fn insert_sandbox_resolving(
+        &self,
+        sandbox: &mut Sandbox,
+        create_key: Option<&str>,
+    ) -> Result<Result<(), String>> {
         Ok(self
-            .insert(sandbox, None)?
+            .insert(sandbox, None, create_key)?
             .map_err(|refused| match refused {
                 Refused::Volume(name) => name,
                 Refused::Persistent(_) => unreachable!("only persistent sandboxes count"),
@@ -980,7 +1017,7 @@ impl Db {
         limit: Option<u64>,
     ) -> Result<Result<(), Refused>> {
         let mut copy = sandbox.clone();
-        self.insert_persistent_resolving(&mut copy, start, limit)
+        self.insert_persistent_resolving(&mut copy, start, limit, None)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -989,14 +1026,16 @@ impl Db {
         sandbox: &mut Sandbox,
         start: &StartRecord,
         limit: Option<u64>,
+        create_key: Option<&str>,
     ) -> Result<Result<(), Refused>> {
-        self.insert(sandbox, Some((start, limit)))
+        self.insert(sandbox, Some((start, limit)), create_key)
     }
 
     fn insert(
         &self,
         sandbox: &mut Sandbox,
         start: Option<(&StartRecord, Option<u64>)>,
+        create_key: Option<&str>,
     ) -> Result<Result<(), Refused>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1083,8 +1122,82 @@ impl Db {
                 ],
             )?;
         }
+        if let Some(key) = create_key {
+            tx.execute(
+                "UPDATE create_keys SET sandbox = ?3 WHERE tenant = ?1 AND key = ?2",
+                params![sandbox.tenant, key, sandbox.id],
+            )?;
+        }
         tx.commit()?;
         Ok(Ok(()))
+    }
+
+    pub fn create_key(&self, tenant: &str, key: &str) -> Result<Option<CreateKey>> {
+        self.conn()
+            .query_row(
+                "SELECT body, sandbox, node, created_at, completed_at FROM create_keys
+                 WHERE tenant = ?1 AND key = ?2",
+                [tenant, key],
+                |r| {
+                    Ok(CreateKey {
+                        body: r.get(0)?,
+                        sandbox: r.get(1)?,
+                        node: r.get(2)?,
+                        created_at: r.get(3)?,
+                        completed_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn begin_create(&self, tenant: &str, key: &str, body: &[u8], now: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO create_keys (tenant, key, body, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (tenant, key) DO UPDATE SET
+                 body = excluded.body, created_at = excluded.created_at,
+                 sandbox = NULL, node = NULL, completed_at = NULL",
+            params![tenant, key, body, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn aim_create(&self, tenant: &str, key: &str, node: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE create_keys SET node = ?3 WHERE tenant = ?1 AND key = ?2",
+            params![tenant, key, node],
+        )?;
+        Ok(())
+    }
+
+    pub fn bind_create(&self, tenant: &str, key: &str, sandbox: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE create_keys SET sandbox = ?3 WHERE tenant = ?1 AND key = ?2",
+            params![tenant, key, sandbox],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_create(&self, tenant: &str, key: &str, now: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE create_keys SET completed_at = COALESCE(completed_at, ?3)
+             WHERE tenant = ?1 AND key = ?2",
+            params![tenant, key, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn release_create(&self, tenant: &str, key: &str) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM create_keys WHERE tenant = ?1 AND key = ?2",
+            [tenant, key],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_create_keys(&self, before: i64) -> Result<usize> {
+        self.conn()
+            .execute("DELETE FROM create_keys WHERE created_at < ?1", [before])
     }
 
     pub fn get_start_record(&self, sandbox: &str) -> Result<Option<StartRecord>> {
@@ -1343,7 +1456,7 @@ impl Db {
             )?;
         }
         let mut copy = sandbox.clone();
-        self.insert(&mut copy, Some((start, None)))?
+        self.insert(&mut copy, Some((start, None)), None)?
             .map_err(|_| Error::Connection(format!("{}: a volume is taken", sandbox.id)))
     }
 
@@ -1699,18 +1812,35 @@ impl Db {
         &self,
         tenant: Option<&str>,
         state: Option<&str>,
+        labels: &[(String, String)],
         limit: u32,
         after: i64,
     ) -> Result<(Vec<Sandbox>, Option<i64>)> {
         let conn = self.conn();
+        let find = if conn.is_postgres() {
+            "strpos"
+        } else {
+            "instr"
+        };
+        let mut wanted = String::new();
+        let mut args = vec![
+            Value::Int(after),
+            state.map_or(Value::Null, |s| Value::Text(s.to_owned())),
+            Value::Int(i64::from(limit) + 1),
+            tenant.map_or(Value::Null, |t| Value::Text(t.to_owned())),
+        ];
+        for (key, value) in labels {
+            args.push(Value::Text(format!("{}:{}", to_json(key), to_json(value))));
+            let _ = write!(wanted, " AND {find}(labels, ?{}) > 0", args.len());
+        }
         let mut stmt = conn.prepare(&format!(
             "SELECT {SANDBOX_COLUMNS}, seq
              FROM sandboxes
              WHERE seq > ?1 AND (CAST(?2 AS TEXT) IS NULL AND state != 'deleted' OR state = ?2)
-               AND (CAST(?4 AS TEXT) IS NULL OR tenant = ?4)
+               AND (CAST(?4 AS TEXT) IS NULL OR tenant = ?4){wanted}
              ORDER BY seq LIMIT ?3"
         ))?;
-        let mut rows = stmt.query(params![after, state, i64::from(limit) + 1, tenant])?;
+        let mut rows = stmt.query(params_from_iter(args))?;
         let mut page = Vec::new();
         let mut last_seq = None;
         while let Some(row) = rows.next()? {
@@ -2803,6 +2933,14 @@ impl Db {
         Ok(gone)
     }
 
+    pub fn is_up_on(&self, id: &str, node: &str, generation: i64) -> Result<bool> {
+        Ok(self.get_sandbox(id)?.is_some_and(|s| {
+            s.node.as_deref() == Some(node)
+                && s.generation == generation
+                && matches!(s.state.as_str(), state::RUNNING | state::PAUSED)
+        }))
+    }
+
     pub fn settle_claims(
         &self,
         node: &str,
@@ -2811,19 +2949,19 @@ impl Db {
     ) -> Result<Vec<(String, String)>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let expired: Vec<(String, String, i64)> = {
+        let claimed: Vec<(String, String, i64, bool)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, tenant, generation FROM sandboxes
-                 WHERE node = ?1 AND persistent = 1 AND state = 'starting'
-                   AND claim_deadline < ?2",
+                "SELECT id, tenant, generation, COALESCE(claim_deadline < ?2, FALSE)
+                 FROM sandboxes
+                 WHERE node = ?1 AND persistent = 1 AND state = 'starting'",
             )?;
             stmt.query_map(params![node, now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_>>()?
         };
         let mut cooled = Vec::new();
-        for (id, tenant, generation) in expired {
+        for (id, tenant, generation, expired) in claimed {
             let runs = reported.iter().find_map(|(rid, rgen, rstate)| {
                 (*rid == id
                     && *rgen == generation
@@ -2839,7 +2977,7 @@ impl Db {
                     ),
                     params![id, node, runs, now],
                 )?;
-            } else {
+            } else if expired {
                 tx.execute(
                     "UPDATE sandboxes
                      SET state = 'cold', node = NULL, claim = NULL, claim_deadline = NULL
@@ -3095,6 +3233,10 @@ impl Db {
                 ],
             )?;
         }
+        tx.execute(
+            "DELETE FROM create_keys WHERE tenant NOT IN (SELECT id FROM tenants)",
+            (),
+        )?;
         for (k, hash) in keys {
             tx.execute(
                 "INSERT INTO api_keys (id, hash, created_at, revoked_at, tenant, scopes, name)
@@ -3235,6 +3377,7 @@ const IMPORT_TABLES: &[&str] = &[
     "scale_requests",
     "retirements",
     "endpoints",
+    "create_keys",
 ];
 
 impl Db {
@@ -3972,13 +4115,17 @@ pub(crate) mod tests {
         assert!(db.insert_volume(&volume("vol_1", "data")).unwrap());
 
         let mut writer = with_volume_conflict("sbx_w", false, crate::model::VolumeConflict::Skip);
-        db.insert_sandbox_resolving(&mut writer).unwrap().unwrap();
+        db.insert_sandbox_resolving(&mut writer, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(writer.volumes.len(), 1);
         assert!(!writer.volumes[0].read_only);
 
         let mut skipped =
             with_volume_conflict("sbx_skip", false, crate::model::VolumeConflict::Skip);
-        db.insert_sandbox_resolving(&mut skipped).unwrap().unwrap();
+        db.insert_sandbox_resolving(&mut skipped, None)
+            .unwrap()
+            .unwrap();
         assert!(skipped.volumes.is_empty());
         assert!(
             db.get_sandbox("sbx_skip")
@@ -3990,7 +4137,7 @@ pub(crate) mod tests {
 
         let mut ro_while_writer =
             with_volume_conflict("sbx_ro_w", false, crate::model::VolumeConflict::ReadOnly);
-        db.insert_sandbox_resolving(&mut ro_while_writer)
+        db.insert_sandbox_resolving(&mut ro_while_writer, None)
             .unwrap()
             .unwrap();
         assert!(ro_while_writer.volumes.is_empty());
@@ -4002,7 +4149,7 @@ pub(crate) mod tests {
 
         let mut downgraded =
             with_volume_conflict("sbx_ro_r", false, crate::model::VolumeConflict::ReadOnly);
-        db.insert_sandbox_resolving(&mut downgraded)
+        db.insert_sandbox_resolving(&mut downgraded, None)
             .unwrap()
             .unwrap();
         assert_eq!(downgraded.volumes.len(), 1);
@@ -4382,21 +4529,25 @@ pub(crate) mod tests {
             db.insert_sandbox(&sandbox(id, state)).unwrap().unwrap();
         }
         let ids = |page: &[Sandbox]| page.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
-        let (first, cursor) = db.list_sandboxes(None, None, 2, 0).unwrap();
+        let (first, cursor) = db.list_sandboxes(None, None, &[], 2, 0).unwrap();
         assert_eq!(ids(&first), ["a", "c"]);
-        let (rest, end) = db.list_sandboxes(None, None, 2, cursor.unwrap()).unwrap();
+        let (rest, end) = db
+            .list_sandboxes(None, None, &[], 2, cursor.unwrap())
+            .unwrap();
         assert_eq!(ids(&rest), ["d"]);
         assert_eq!(end, None);
         let (deleted, _) = db
-            .list_sandboxes(None, Some(state::DELETED), 10, 0)
+            .list_sandboxes(None, Some(state::DELETED), &[], 10, 0)
             .unwrap();
         assert_eq!(ids(&deleted), ["b"]);
         let mut other = sandbox("e", state::RUNNING);
         other.tenant = "acme".into();
         db.insert_sandbox(&other).unwrap().unwrap();
-        let (acme, _) = db.list_sandboxes(Some("acme"), None, 10, 0).unwrap();
+        let (acme, _) = db.list_sandboxes(Some("acme"), None, &[], 10, 0).unwrap();
         assert_eq!(ids(&acme), ["e"]);
-        let (default, _) = db.list_sandboxes(Some("default"), None, 10, 0).unwrap();
+        let (default, _) = db
+            .list_sandboxes(Some("default"), None, &[], 10, 0)
+            .unwrap();
         assert_eq!(ids(&default), ["a", "c", "d"]);
     }
 
@@ -5061,6 +5212,22 @@ pub(crate) mod tests {
             ("sbx_p", generation, state::RUNNING),
             ("sbx_q", generation - 1, state::RUNNING),
         ];
+        assert!(db.settle_claims("nod_a", &report, 50).unwrap().is_empty());
+        for (id, now) in [
+            ("sbx_p", state::RUNNING),
+            ("sbx_q", state::STARTING),
+            ("sbx_r", state::STARTING),
+        ] {
+            assert_eq!(db.get_sandbox(id).unwrap().unwrap().state, now);
+        }
+        assert!(
+            !db.finish_cold_start("sbx_p", Some("nod_a"), generation, "c", 51)
+                .unwrap()
+        );
+        assert!(db.is_up_on("sbx_p", "nod_a", generation).unwrap());
+        assert!(!db.is_up_on("sbx_p", "nod_b", generation).unwrap());
+        assert!(!db.is_up_on("sbx_p", "nod_a", generation - 1).unwrap());
+        assert!(!db.is_up_on("sbx_q", "nod_a", generation).unwrap());
         assert!(db.settle_claims("nod_a", &report, 100).unwrap().is_empty());
         let cooled = db.settle_claims("nod_a", &report, 101).unwrap();
         let ids: Vec<&str> = cooled.iter().map(|(id, _)| id.as_str()).collect();

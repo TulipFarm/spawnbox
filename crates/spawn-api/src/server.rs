@@ -40,6 +40,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 
+use crate::creates;
 use crate::db::{self, Db, state};
 use crate::egress::Network;
 use crate::events::{Filter, Origin};
@@ -54,7 +55,7 @@ use crate::metrics;
 use crate::model::{
     ApiError, BASE_TEMPLATE, Code, CreateSandbox, CreateVolume, Exec, ForkSandbox, GitClone,
     Resources, SandboxView, SecretInput, SecretView, SnapshotSandbox, TemplateSpec, Timings,
-    VolumeMount, check_user, rfc3339_ms,
+    VolumeMount, check_user, label_filters, rfc3339_ms,
 };
 use crate::otlp::Otlp;
 use crate::runtime::{Busy, Parts, Sandboxes, Settings, now_ms};
@@ -345,6 +346,7 @@ pub struct App {
     pub role: Role,
     pub sessions: crate::session::Sessions,
     pub gateway: crate::gateway::Gateway,
+    pub creates: creates::Creates,
     pub endpoint_propagation: Duration,
 }
 
@@ -797,6 +799,7 @@ async fn run(
             max_in_flight: args.forward_max_in_flight,
             max_response: Duration::from_secs(args.forward_max_response_s),
         }),
+        creates: creates::Creates::default(),
         endpoint_propagation: Duration::from_secs(args.endpoint_propagation_s),
     });
     let paused = app
@@ -814,6 +817,7 @@ async fn run(
         tokio::spawn(async move {
             let mut next_prune = Instant::now();
             let mut next_roots = Instant::now();
+            let mut next_keys = Instant::now();
             let mut next_meter = Instant::now() + METER_EVERY;
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -830,6 +834,12 @@ async fn run(
                 if Instant::now() >= next_roots {
                     next_roots = Instant::now() + Duration::from_secs(60);
                     app.templates.prune_roots();
+                }
+                if Instant::now() >= next_keys {
+                    next_keys = Instant::now() + Duration::from_secs(60);
+                    if let Err(error) = creates::prune(&app) {
+                        eprintln!("prune idempotency keys: {error}");
+                    }
                 }
                 if retention_ms > 0 && Instant::now() >= next_prune {
                     next_prune = Instant::now() + Duration::from_secs(60);
@@ -1647,26 +1657,47 @@ async fn create(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let created = async {
-        let req: CreateSandbox = parse(&body)?;
+        let mut req: CreateSandbox = parse(&body)?;
+        let key = creates::key_of(&headers)?;
         let ns = namespace(&app, &caller, req.tenant.as_deref())?;
         let tenant = app
             .db
             .get_tenant(ns.as_deref().unwrap_or(DEFAULT_TENANT))?
             .ok_or_else(tenant_not_found)?;
-        if matches!(app.role, Role::Primary(_)) {
-            return primary::create(&app, tenant, req, &headers, body, origin).await;
-        }
-        if req.persistent && matches!(app.role, Role::Worker(_)) {
-            return Err(ApiError::new(
-                Code::Conflict,
-                "persistent sandboxes are created through the primary",
-            ));
-        }
-        create_here(app, tenant, req, origin).await
+        let Some(key) = key else {
+            return create_anywhere(app, tenant, req, headers, body, origin).await;
+        };
+        req.create_key = Some(key.clone());
+        let owner = tenant.id.clone();
+        let create = create_anywhere(Arc::clone(&app), tenant, req, headers, body.clone(), origin);
+        creates::once(app, owner, key, body, create).await
     }
     .await;
-    metrics::inc_result("spawnbox_creates_total", &created);
+    let repeated = matches!(&created, Ok(resp) if resp.status() == StatusCode::OK);
+    if !repeated {
+        metrics::inc_result("spawnbox_creates_total", &created);
+    }
     created
+}
+
+async fn create_anywhere(
+    app: AppState,
+    tenant: Tenant,
+    req: CreateSandbox,
+    headers: HeaderMap,
+    body: Bytes,
+    origin: Origin,
+) -> Result<Response, ApiError> {
+    if matches!(app.role, Role::Primary(_)) {
+        return primary::create(&app, tenant, req, &headers, body, origin).await;
+    }
+    if req.persistent && matches!(app.role, Role::Worker(_)) {
+        return Err(ApiError::new(
+            Code::Conflict,
+            "persistent sandboxes are created through the primary",
+        ));
+    }
+    create_here(app, tenant, req, origin).await
 }
 
 pub async fn create_here(
@@ -1698,7 +1729,14 @@ async fn list(
     State(app): State<AppState>,
     Extension(caller): Extension<Caller>,
     Query(query): Query<ListQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Json<Value>, ApiError> {
+    let given: Vec<&str> = pairs
+        .iter()
+        .filter(|(name, _)| name == "label")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    let labels = label_filters(&given)?;
     let ns = namespace(&app, &caller, query.tenant.as_deref())?;
     if let Some(s) = &query.state
         && !state::ALL.contains(&s.as_str())
@@ -1724,9 +1762,9 @@ async fn list(
             .filter(|n: &i64| *n >= 0)
             .ok_or_else(|| ApiError::invalid("cursor is not valid"))?,
     };
-    let (page, next) = app
-        .sandboxes
-        .list(ns.as_deref(), query.state.as_deref(), limit, after)?;
+    let (page, next) =
+        app.sandboxes
+            .list(ns.as_deref(), query.state.as_deref(), &labels, limit, after)?;
     let sandboxes: Vec<SandboxView> = page.into_iter().map(|s| view(s, None)).collect();
     Ok(Json(json!({
         "sandboxes": sandboxes,

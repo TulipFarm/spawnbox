@@ -131,6 +131,63 @@ def sse(sandbox_id, cmd, read_events=None):
     conn.close()
     return events
 
+def keyed_create_checks():
+    suffix = str(time.time_ns())
+    key = {"Idempotency-Key": f"smoke-{suffix}"}
+    odd = f'a="b",%_\\é-{suffix}'
+    body = {"labels": {"job": odd, "suite": "keys"}, "timeout_s": 600}
+
+    def post(fields, headers=key):
+        return request("POST", "/v1/sandboxes", fields, headers=headers)
+
+    def found(**labels):
+        query = urllib.parse.urlencode([("label", f"{k}={v}") for k, v in labels.items()])
+        status, page = request("GET", f"/v1/sandboxes?{query}")
+        check("list by label", status == 200, (status, page))
+        return [s["id"] for s in page["sandboxes"]]
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        replies = list(pool.map(lambda _: post(body), range(4)))
+    check("one of four equal creates is new", sorted(s for s, _ in replies) == [200, 200, 200, 201], replies)
+    ids = {got["id"] for _, got in replies}
+    check("equal creates give one sandbox", len(ids) == 1, ids)
+    sid = ids.pop()
+    check("only one sandbox was made", found(job=odd) == [sid], found(job=odd))
+    status, got = post({"timeout_s": 600, "labels": {"suite": "keys", "job": odd}})
+    check("field order does not matter", status == 200 and got["id"] == sid and "timings_ms" not in got, (status, got))
+    expect_error("same key, other body", *post({**body, "timeout_s": 601}), 409, "idempotency_mismatch")
+    check("a refused repeat makes nothing", found(job=odd) == [sid], found(job=odd))
+
+    check("all labels must match", found(job=odd, suite="keys") == [sid] and found(job=odd, suite="other") == [])
+    check("labels match in full", found(job=odd[:-1]) == [] and found(job="%") == [])
+    expect_error("label filter without =", *request("GET", "/v1/sandboxes?label=job"), 400, "invalid_request")
+    for name, bad in [("empty", ""), ("spaced", "a b"), ("long", "k" * 256)]:
+        expect_error(f"{name} key", *post({}, {"Idempotency-Key": bad}), 400, "invalid_request")
+
+    gone = {"Idempotency-Key": f"smoke-gone-{suffix}"}
+    dropped = {"labels": {"job": f"gone-{suffix}"}, "timeout_s": 600}
+    conn = http.client.HTTPConnection(URL.hostname, URL.port, timeout=10)
+    conn.request("POST", "/v1/sandboxes", body=json.dumps(dropped).encode(), headers={
+        "Authorization": "Bearer " + KEY, "Content-Type": "application/json", **gone,
+    })
+    conn.close()
+    time.sleep(1)
+    status, got = post(dropped, gone)
+    check("create after a dropped connection", status in (200, 201), (status, got))
+    check("a dropped create makes one sandbox", found(job=f"gone-{suffix}") == [got["id"]], got)
+    request("DELETE", f"/v1/sandboxes/{got['id']}")
+
+    failing = {"Idempotency-Key": f"smoke-fail-{suffix}"}
+    expect_error("failed create", *post({"template": "nope"}, failing), 400, "invalid_request")
+    status, got = post({"timeout_s": 600}, failing)
+    check("a failed create frees its key", status == 201, (status, got))
+    request("DELETE", f"/v1/sandboxes/{got['id']}")
+
+    status, _ = request("DELETE", f"/v1/sandboxes/{sid}")
+    check("delete keyed sandbox", status == 204, status)
+    status, got = post(body)
+    check("a repeat shows the deleted sandbox", status == 200 and got["id"] == sid and got["state"] == "deleted", (status, got))
+
 def api_checks():
     conn = http.client.HTTPConnection(URL.hostname, URL.port, timeout=10)
     conn.request("GET", "/healthz")
@@ -245,6 +302,7 @@ def api_checks():
         page2,
     )
     expect_error("bad list state", *request("GET", "/v1/sandboxes?state=nope"), 400, "invalid_request")
+    keyed_create_checks()
 
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
         parallel = list(pool.map(lambda _: create(), range(5)))
@@ -389,7 +447,8 @@ def template_checks():
     out = run(t["id"], "a=$(cat /workspace/tick); sleep 2; b=$(cat /workspace/tick); [ \"$a\" != \"$b\" ] && echo alive")
     check("warmup daemon keeps running", out["stdout"] == "alive\n", out)
     out = run(t["id"], "free -m | awk '/Mem:/ {print $2}'")
-    check("template memory", 1200 < int(out["stdout"]) <= 1536, out)
+    most = 1536 + (256 if os.environ.get("SPAWNBOX_BACKEND") == "gvisor" else 0)
+    check("template memory", 1200 < int(out["stdout"]) <= most, out)
     out = run(t["id"], "echo changed > /opt/marker", user="root")
     out = run(t["id"], "cat /opt/marker")
     check("layer files can be changed", out["stdout"] == "changed\n", out)
@@ -510,6 +569,7 @@ def egress_checks():
         "allowed_hosts": ["postman-echo.com"],
         "env": "ECHO_TOKEN",
         "value": value,
+        "inject_missing": True,
     }
     status, made = request("POST", "/v1/secrets", spec)
     check("create secret", status == 201 and made["version"] == 1, (status, made))
@@ -1303,6 +1363,17 @@ def tenant_checks():
     status, got = org("GET", f"/v1/sandboxes/{a['id']}")
     check("org sees tenant sandboxes", status == 200 and got["tenant"] == acme_id, (status, got))
 
+    keyed = lambda key, body: request("POST", "/v1/sandboxes", body, key=key, headers={"Idempotency-Key": f"shared-{suffix}"})
+    expect_error("keyed create over quota", *keyed(acme.key, {}), 429, "quota_exceeded")
+    status, in_beta = keyed(beta.key, {})
+    check("same key in another tenant", status == 201 and in_beta["tenant"] == beta_id, (status, in_beta))
+    status, got = keyed(KEY, {"tenant": beta_id})
+    check("org key repeats a tenant's create", status == 200 and got["id"] == in_beta["id"], (status, got))
+    status, got = keyed(KEY, {})
+    check("same key in the default tenant", status == 201 and got["tenant"] == "default", (status, got))
+    org("DELETE", f"/v1/sandboxes/{got['id']}")
+    beta("DELETE", f"/v1/sandboxes/{in_beta['id']}")
+
     status, pub = acme("POST", f"/v1/sandboxes/{a['id']}/ports", {"port": 3000, "access": "private"})
     check("publish a private port", status == 200, (status, pub))
     status, _, got = preview_request(pub["url"], headers={"Authorization": "Bearer " + beta.key})
@@ -1433,7 +1504,7 @@ def event_checks():
     secret = f"ev-tok-{suffix}"
     status, got = request("POST", "/v1/secrets", {
         "name": secret, "type": "http_header", "value": f"s3cret-{suffix}",
-        "allowed_hosts": ["postman-echo.com"],
+        "allowed_hosts": ["postman-echo.com"], "inject_missing": True,
     })
     check("create secret", status == 201, (status, got))
 

@@ -19,6 +19,14 @@ export interface CreateSandboxRequest {
   [key: string]: unknown;
 }
 
+export interface CreateSandboxOptions {
+  idempotencyKey?: string;
+}
+
+export interface ListSandboxesOptions {
+  labels?: Record<string, string>;
+}
+
 export interface SandboxInfo {
   id: string;
   state: string;
@@ -341,8 +349,18 @@ export class SpawnboxClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
   }
 
-  async createSandbox(request: CreateSandboxRequest): Promise<Sandbox> {
-    const info = await this.requestJson<SandboxInfo>("POST", "/v1/sandboxes", request);
+  async createSandbox(
+    request: CreateSandboxRequest,
+    options: CreateSandboxOptions = {},
+  ): Promise<Sandbox> {
+    const info = await this.requestJson<SandboxInfo>(
+      "POST",
+      "/v1/sandboxes",
+      request,
+      options.idempotencyKey === undefined
+        ? undefined
+        : { "idempotency-key": options.idempotencyKey },
+    );
     return new Sandbox(this, info);
   }
 
@@ -354,10 +372,13 @@ export class SpawnboxClient {
     return this.parseJson<SandboxInfo>(res);
   }
 
-  async listSandboxes(): Promise<SandboxInfo[]> {
+  async listSandboxes(options: ListSandboxesOptions = {}): Promise<SandboxInfo[]> {
+    const query = new URLSearchParams(
+      Object.entries(options.labels ?? {}).map(([key, value]) => ["label", `${key}=${value}`]),
+    ).toString();
     const data = await this.requestJson<SandboxInfo[] | { sandboxes?: SandboxInfo[] }>(
       "GET",
-      "/v1/sandboxes",
+      query ? `/v1/sandboxes?${query}` : "/v1/sandboxes",
     );
     return Array.isArray(data) ? data : (data.sandboxes ?? []);
   }
@@ -730,13 +751,19 @@ export class SpawnboxClient {
     return true;
   }
 
-  private async requestJson<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async requestJson<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    extraHeaders?: Record<string, string>,
+  ): Promise<T> {
     const encoded = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
     const res = await this.rawRequest(
       method,
       path,
       encoded,
       body === undefined ? undefined : "application/json",
+      extraHeaders,
     );
     return this.parseJson<T>(res);
   }

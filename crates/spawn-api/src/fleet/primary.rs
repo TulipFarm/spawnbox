@@ -32,6 +32,7 @@ use super::{
     Heartbeat, HeartbeatReply, JoinReply, JoinRequest, KeyCopy, NODE_HEADER, ROUTE_HEADER, Routes,
     SUSPECT_AFTER_MS, SecretPush, SyncReply, TemplateCopy, UsageBatch, check_node_url, hex,
 };
+use crate::creates::{self, Found, Lookup};
 use crate::db::{
     self, Db, NodeRow, Retirement, VolumeRef, node_kind, node_state, retire_origin, retire_state,
     state,
@@ -1119,6 +1120,7 @@ async fn start_on(
         Ok(_) => match app
             .db
             .finish_cold_start(&id, Some(&node.id), generation, &claim, now_ms())
+            .and_then(|done| Ok(done || app.db.is_up_on(&id, &node.id, generation)?))
         {
             Ok(true) => {
                 eprintln!(
@@ -1589,6 +1591,12 @@ async fn place(
     let out = out
         .header(header::HOST, host_of(&node.url))
         .body(Body::from(body))?;
+    let key = creates::key_of(headers).ok().flatten();
+    let aim = |at: Option<&str>| match &key {
+        Some(key) => app.db.aim_create(&tenant.id, key, at),
+        None => Ok(()),
+    };
+    aim(Some(&node.id))?;
     if let Some(live) = p.live().get_mut(&node.id) {
         live.placing += 1;
     }
@@ -1599,26 +1607,34 @@ async fn place(
     }
     let resp = match sent {
         Ok(resp) => resp,
-        Err(Failure::Unreachable(e)) => return Ok(Placed::Full(e)),
-        Err(failure) => {
-            let e = failure.error();
-            return Ok(Placed::Done(
-                ApiError::new(Code::Internal, format!("node {}: {e:#}", node.id))
-                    .into_bad_gateway(),
-                true,
-            ));
+        Err(Failure::Unreachable(e)) => {
+            aim(None)?;
+            return Ok(Placed::Full(e));
         }
+        Err(failure) => return Ok(unsure(node, &failure.error())),
     };
     let status = resp.status();
+    if !status.is_success() {
+        aim(None)?;
+    }
     if status == StatusCode::SERVICE_UNAVAILABLE {
         return Ok(Placed::Full(anyhow::anyhow!("node {} is full", node.id)));
     }
     let (parts, body) = resp.into_parts();
-    let bytes = axum::body::to_bytes(body, MAX_CREATE_REPLY).await?;
-    if status.is_success() {
+    let bytes = match axum::body::to_bytes(body, MAX_CREATE_REPLY).await {
+        Ok(bytes) => bytes,
+        Err(error) => return Ok(unsure(node, &error.into())),
+    };
+    if status.is_success()
+        && let Ok(created) = serde_json::from_slice::<Created>(&bytes)
+    {
+        if let Some(key) = &key
+            && let Err(error) = app.db.bind_create(&tenant.id, key, &created.id)
+        {
+            return Ok(unsure(node, &error.into()));
+        }
         let live = p.live();
         let template = live.get(&node.id).and_then(|l| {
-            let created: Created = serde_json::from_slice(&bytes).ok()?;
             let key = app
                 .templates
                 .key(Some(&tenant.id), &created.template)
@@ -1636,7 +1652,9 @@ async fn place(
             && let Some(mut mirror) = created.mirror(&node.id, vcpus, memory_mib)
         {
             mirror.volumes = volumes.to_vec();
-            app.db.put_mirror(&node.id, &mirror, now_ms())?;
+            if let Err(error) = app.db.put_mirror(&node.id, &mirror, now_ms()) {
+                return Ok(unsure(node, &error.into()));
+            }
         }
     }
     drop(busy);
@@ -1644,6 +1662,60 @@ async fn place(
         Response::from_parts(parts, Body::from(bytes)),
         false,
     ))
+}
+
+pub async fn created_on(
+    app: &App,
+    p: &Primary,
+    node: &str,
+    tenant: &str,
+    key: &str,
+) -> Result<Option<db::Sandbox>, ApiError> {
+    let node = app
+        .db
+        .get_node(node)?
+        .filter(|n| n.state != node_state::DOWN && n.state != node_state::REMOVED);
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    let wanted = Lookup {
+        tenant: tenant.to_owned(),
+        key: key.to_owned(),
+    };
+    let tls = p.client(&node.id)?;
+    let asked = forward::call(tls, &node.url, "/fleet/v1/creates", None, &wanted).await;
+    let found: Found = match asked {
+        Ok(found) => found,
+        Err(Failure::Refused { status, .. })
+            if status == StatusCode::NOT_FOUND || status == StatusCode::UNAUTHORIZED =>
+        {
+            return Ok(None);
+        }
+        Err(failure) => {
+            return Err(ApiError::new(
+                Code::NodeUnreachable,
+                format!(
+                    "node {} may have the sandbox of this Idempotency-Key and does not answer: {:#}",
+                    node.id,
+                    failure.error()
+                ),
+            ));
+        }
+    };
+    let Some(mut sandbox) = found.sandbox else {
+        return Ok(None);
+    };
+    sandbox.node = Some(node.id.clone());
+    app.db.put_mirror(&node.id, &sandbox, now_ms())?;
+    app.db.bind_create(tenant, key, &sandbox.id)?;
+    Ok(Some(sandbox))
+}
+
+fn unsure(node: &NodeRow, error: &anyhow::Error) -> Placed {
+    Placed::Done(
+        ApiError::new(Code::Internal, format!("node {}: {error:#}", node.id)).into_bad_gateway(),
+        true,
+    )
 }
 
 fn host_of(url: &str) -> HeaderValue {

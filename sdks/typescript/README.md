@@ -66,9 +66,9 @@ The SDK does not read environment variables automatically; pass `SPAWNBOX_URL` a
 
 | Method | Returns | Description |
 | --- | --- | --- |
-| `createSandbox(request: CreateSandboxRequest)` | `Promise<Sandbox>` | Create a sandbox and wrap it in a `Sandbox` handle |
+| `createSandbox(request: CreateSandboxRequest, options?: { idempotencyKey?: string })` | `Promise<Sandbox>` | Create a sandbox and wrap it in a `Sandbox` handle. A repeat with the same `idempotencyKey` and request gives the same sandbox |
 | `getSandbox(sandboxId)` | `Promise<SandboxInfo \| null>` | Fetch sandbox metadata, or `null` if not found (`404`) |
-| `listSandboxes()` | `Promise<SandboxInfo[]>` | List all visible sandboxes |
+| `listSandboxes(options?: { labels?: Record<string, string> })` | `Promise<SandboxInfo[]>` | List visible sandboxes, or only those that have all of `labels` |
 | `deleteSandbox(sandboxId)` | `Promise<boolean>` | Delete a sandbox (`false` if `404`, `true` otherwise) |
 | `forkSandbox(sandboxId, options?)` | `Promise<ForkResponse>` | Fork a sandbox (`options?: { count?: number }`) |
 | `snapshotSandbox(sandboxId, name)` | `Promise<Record<string, unknown>>` | Save a sandbox snapshot as a named template |

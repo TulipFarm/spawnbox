@@ -130,7 +130,7 @@ These functions operate now:
 
 | Area | Function |
 | --- | --- |
-| Sandboxes | Create, list, get and delete sandboxes. Set a timeout, environment variables and labels. |
+| Sandboxes | Create, list, get and delete sandboxes. Set a timeout, environment variables and labels. Repeat a create safely with an `Idempotency-Key`. Find sandboxes by label. |
 | Commands | Run commands. Get the output as JSON or as a live stream. Send stdin. Pass `no_new_privs: true` to enforce `PR_SET_NO_NEW_PRIVS` and block setuid/`sudo` escalation. |
 | Files | Read, write, list and delete files and directories, plus single-round-trip `tar.zst` archive upload/download (`/v1/sandboxes/{id}/files:archive`). |
 | Terminals | Open an interactive shell through a WebSocket. |
@@ -394,6 +394,8 @@ These are the other commands:
 
 ```sh
 spawnbox ls                                   # list sandboxes
+spawnbox ls --label job=42                    # list sandboxes with a label
+spawnbox create --idempotency-key job-42      # safe to repeat
 spawnbox sh $S                                # open a terminal
 spawnbox cp ./src $S:/workspace/src           # copy files into a sandbox
 spawnbox cp $S:/workspace/out.txt .           # copy files from a sandbox
@@ -1148,6 +1150,18 @@ scripts/m1-smoke.sh    # the full API, with a restart, a crash and HTTPS
 > **CAUTION:** Do not run `scripts/m1-smoke.sh` while the installed
 > service runs. The two use the same firewall table. First, type
 > `sudo systemctl stop spawnbox`.
+
+`scripts/fleet_smoke.py` tests repeated creates on a fleet: lost replies,
+crashes of the primary and the worker, and an upgrade from an older worker.
+Run it on your computer. It connects with SSH to two test hosts in one
+private network, which must allow TCP ports 7443 and 7545 between them:
+
+```sh
+scripts/fleet_smoke.py --primary host1 --worker host2 \
+  --primary-address 10.0.0.1 --worker-address 10.0.0.2 \
+  --bin /home/ubuntu/spawnbox/target/release/spawn-api \
+  --artifacts /home/ubuntu/.cache/spawnbox/artifacts
+```
 
 To run the server without the installer:
 

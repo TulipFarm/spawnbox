@@ -235,6 +235,35 @@ seed and hostname. `Identity.Apply` fixes that, so clones never share
 random numbers or keys. On the test host a create takes about 60 to 75 ms
 from a build and about 8 ms from a warm VM.
 
+### Repeated creates
+
+A create with an `Idempotency-Key` header goes through `creates.rs`. The
+`create_keys` table has one row for each tenant and key: a digest of the
+request body, the sandbox, the target host, and the start and end times.
+Rows are deleted after 24 hours and with their tenant.
+
+1. Requests with the same key take turns, through a lock in memory. The
+   work runs in its own task, so it ends even if the caller disconnects.
+2. The digest is SHA-256 of the body with sorted fields and without
+   `tenant`. It is encrypted with `secrets.key`, because a plain digest of
+   a body with a short `env` value can be guessed.
+3. The insert of the sandbox writes its ID in the key row in the same
+   transaction. A crash thus leaves both or none.
+4. A create that fails deletes the row, unless its sandbox can still exist.
+
+On a fleet, the primary writes the target host in the row before it sends
+the create, and forwards the header. The worker does the same steps with
+its own table. If the reply is lost, the repeat asks that worker with
+`/fleet/v1/creates`, which waits for a create that still runs. The primary
+asks instead of sending the create again, because the lost sandbox can
+already count for the quota of the tenant. While the worker does not
+answer, the repeat gives `503 node_unreachable`. When it is `down` or
+removed, its ephemeral sandboxes are lost and the repeat creates a new one.
+
+When a worker's reply is broken or cannot be saved, the primary does not
+try another host, with or without a key, as that could make a second
+sandbox.
+
 ### Warm pools
 
 A warm VM is the restore part done ahead of time: jail, upper disk,
@@ -1080,8 +1109,9 @@ flowchart TB
   `build_failed` or `no_capacity` it starts the sandbox locally, and skips
   that worker for that spec hash for 5 minutes after `build_failed`. If
   the call broke, or the worker gave another error, the claim stays: the
-  next heartbeat after its deadline makes the row `running` if the
-  worker reports that generation, or `cold`.
+  next heartbeat that reports that generation as up makes the row
+  `running`. Without such a report, the first heartbeat after the deadline
+  makes it `cold`.
 - **Paused on a worker.** A worker cannot cold-start. When a paused
   persistent sandbox there becomes `cold` (for example `guest_too_old`),
   the worker sends a heartbeat at once and answers `503 sandbox_cold`.

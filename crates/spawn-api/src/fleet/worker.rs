@@ -25,6 +25,7 @@ use super::{
     HeartbeatReply, JoinReply, JoinRequest, NODE_HEADER, REPORT_ENDED_MS, ROUTE_HEADER, SELF_NODE,
     SecretPush, SyncReply, UsageBatch, local_capacity, unhex,
 };
+use crate::creates;
 use crate::db;
 use crate::events::Filter;
 use crate::ids;
@@ -407,6 +408,7 @@ pub fn router(app: AppState) -> Router {
     Router::new()
         .route("/fleet/v1/sync", post(sync_now))
         .route("/fleet/v1/secrets", post(take_secrets))
+        .route("/fleet/v1/creates", post(created_here))
         .route("/fleet/v1/cold-start", post(cold_start_here))
         .route("/fleet/v1/migrate/export", post(migrate::export_here))
         .route("/fleet/v1/migrate/import", post(migrate::import_here))
@@ -469,6 +471,14 @@ async fn sync_now(State(app): State<AppState>) -> Response {
         Ok(config_version) => Json(SyncReply { config_version }).into_response(),
         Err(error) => error.into_response(),
     }
+}
+
+async fn created_here(
+    State(app): State<AppState>,
+    body: Bytes,
+) -> Result<Json<creates::Found>, ApiError> {
+    worker_of(&app)?;
+    creates::lookup(&app, &parse(&body)?).await.map(Json)
 }
 
 async fn cold_start_here(

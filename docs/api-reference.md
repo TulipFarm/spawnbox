@@ -32,6 +32,7 @@ this format: `{"error": {"code", "message", "request_id", "retryable"}}`.
 | `upstream_unreachable` | 502 | No | Forward listener only: nothing answers on the port in the sandbox. |
 | `draining` | 503 | Yes | Forward and preview requests: the sandbox is [drained](#drain-a-sandbox). |
 | `generation_conflict` | 409 | No | An endpoint switch named a generation that the endpoint is not at. The message has the current generation and target. |
+| `idempotency_mismatch` | 409 | No | The `Idempotency-Key` was used with a different request body. |
 | `internal` | 500 | Yes | An unexpected error. The server log has the cause with the `request_id`. |
 
 `retryable` in the response has the same value. Repeat a retryable call
@@ -81,6 +82,21 @@ deleted. The files of `outdated` and `removed` builds are deleted.
   fleet, the primary runs it, or a worker with
   `--persistent-placement any`. Refer to
   [Keep a sandbox until you delete it](#keep-a-sandbox-until-you-delete-it).
+- Send an `Idempotency-Key` header to repeat a create safely, for example
+  after a timeout. It is 1 to 255 visible ASCII characters. A key belongs
+  to a tenant and lasts 24 hours.
+  - The first request gives `201`. A repeat with the same body gives `200`
+    with the same sandbox in its current state, also when it was deleted
+    since. A server restart deletes a sandbox that is not persistent, so
+    check `state` after a lost reply. The repeat has no `timings_ms` and no `started_from`. The order
+    of the JSON fields, the spaces and `tenant` do not matter.
+  - A repeat that comes while the first request runs waits for it.
+  - The same key with a different body gives `409 idempotency_mismatch`.
+  - When a create fails, a repeat tries again.
+  - On a fleet, a repeat gives `503 node_unreachable` while the only host
+    that can have the sandbox does not answer. After that host is `down`
+    or removed, a repeat creates a new sandbox. Update all hosts to 0.3.0
+    before you use keys: older workers ignore them.
 - The create response has `timings_ms` and `started_from`. The value of
   `started_from` is `warm_pool` or `build`.
 - For a token or password that the sandbox sends in an HTTP header, use a
@@ -101,6 +117,8 @@ deleted. The files of `outdated` and `removed` builds are deleted.
   sandbox uses only the memory it needs now. Templates built before this
   are rebuilt once.
 - `GET /v1/sandboxes` lists sandboxes. Org keys can add `?tenant=`.
+  `?label=key=value` gives only sandboxes with exactly this label. Repeat
+  it to ask for more labels; a sandbox must have all of them.
 - `GET /v1/sandboxes/{id}` gets one sandbox. It has `persistent`,
   `generation` (1, plus 1 for each cold start), `cold_starts` and
   `last_cold_start_at`. It never shows env values. A persistent sandbox

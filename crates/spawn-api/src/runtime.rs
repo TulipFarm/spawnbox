@@ -972,10 +972,16 @@ impl Sandboxes {
                 .and_then(|spec| {
                     self.start_record(&sandbox, &ready.id, spec, &own_env, &service_ports)
                 })
-                .and_then(|start| self.insert_persistent(&tenant, &mut sandbox, &start))
+                .and_then(|start| {
+                    let key = req.create_key.as_deref();
+                    self.insert_persistent(&tenant, &mut sandbox, &start, key)
+                })
                 .inspect(|()| self.templates.hold(&ready))
         } else {
-            match self.db.insert_sandbox_resolving(&mut sandbox) {
+            match self
+                .db
+                .insert_sandbox_resolving(&mut sandbox, req.create_key.as_deref())
+            {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(name)) => Err(refused(&tenant, db::Refused::Volume(name))),
                 Err(error) => Err(error.into()),
@@ -1282,10 +1288,11 @@ impl Sandboxes {
         tenant: &Tenant,
         sandbox: &mut db::Sandbox,
         start: &db::StartRecord,
+        create_key: Option<&str>,
     ) -> Result<(), ApiError> {
         let limit = tenant.quotas.persistent_sandboxes;
         self.db
-            .insert_persistent_resolving(sandbox, start, limit)?
+            .insert_persistent_resolving(sandbox, start, limit, create_key)?
             .map_err(|r| refused(tenant, r))
     }
 
@@ -1335,7 +1342,7 @@ impl Sandboxes {
             first_start: true,
         };
         let mut start = self.start_record(&sandbox, build, spec, &own_env, &service_ports)?;
-        self.insert_persistent(tenant, &mut sandbox, &start)?;
+        self.insert_persistent(tenant, &mut sandbox, &start, req.create_key.as_deref())?;
         start.volumes = sandbox.volumes.clone();
         Ok((sandbox, start))
     }
@@ -1454,10 +1461,13 @@ impl Sandboxes {
         &self,
         tenant: Option<&str>,
         state: Option<&str>,
+        labels: &[(String, String)],
         limit: u32,
         after: i64,
     ) -> Result<(Vec<db::Sandbox>, Option<i64>), ApiError> {
-        Ok(self.db.list_sandboxes(tenant, state, limit, after)?)
+        Ok(self
+            .db
+            .list_sandboxes(tenant, state, labels, limit, after)?)
     }
 
     fn record_lock(&self, id: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
