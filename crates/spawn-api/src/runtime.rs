@@ -75,6 +75,7 @@ fn refused(tenant: &Tenant, refused: db::Refused) -> ApiError {
             Code::Conflict,
             format!("volume {name:?} is in use by another sandbox"),
         ),
+        db::Refused::Busy(name, busy) => crate::volumes::busy(&name, busy),
         db::Refused::Persistent(in_use) => tenant
             .quotas
             .admit_persistent(in_use)
@@ -989,7 +990,7 @@ impl Sandboxes {
                 .insert_sandbox_resolving(&mut sandbox, req.create_key.as_deref())
             {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(name)) => Err(refused(&tenant, db::Refused::Volume(name))),
+                Ok(Err(why)) => Err(refused(&tenant, why)),
                 Err(error) => Err(error.into()),
             }
         };
@@ -1812,6 +1813,9 @@ impl Sandboxes {
         };
         let claim = ids::base32(&ids::random::<10>().map_err(ApiError::internal)?);
         let claim_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
+        if let Some(db::Refused::Busy(name, busy)) = self.db.volume_busy(&start.volumes)? {
+            return Err(crate::volumes::busy(&name, busy));
+        }
         let Some(generation) =
             self.db
                 .claim_cold(id, None, &claim, now_ms().saturating_add(claim_ms))?

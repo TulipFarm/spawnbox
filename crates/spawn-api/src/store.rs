@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use futures_util::stream::BoxStream;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
@@ -19,7 +21,7 @@ use tokio::io::AsyncReadExt;
 use crate::runtime::now_ms;
 
 const MANIFEST_VERSION: u32 = 2;
-const MAGIC: &[u8; 8] = b"SBXBLOB1";
+pub(crate) const MAGIC: &[u8; 8] = b"SBXBLOB1";
 const PAGES_MAGIC: &[u8; 8] = b"SBXPAGE1";
 pub const PART_BYTES_MEM: u64 = 2 * 1024 * 1024;
 const PAGES_HEADER: usize = 24;
@@ -29,6 +31,8 @@ const IO_BYTES: usize = 1024 * 1024;
 const PART_BYTES: usize = 16 * 1024 * 1024;
 const RANGE_BYTES: u64 = 8 * 1024 * 1024;
 const PARALLEL: usize = 8;
+const BACKUP_PARTS: u64 = 9000;
+const BACKUP_READS: usize = 4;
 const BLOCK: usize = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,6 +104,32 @@ pub enum Claim {
     Mine,
     Held,
     Unsupported,
+}
+
+pub struct BackupWriter {
+    writer: WriteMultipart,
+    parallel: usize,
+    written: u64,
+}
+
+impl BackupWriter {
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer.wait_for_capacity(self.parallel).await?;
+        self.writer.write(bytes);
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    pub async fn finish(self) -> Result<u64> {
+        self.writer.finish().await?;
+        Ok(self.written)
+    }
+
+    pub async fn abort(self) {
+        if let Err(error) = self.writer.abort().await {
+            eprintln!("abort a backup upload: {error}");
+        }
+    }
 }
 
 impl BuildStore {
@@ -304,6 +334,44 @@ impl BuildStore {
                 let _ = writer.abort().await;
                 Err(error)
             }
+        }
+    }
+
+    fn backup_path(&self, id: &str) -> Path {
+        self.prefix.clone().join("backups").join(id)
+    }
+
+    pub async fn write_backup(&self, id: &str, volume_bytes: u64) -> Result<BackupWriter> {
+        let part = usize::try_from(volume_bytes / BACKUP_PARTS)?.max(PART_BYTES);
+        let upload = self.store.put_multipart(&self.backup_path(id)).await?;
+        Ok(BackupWriter {
+            writer: WriteMultipart::new_with_chunk_size(upload, part),
+            parallel: (PARALLEL * PART_BYTES / part).max(2),
+            written: 0,
+        })
+    }
+
+    pub async fn read_backup(&self, id: &str) -> Result<BoxStream<'static, Result<Bytes>>> {
+        let path = self.backup_path(id);
+        let size = self.store.head(&path).await?.size;
+        let store = Arc::clone(&self.store);
+        let ranges = (0..size.div_ceil(RANGE_BYTES)).map(move |i| {
+            let start = i * RANGE_BYTES;
+            start..(start + RANGE_BYTES).min(size)
+        });
+        Ok(stream::iter(ranges)
+            .map(move |range| {
+                let (store, path) = (Arc::clone(&store), path.clone());
+                async move { Ok(store.get_range(&path, range).await?) }
+            })
+            .buffered(BACKUP_READS)
+            .boxed())
+    }
+
+    pub async fn delete_backup(&self, id: &str) -> Result<()> {
+        match self.store.delete(&self.backup_path(id)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
         }
     }
 

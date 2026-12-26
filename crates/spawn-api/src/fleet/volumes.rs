@@ -14,7 +14,7 @@ use crate::db::{self, NodeRow, VolumeRef};
 use crate::model::{ApiError, Code};
 use crate::server::{App, AppState, parse};
 
-const FILE: &str = "volume.ext4";
+pub(super) const FILE: &str = "volume.ext4";
 
 #[derive(Serialize, Deserialize)]
 pub struct VolumePush {
@@ -29,7 +29,7 @@ struct Drop {
     deleted: bool,
 }
 
-fn export(app: &App, id: &str) -> Result<Body, ApiError> {
+pub(super) fn export(app: &App, id: &str) -> Result<Body, ApiError> {
     let volume = app
         .db
         .get_volume_by_id(id)?
@@ -48,7 +48,7 @@ fn export(app: &App, id: &str) -> Result<Body, ApiError> {
     ))
 }
 
-async fn import(app: &App, body: Body) -> Result<db::Volume, ApiError> {
+pub(super) async fn import(app: &App, body: Body) -> Result<db::Volume, ApiError> {
     let staged = app.sandboxes.staging_dir().map_err(ApiError::internal)?;
     std::fs::create_dir_all(&staged).map_err(|e| ApiError::internal(format!("staging: {e}")))?;
     let input = migrate::reader(body);
@@ -197,6 +197,9 @@ pub async fn copy(
     if from.as_ref().map(|n| &n.id) == to.map(|n| &n.id) {
         return Ok(());
     }
+    if let Some(busy) = app.db.volume_work(&volume.id)? {
+        return Err(crate::volumes::busy(&volume.name, busy));
+    }
     let users = app.db.volume_holders(&volume.id)?;
     if !users.is_empty() {
         let ids: Vec<_> = users.iter().map(|u| u.sandbox.as_str()).collect();
@@ -272,7 +275,11 @@ pub async fn copy(
     Ok(())
 }
 
-fn targets(app: &App, p: &Primary, node: &str) -> Vec<(Option<NodeRow>, super::Capacity)> {
+pub(super) fn targets(
+    app: &App,
+    p: &Primary,
+    node: &str,
+) -> Vec<(Option<NodeRow>, super::Capacity)> {
     let ready: std::collections::HashMap<String, NodeRow> = app
         .db
         .list_nodes()
@@ -459,6 +466,9 @@ mod drain_tests {
             node: node.map(str::to_owned),
             backend: Some(backend.into()),
             created_at: 0,
+            state: db::VolumeState::Ready,
+            backup: None,
+            error: None,
         }
     }
 

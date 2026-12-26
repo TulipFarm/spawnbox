@@ -462,6 +462,13 @@ pub struct CreateVolume {
     pub name: String,
     pub size_gib: Option<u32>,
     pub tenant: Option<String>,
+    pub from_backup: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreVolume {
+    pub backup: String,
 }
 
 impl CreateVolume {
