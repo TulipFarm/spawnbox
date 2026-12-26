@@ -70,6 +70,16 @@ const METRICS: &[(&str, &str, &str)] = &[
         "Restarts of services in sandboxes, by reason: exit, unhealthy or request.",
     ),
     (
+        "spawnbox_volume_backups_total",
+        "counter",
+        "Volume backups this host ended, by result: ok or failed.",
+    ),
+    (
+        "spawnbox_volume_restores_total",
+        "counter",
+        "Restores of volume backups this host ended, by result: ok or failed.",
+    ),
+    (
         "spawnbox_warm_pool_hits_total",
         "counter",
         "Creates that took a warm VM, by build.",

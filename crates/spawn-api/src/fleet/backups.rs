@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use axum::body::{Body, Bytes};
 use futures_util::stream::BoxStream;
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, RwLockWriteGuard, Semaphore, mpsc};
@@ -24,8 +25,9 @@ use crate::ids;
 use crate::model::{ApiError, Code, CreateVolume};
 use crate::runtime::now_ms;
 use crate::secretbox::SecretBox;
+use crate::secrets::Secrets;
 use crate::server::{App, AppState};
-use crate::store::{BuildStore, Hashed, MAGIC as BLOB_MAGIC};
+use crate::store::{BackupWriter, BuildStore, Hashed, MAGIC as BLOB_MAGIC};
 use crate::tenancy::Tenant;
 
 const MAGIC: &[u8; 8] = b"SBXVOLB1";
@@ -34,6 +36,7 @@ const SEAL_BYTES: usize = 28;
 const MAX_KEY: usize = 256;
 const AT_ONCE: usize = 4;
 const WATCH_EVERY: Duration = Duration::from_secs(5);
+const RELAY_ENDS: Duration = Duration::from_secs(30);
 const RECORD_TRIES: u32 = 30;
 
 pub struct Backups {
@@ -95,11 +98,11 @@ fn api_fault(why: &'static str) -> impl Fn(ApiError) -> Fault {
     }
 }
 
+const ADVICE: &str = "delete those sandboxes first";
 const NO_STORE: &str = "the object store did not accept the backup";
 const NO_SOURCE: &str = "the volume could not be read from its host";
 const BAD_COPY: &str = "the copy did not match the volume";
-const BAD_BACKUP: &str =
-    "the backup is missing or damaged, or was made with another secrets key; the volume was not changed";
+const BAD_BACKUP: &str = "the backup is missing or damaged, or was made with another secrets key; the volume was not changed";
 const NO_PLACE: &str = "the restored volume could not be written to its host";
 const HOST_LEFT: &str = "the host left the fleet during the restore";
 const BROKE: &str = "the server failed; see its log";
@@ -118,7 +121,11 @@ fn ready_node(app: &App, id: &str) -> Result<Option<NodeRow>, ApiError> {
         .filter(|n| n.state == node_state::READY))
 }
 
-async fn while_ready<T>(app: &App, node: Option<&NodeRow>, work: impl Future<Output = T>) -> Result<T> {
+async fn while_ready<T>(
+    app: &App,
+    node: Option<&NodeRow>,
+    work: impl Future<Output = T>,
+) -> Result<T> {
     let Some(node) = node else {
         return Ok(work.await);
     };
@@ -153,16 +160,12 @@ pub async fn create(
     tenant: &str,
     name: &str,
 ) -> Result<VolumeBackup, ApiError> {
-    let volume = app.volumes.get(tenant, name)?;
+    app.volumes.get(tenant, name)?;
     let store = app.backups.store()?;
     let permit = app.backups.slot()?;
     let lock = volume_lock(app).await;
-    let volume = app.volumes.get(tenant, &volume.name)?;
-    if volume.state != db::VolumeState::Ready {
-        let why = match volume.state {
-            db::VolumeState::Restoring => db::Busy::Restoring,
-            _ => db::Busy::NotRestored,
-        };
+    let volume = app.volumes.get(tenant, name)?;
+    if let Some(why) = app.db.volume_work(&volume.id)? {
         return Err(crate::volumes::busy(name, why));
     }
     let Some(backend) = volume.backend.clone() else {
@@ -173,9 +176,9 @@ pub async fn create(
     };
     let from = match &volume.node {
         None => None,
-        Some(node) => Some(
-            ready_node(app, node)?.ok_or_else(|| crate::volumes::volume_unavailable(name))?,
-        ),
+        Some(node) => {
+            Some(ready_node(app, node)?.ok_or_else(|| crate::volumes::volume_unavailable(name))?)
+        }
     };
     let backup = VolumeBackup {
         id: ids::new_id("vbk").map_err(ApiError::internal)?,
@@ -192,7 +195,7 @@ pub async fn create(
     };
     app.db
         .begin_volume_backup(&backup)?
-        .map_err(|why| crate::volumes::blocked(name, why, "pause does not help; delete or stop the sandbox that writes to it"))?;
+        .map_err(|why| crate::volumes::blocked(name, why, ADVICE))?;
     drop(lock);
     let stop = Arc::new(AtomicBool::new(false));
     app.backups
@@ -266,7 +269,7 @@ fn result_label(result: &str) -> crate::metrics::Labels {
     vec![("result", result.to_owned())]
 }
 
-pub fn attrs(backup: &VolumeBackup) -> Value {
+fn attrs(backup: &VolumeBackup) -> Value {
     json!({
         "name": backup.name,
         "id": backup.volume,
@@ -299,25 +302,19 @@ async fn copy_out(
                 .into_body()
         }
     };
-    let mut input = body.into_data_stream();
-    let next = async || {
+    let input = stream::try_unfold(body.into_data_stream(), |mut input| async move {
         if stop.load(Ordering::SeqCst) {
             bail!("the backup was deleted");
         }
-        match while_ready(app, from, input.next()).await? {
-            Some(chunk) => Ok(Some(chunk?)),
-            None => Ok(None),
-        }
-    };
+        let chunk = while_ready(app, from, input.next()).await?.transpose()?;
+        Ok(chunk.map(|chunk| (chunk, input)))
+    });
     let mut out = store
         .write_backup(&backup.id, bytes)
         .await
         .map_err(fault(NO_STORE))?;
-    match seal_all(app.secrets.sbox(), backup, next, &mut out).await {
-        Ok(()) => out
-            .finish()
-            .await
-            .map_err(fault(NO_STORE)),
+    match seal_all(app.secrets.sbox(), backup, pin!(input), &mut out).await {
+        Ok(()) => out.finish().await.map_err(fault(NO_STORE)),
         Err(error) => {
             out.abort().await;
             Err(error)
@@ -325,25 +322,15 @@ async fn copy_out(
     }
 }
 
-trait Sink {
-    async fn put(&mut self, bytes: &[u8]) -> Result<()>;
-}
-
-impl Sink for crate::store::BackupWriter {
-    async fn put(&mut self, bytes: &[u8]) -> Result<()> {
-        self.write(bytes).await
-    }
-}
-
 async fn seal_all(
     main: &SecretBox,
     backup: &VolumeBackup,
-    mut next: impl AsyncFnMut() -> Result<Option<Bytes>>,
-    out: &mut impl Sink,
+    mut input: impl Stream<Item = Result<Bytes>> + Unpin,
+    out: &mut BackupWriter,
 ) -> Result<(), Fault> {
     let (mut sealer, head) =
-        Sealer::start(main, &backup.tenant, &backup.id).map_err(|e| fault(BROKE)(e.into()))?;
-    out.put(&head).await.map_err(fault(NO_STORE))?;
+        Sealer::start(main, &backup.tenant, &backup.id).map_err(fault(BROKE))?;
+    out.write(&head).await.map_err(fault(NO_STORE))?;
     let (tx, rx) = mpsc::channel(8);
     let (id, bytes) = (backup.volume.clone(), u64::from(backup.size_gib) << 30);
     let check = tokio::task::spawn_blocking(move || {
@@ -355,10 +342,8 @@ async fn seal_all(
         })
     });
     let mut buf = Vec::with_capacity(2 * CHUNK);
-    loop {
-        let Some(chunk) = next().await.map_err(fault(NO_SOURCE))? else {
-            break;
-        };
+    while let Some(chunk) = input.next().await {
+        let chunk = chunk.map_err(fault(NO_SOURCE))?;
         buf.extend_from_slice(&chunk);
         if tx.send(Ok(chunk)).await.is_err() {
             break;
@@ -367,8 +352,8 @@ async fn seal_all(
         while buf.len() - done > CHUNK {
             let frame = sealer
                 .frame(&buf[done..done + CHUNK], false)
-                .map_err(|e| fault(BROKE)(e.into()))?;
-            out.put(&frame).await.map_err(fault(NO_STORE))?;
+                .map_err(fault(BROKE))?;
+            out.write(&frame).await.map_err(fault(NO_STORE))?;
             done += CHUNK;
         }
         buf.drain(..done);
@@ -378,10 +363,8 @@ async fn seal_all(
         .await
         .map_err(|e| fault(BROKE)(e.into()))?
         .map_err(fault(BAD_COPY))?;
-    let frame = sealer
-        .frame(&buf, true)
-        .map_err(|e| fault(BROKE)(e.into()))?;
-    out.put(&frame).await.map_err(fault(NO_STORE))
+    let frame = sealer.frame(&buf, true).map_err(fault(BROKE))?;
+    out.write(&frame).await.map_err(fault(NO_STORE))
 }
 
 fn key_label(tenant: &str, id: &str) -> String {
@@ -605,19 +588,16 @@ fn rewrite(
 }
 
 fn open_package(
-    app: &AppState,
+    secrets: &Arc<Secrets>,
     backup: &VolumeBackup,
     into: db::Volume,
     input: BoxStream<'static, Result<Bytes>>,
 ) -> (Body, JoinHandle<Result<()>>) {
     let (tx, rx) = mpsc::channel(8);
-    let (opener, row) = (Arc::clone(app), backup.clone());
+    let (secrets, row) = (Arc::clone(secrets), backup.clone());
     tokio::spawn(async move {
-        let main = opener.secrets.sbox();
-        if let Err(error) = open_all(main, &row.tenant, &row.id, input, &tx).await {
-            let _ = tx
-                .send(Err(io::Error::other(format!("{error:#}"))))
-                .await;
+        if let Err(error) = open_all(secrets.sbox(), &row.tenant, &row.id, input, &tx).await {
+            let _ = tx.send(Err(io::Error::other(format!("{error:#}")))).await;
         }
     });
     let (out_tx, out_rx) = mpsc::channel(8);
@@ -665,12 +645,23 @@ fn usable(app: &App, tenant: &str, id: &str) -> Result<VolumeBackup, ApiError> {
     }
 }
 
-pub fn get(app: &App, tenant: &str, id: &str) -> Result<VolumeBackup, ApiError> {
-    let missing = || ApiError::new(Code::NotFound, format!("backup {id:?} not found"));
-    if !ids::is_valid_id("vbk", id) {
-        return Err(missing());
-    }
-    app.db.volume_backup(tenant, id)?.ok_or_else(missing)
+pub fn of_volume(app: &App, tenant: &str, name: &str, id: &str) -> Result<VolumeBackup, ApiError> {
+    get(app, tenant, id).and_then(|backup| {
+        if backup.name == name {
+            return Ok(backup);
+        }
+        Err(not_found(id))
+    })
+}
+
+fn not_found(id: &str) -> ApiError {
+    ApiError::new(Code::NotFound, format!("backup {id:?} not found"))
+}
+
+fn get(app: &App, tenant: &str, id: &str) -> Result<VolumeBackup, ApiError> {
+    app.db
+        .volume_backup(tenant, id)?
+        .ok_or_else(|| not_found(id))
 }
 
 fn target(
@@ -758,7 +749,7 @@ pub async fn restore(
     let permit = app.backups.slot()?;
     app.db
         .begin_volume_restore(&volume.id, &backup.id)?
-        .map_err(|why| crate::volumes::blocked(name, why, "delete or stop those sandboxes first"))?;
+        .map_err(|why| crate::volumes::blocked(name, why, ADVICE))?;
     drop(lock);
     let shown = app.volumes.get(tenant, name)?;
     start_restore(app, origin, store, backup, volume, to, permit);
@@ -779,11 +770,9 @@ fn start_restore(
         let _permit = permit;
         let restored = {
             let (app, backup, volume) = (Arc::clone(&app), backup.clone(), volume.clone());
-            tokio::spawn(
-                async move { copy_in(&app, &store, &backup, &volume, to.as_ref()).await },
-            )
-            .await
-            .unwrap_or_else(|e| Err(fault(BROKE)(e.into())))
+            tokio::spawn(async move { copy_in(&app, &store, &backup, &volume, to.as_ref()).await })
+                .await
+                .unwrap_or_else(|e| Err(fault(BROKE)(e.into())))
         };
         let mut attrs = json!({
             "name": volume.name,
@@ -826,9 +815,12 @@ async fn copy_in(
         backend: Some(backup.backend.clone()),
         ..volume.clone()
     };
-    let (body, relayed) = open_package(app, backup, into, input);
+    let (body, relayed) = open_package(&app.secrets, backup, into, input);
     let placed = match to {
-        None => import(app, body).await.map(|_| ()).map_err(api_fault(NO_PLACE)),
+        None => import(app, body)
+            .await
+            .map(|_| ())
+            .map_err(api_fault(NO_PLACE)),
         Some(node) => {
             let p = primary(app).map_err(api_fault(NO_PLACE))?;
             let sent = async {
@@ -841,10 +833,10 @@ async fn copy_in(
             }
         }
     };
-    match relayed.await {
-        Err(error) => return Err(fault(BROKE)(error.into())),
-        Ok(Err(error)) if !reader_left(&error) => return Err(fault(BAD_BACKUP)(error)),
-        Ok(_) => {}
+    match tokio::time::timeout(RELAY_ENDS, relayed).await {
+        Ok(Err(error)) => return Err(fault(BROKE)(error.into())),
+        Ok(Ok(Err(error))) if !reader_left(&error) => return Err(fault(BAD_BACKUP)(error)),
+        Ok(Ok(_)) | Err(_) => {}
     }
     placed?;
     let was_home = volume.backend.is_some() && volume.node.as_ref() == to.map(|n| &n.id);
@@ -853,7 +845,9 @@ async fn copy_in(
         let row = ready_node(app, &node.id).map_err(api_fault(BROKE))?;
         if row.is_none_or(|row| row.draining && !was_home) {
             drop(lock);
-            drop_copy(app, to, &volume.id).await;
+            if !was_home {
+                drop_copy(app, to, &volume.id).await;
+            }
             return Err(fault(HOST_LEFT)(anyhow::anyhow!(
                 "node {} is not ready",
                 node.id
@@ -899,9 +893,15 @@ async fn drop_copy(app: &App, at: Option<&NodeRow>, id: &str) {
     }
 }
 
-pub async fn delete(app: &App, tenant: &str, id: &str) -> Result<VolumeBackup, ApiError> {
+pub async fn delete(
+    app: &App,
+    origin: &Origin,
+    tenant: &str,
+    name: &str,
+    id: &str,
+) -> Result<(), ApiError> {
     let _gate = app.backups.gate.lock().await;
-    let backup = get(app, tenant, id)?;
+    let backup = of_volume(app, tenant, name, id)?;
     let store = app.backups.store()?;
     let restoring = app.db.restores_from(id)?;
     if !restoring.is_empty() {
@@ -921,5 +921,292 @@ pub async fn delete(app: &App, tenant: &str, id: &str) -> Result<VolumeBackup, A
         ApiError::internal("the object store did not delete the backup; try again")
     })?;
     app.db.delete_volume_backup(id)?;
-    Ok(backup)
+    app.sandboxes.hub.record(
+        "volume.backup_deleted",
+        origin,
+        Some(tenant),
+        None,
+        attrs(&backup),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
+
+    use spawn_egress::SecretStore;
+
+    use super::super::migrate::{read_package, reader, write_package};
+    use super::*;
+    use crate::db::{Db, VolumeState};
+
+    const DISK: u64 = 1 << 30;
+
+    struct Bench {
+        dir: PathBuf,
+        store: BuildStore,
+        secrets: Arc<Secrets>,
+        disk: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn secrets(key: u8) -> Arc<Secrets> {
+        let sbox = SecretBox::new(&[key; 32]).unwrap();
+        Arc::new(Secrets::load(Db::memory().unwrap(), sbox, SecretStore::default()).unwrap())
+    }
+
+    fn volume(id: &str) -> db::Volume {
+        db::Volume {
+            id: id.into(),
+            tenant: "acme".into(),
+            name: "data".into(),
+            size_gib: 1,
+            node: None,
+            backend: Some("gvisor".into()),
+            created_at: 1,
+            state: VolumeState::Ready,
+            backup: None,
+            error: None,
+        }
+    }
+
+    fn backup() -> VolumeBackup {
+        VolumeBackup {
+            id: "vbk_1".into(),
+            tenant: "acme".into(),
+            volume: "vol_1".into(),
+            name: "data".into(),
+            size_gib: 1,
+            backend: "gvisor".into(),
+            state: backup_state::READY.into(),
+            stored_bytes: 0,
+            error: None,
+            created_at: 1,
+            finished_at: Some(2),
+        }
+    }
+
+    impl Bench {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("spawnbox-backup-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("store")).unwrap();
+            let noise = |blocks: usize| -> Vec<u8> {
+                (0..blocks * 4)
+                    .flat_map(|_| ids::random::<1024>().unwrap())
+                    .collect()
+            };
+            Self {
+                store: BuildStore::open(&format!("file://{}", dir.join("store").display()))
+                    .unwrap(),
+                dir,
+                secrets: secrets(7),
+                disk: vec![
+                    (0, noise(700)),
+                    (512 << 20, noise(300)),
+                    (DISK - 4096, noise(1)),
+                ],
+            }
+        }
+
+        fn package(&self, volume: &db::Volume, size: u64) -> Vec<u8> {
+            let file = self.dir.join("source.ext4");
+            let disk = File::create(&file).unwrap();
+            disk.set_len(size).unwrap();
+            for (at, bytes) in self.disk.iter().filter(|(at, _)| *at < size) {
+                disk.write_all_at(bytes, *at).unwrap();
+            }
+            let mut out = Vec::new();
+            write_package(&mut out, volume, &[(FILE, file)]).unwrap();
+            out
+        }
+
+        async fn seal(&self, chunks: Vec<Result<Bytes>>) -> Result<(), Fault> {
+            let mut out = self.store.write_backup("vbk_1", DISK).await.unwrap();
+            let sealed = seal_all(
+                self.secrets.sbox(),
+                &backup(),
+                stream::iter(chunks),
+                &mut out,
+            )
+            .await;
+            match &sealed {
+                Ok(()) => drop(out.finish().await.unwrap()),
+                Err(_) => out.abort().await,
+            }
+            sealed
+        }
+
+        fn object(&self) -> PathBuf {
+            self.dir.join("store/backups/vbk_1")
+        }
+
+        async fn open(&self, secrets: &Arc<Secrets>, backup: &VolumeBackup) -> Result<db::Volume> {
+            let input = self.store.read_backup("vbk_1").await?;
+            let (body, relayed) = open_package(secrets, backup, volume("vol_new"), input);
+            let into = self.dir.join("restored");
+            let _ = std::fs::remove_dir_all(&into);
+            std::fs::create_dir_all(&into).unwrap();
+            let input = reader(body);
+            let read = tokio::task::spawn_blocking(move || {
+                read_package::<db::Volume>(input, &into, &[FILE], &[FILE], |_| Ok(()))
+            })
+            .await
+            .unwrap();
+            let relayed = relayed.await.unwrap();
+            assert_eq!(read.is_ok(), relayed.is_ok(), "{read:?} {relayed:?}");
+            if let Err(error) = relayed {
+                assert!(!reader_left(&error), "{error:#}");
+                return Err(error);
+            }
+            read
+        }
+    }
+
+    fn in_chunks(package: &[u8]) -> Vec<Result<Bytes>> {
+        package
+            .chunks(70_001)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect()
+    }
+
+    fn frames(object: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let key = usize::from(u16::from_le_bytes(object[8..10].try_into().unwrap()));
+        let (head, mut rest) = object.split_at(10 + key);
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (frame, after) = rest.split_at(4 + len);
+            frames.push(frame.to_vec());
+            rest = after;
+        }
+        (head.to_vec(), frames)
+    }
+
+    fn check_disk(file: &Path, want: &[(u64, Vec<u8>)]) {
+        let disk = File::open(file).unwrap();
+        assert_eq!(disk.metadata().unwrap().len(), DISK);
+        for (at, bytes) in want {
+            let mut got = vec![0; bytes.len()];
+            disk.read_exact_at(&mut got, *at).unwrap();
+            assert!(got == *bytes, "bytes at {at} differ");
+        }
+        let mut hole = vec![1; 4096];
+        disk.read_exact_at(&mut hole, 256 << 20).unwrap();
+        assert!(hole.iter().all(|b| *b == 0));
+    }
+
+    #[tokio::test]
+    async fn a_backup_comes_back_as_the_same_disk_under_the_new_volume() {
+        let bench = Bench::new("same");
+        let package = bench.package(&volume("vol_1"), DISK);
+        assert!(bench.seal(in_chunks(&package)).await.is_ok());
+        let object = std::fs::read(bench.object()).unwrap();
+        assert!(!object.windows(6).any(|w| w == b"vol_1\""));
+        assert!(frames(&object).1.len() > 3);
+        let restored = bench.open(&bench.secrets, &backup()).await.unwrap();
+        assert_eq!(restored.id, "vol_new");
+        check_disk(&bench.dir.join("restored").join(FILE), &bench.disk);
+    }
+
+    #[tokio::test]
+    async fn a_changed_backup_is_refused() {
+        let bench = Bench::new("changed");
+        let package = bench.package(&volume("vol_1"), DISK);
+        assert!(bench.seal(in_chunks(&package)).await.is_ok());
+        let object = std::fs::read(bench.object()).unwrap();
+        let (head, all) = frames(&object);
+        let join = |frames: &[Vec<u8>]| [head.clone(), frames.concat()].concat();
+        let mut swapped = all.clone();
+        swapped.swap(1, 2);
+        let mut twice = all.clone();
+        twice.insert(1, all[1].clone());
+        let mut missing = all.clone();
+        missing.remove(1);
+        let mut longer = all.clone();
+        longer.push(all[all.len() - 1].clone());
+        let mut flipped = object.clone();
+        flipped[object.len() / 2] ^= 1;
+        let mut huge = object.clone();
+        huge[head.len()..head.len() + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        for (what, changed) in [
+            ("empty", Vec::new()),
+            ("only a head", head.clone()),
+            ("cut at a frame", join(&all[..all.len() - 1])),
+            ("cut in a frame", object[..object.len() - 5].to_vec()),
+            ("swapped", join(&swapped)),
+            ("twice", join(&twice)),
+            ("missing", join(&missing)),
+            ("longer", join(&longer)),
+            ("flipped", flipped),
+            ("huge", huge),
+        ] {
+            std::fs::write(bench.object(), changed).unwrap();
+            assert!(
+                bench.open(&bench.secrets, &backup()).await.is_err(),
+                "{what}"
+            );
+        }
+
+        std::fs::write(bench.object(), &object).unwrap();
+        let other = |change: fn(&mut VolumeBackup)| {
+            let mut row = backup();
+            change(&mut row);
+            row
+        };
+        for (what, row) in [
+            ("another tenant", other(|b| b.tenant = "evil".into())),
+            ("another backup", other(|b| b.id = "vbk_2".into())),
+            ("another volume", other(|b| b.volume = "vol_2".into())),
+            ("another size", other(|b| b.size_gib = 2)),
+        ] {
+            assert!(bench.open(&bench.secrets, &row).await.is_err(), "{what}");
+        }
+        assert!(bench.open(&secrets(8), &backup()).await.is_err());
+        assert!(bench.open(&bench.secrets, &backup()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_bad_copy_never_becomes_a_backup() {
+        let bench = Bench::new("bad");
+        let package = bench.package(&volume("vol_1"), DISK);
+        let mut flipped = package.clone();
+        flipped[package.len() / 2] ^= 1;
+        let mut broken = in_chunks(&package);
+        broken.truncate(5);
+        broken.push(Err(anyhow::anyhow!("the connection was reset")));
+        for (what, chunks, why) in [
+            ("nothing", Vec::new(), BAD_COPY),
+            (
+                "cut short",
+                in_chunks(&package[..package.len() - 9]),
+                BAD_COPY,
+            ),
+            ("flipped", in_chunks(&flipped), BAD_COPY),
+            (
+                "another volume",
+                in_chunks(&bench.package(&volume("vol_2"), DISK)),
+                BAD_COPY,
+            ),
+            (
+                "a smaller disk",
+                in_chunks(&bench.package(&volume("vol_1"), DISK / 2)),
+                BAD_COPY,
+            ),
+            ("a lost host", broken, NO_SOURCE),
+        ] {
+            let sealed = bench.seal(chunks).await;
+            assert_eq!(sealed.err().map(|f| f.why), Some(why), "{what}");
+            assert!(!bench.object().exists(), "{what}");
+        }
+    }
 }

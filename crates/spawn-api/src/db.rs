@@ -4650,6 +4650,164 @@ pub(crate) mod tests {
         assert_eq!(db.volume_users("vol_1").unwrap().len(), 2);
     }
 
+    fn volume_backup(id: &str) -> VolumeBackup {
+        VolumeBackup {
+            id: id.into(),
+            tenant: "default".into(),
+            volume: "vol_1".into(),
+            name: "data".into(),
+            size_gib: 1,
+            backend: "firecracker".into(),
+            state: backup_state::CREATING.into(),
+            stored_bytes: 0,
+            error: None,
+            created_at: 1,
+            finished_at: None,
+        }
+    }
+
+    fn cold_writer(db: &Db, id: &str) {
+        let mut writer = persistent(id, state::RUNNING);
+        writer.volumes = with_volume(id, false).volumes;
+        db.insert_persistent(&writer, &start_record(id, "b1"), None)
+            .unwrap()
+            .unwrap();
+        db.set_cold(id, 1).unwrap();
+    }
+
+    #[test]
+    fn a_volume_has_no_writer_while_it_is_backed_up() {
+        let db = Db::memory().unwrap();
+        db.insert_volume(&volume("vol_1", "data")).unwrap();
+        for held in [state::RUNNING, state::PAUSED] {
+            db.insert_sandbox(&with_volume("sbx_w", false))
+                .unwrap()
+                .unwrap();
+            db.set_state("sbx_w", 1, held, 2).unwrap();
+            let refused = db.begin_volume_backup(&volume_backup("vbk_0")).unwrap();
+            assert!(matches!(refused, Err(Blocked::Users(users)) if users.len() == 1));
+            db.set_state("sbx_w", 1, state::DELETED, 3).unwrap();
+            db.conn()
+                .execute("DELETE FROM sandboxes WHERE id = 'sbx_w'", ())
+                .unwrap();
+        }
+
+        db.insert_sandbox(&with_volume("sbx_r", true))
+            .unwrap()
+            .unwrap();
+        db.begin_volume_backup(&volume_backup("vbk_1"))
+            .unwrap()
+            .unwrap();
+        db.insert_sandbox(&with_volume("sbx_r2", true))
+            .unwrap()
+            .unwrap();
+        for reader in ["sbx_r", "sbx_r2"] {
+            db.set_state(reader, 1, state::DELETED, 3).unwrap();
+        }
+        let backing_up = Refused::Busy("data".to_owned(), Busy::BackingUp);
+        assert_eq!(
+            db.insert_sandbox(&with_volume("sbx_w2", false)).unwrap(),
+            Err(backing_up)
+        );
+        let busy = || Err(Blocked::Busy(Busy::BackingUp));
+        assert_eq!(
+            db.begin_volume_backup(&volume_backup("vbk_2")).unwrap(),
+            busy()
+        );
+        assert_eq!(db.begin_volume_restore("vol_1", "vbk_0").unwrap(), busy());
+        assert_eq!(db.delete_volume("vol_1", 5).unwrap(), busy());
+
+        assert!(db.finish_volume_backup("vbk_1", Ok(7), 9).unwrap());
+        assert!(!db.finish_volume_backup("vbk_1", Err("late"), 9).unwrap());
+        let done = db.volume_backup("default", "vbk_1").unwrap().unwrap();
+        assert_eq!((done.state.as_str(), done.stored_bytes), ("ready", 7));
+        assert_eq!(db.volume_backup("other", "vbk_1").unwrap(), None);
+
+        cold_writer(&db, "sbx_c");
+        db.begin_volume_backup(&volume_backup("vbk_2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.claim_cold("sbx_c", None, "c", 100).unwrap(), None);
+        db.finish_volume_backup("vbk_2", Ok(7), 9).unwrap();
+        assert_eq!(db.claim_cold("sbx_c", None, "c", 100).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn a_volume_is_not_mounted_until_its_restore_ends_well() {
+        let db = Db::memory().unwrap();
+        let fresh = Volume {
+            backend: None,
+            state: VolumeState::Restoring,
+            backup: Some("vbk_1".into()),
+            ..volume("vol_1", "data")
+        };
+        db.insert_volume(&fresh).unwrap();
+        assert_eq!(db.restores_from("vbk_1").unwrap(), ["data"]);
+        let refused = |busy| Err(Refused::Busy("data".to_owned(), busy));
+        for read_only in [true, false] {
+            assert_eq!(
+                db.insert_sandbox(&with_volume("sbx_a", read_only)).unwrap(),
+                refused(Busy::Restoring)
+            );
+        }
+        db.fail_volume_restore("vol_1", "damaged").unwrap();
+        let failed = db.get_volume_by_id("vol_1").unwrap().unwrap();
+        assert_eq!(failed.state, VolumeState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("damaged"));
+        assert_eq!(
+            db.insert_sandbox(&with_volume("sbx_a", true)).unwrap(),
+            refused(Busy::NotRestored)
+        );
+        assert!(
+            !db.finish_volume_restore("vol_1", None, "firecracker")
+                .unwrap()
+        );
+
+        db.begin_volume_restore("vol_1", "vbk_2").unwrap().unwrap();
+        assert!(
+            db.finish_volume_restore("vol_1", Some("nod_a"), "firecracker")
+                .unwrap()
+        );
+        assert_eq!(db.restores_from("vbk_2").unwrap(), [""; 0]);
+        cold_writer(&db, "sbx_c");
+        db.begin_volume_restore("vol_1", "vbk_3").unwrap().unwrap();
+        assert_eq!(db.claim_cold("sbx_c", None, "c", 100).unwrap(), None);
+        db.fail_volume_restore("vol_1", "host lost").unwrap();
+        let kept = db.get_volume_by_id("vol_1").unwrap().unwrap();
+        assert_eq!(kept.state, VolumeState::Ready);
+        assert_eq!(kept.node.as_deref(), Some("nod_a"));
+        assert_eq!(kept.error.as_deref(), Some("host lost"));
+        assert_eq!(db.claim_cold("sbx_c", None, "c", 100).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn a_restart_frees_volumes_and_leaves_no_half_restored_one_usable() {
+        let db = Db::memory().unwrap();
+        db.insert_volume(&volume("vol_1", "data")).unwrap();
+        db.insert_volume(&Volume {
+            backend: None,
+            state: VolumeState::Restoring,
+            backup: Some("vbk_0".into()),
+            ..volume("vol_2", "fresh")
+        })
+        .unwrap();
+        db.insert_volume(&volume("vol_3", "in-place")).unwrap();
+        db.begin_volume_backup(&volume_backup("vbk_1"))
+            .unwrap()
+            .unwrap();
+        db.begin_volume_restore("vol_3", "vbk_0").unwrap().unwrap();
+        assert_eq!(db.interrupt_volume_work(9).unwrap(), 3);
+        assert_eq!(db.interrupt_volume_work(9).unwrap(), 0);
+        let state = |id: &str| db.get_volume_by_id(id).unwrap().unwrap().state;
+        assert_eq!(db.volume_work("vol_1").unwrap(), None);
+        assert_eq!(state("vol_2"), VolumeState::Failed);
+        assert_eq!(state("vol_3"), VolumeState::Ready);
+        let backup = db.volume_backup("default", "vbk_1").unwrap().unwrap();
+        assert_eq!(backup.state, backup_state::FAILED);
+        assert_eq!(backup.finished_at, Some(9));
+        assert!(!db.finish_volume_backup("vbk_1", Ok(7), 10).unwrap());
+    }
+
     #[test]
     fn put_volume_replaces_a_deleted_name() {
         let db = Db::memory().unwrap();
