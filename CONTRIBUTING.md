@@ -53,7 +53,7 @@ successful `doctor` run as proof that Firecracker works. Real VM tests must
 run on a dedicated Linux KVM host and clean up only resources they created.
 
 To make a release, set `version` in `Cargo.toml`, merge, then push a tag
-such as `v0.2.0`. `.github/workflows/release.yml` builds the bundle and
+such as `v0.3.0`. `.github/workflows/release.yml` builds the bundle and
 publishes it; `install.sh` installs the latest release.
 
 Never use production credentials or personal data in sandbox tests.

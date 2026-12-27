@@ -105,7 +105,7 @@ deleted. The files of `outdated` and `removed` builds are deleted.
 - Responses, events and logs never show env values.
 - Each host adds up the `memory_mib` of its running sandboxes. A create,
   fork or resume that goes over `--memory-overcommit-pct` of the host
-  memory (default 150) gives `503 no_capacity` with `Retry-After: 30`.
+  memory (default 100) gives `503 no_capacity` with `Retry-After: 30`.
   A primary first tries the other hosts. Paused sandboxes do not count.
 - When free host memory drops below `--memory-pressure-pct` (default 10)
   percent, or processes wait for memory that share of the time, the host

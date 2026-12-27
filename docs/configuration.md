@@ -33,7 +33,7 @@ To see all the flags, type `/opt/spawnbox/bin/spawn-api serve --help`.
 | `--preview-tls-cert`, `--preview-tls-key` | None | HTTPS for previews, usually a wildcard certificate |
 | `--data-dir` | `/var/lib/spawnbox` | Database, builds, paused sandboxes and logs |
 | `--max-sandboxes` | 50 | Maximum number of sandboxes that run at the same time |
-| `--memory-overcommit-pct` | 150 | Percent of host memory that the `memory_mib` of running sandboxes can add up to. Over 100 fits more sandboxes that do not use all their memory. 100 means the host never gives out more memory than it has. |
+| `--memory-overcommit-pct` | 100 | Percent of host memory that the `memory_mib` of running sandboxes can add up to. Over 100 fits more sandboxes that do not use all their memory. 100 means the host never gives out more memory than it has. |
 | `--vcpus`, `--memory-mib`, `--upper-disk-gib` | 2, 1024, 20 | Size of `base`, and the default size for templates |
 | `--max-timeout-s` | 86400 | Maximum `timeout_s` of a sandbox |
 | `--memory-pressure-pct` | 10 | Pause idle sandboxes to disk and refuse new ones when free host memory is below this percent, or processes wait for memory (PSI) this percent of the time. `0` turns it off. |
