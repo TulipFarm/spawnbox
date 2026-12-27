@@ -121,7 +121,7 @@ fi
 uv publish "$dist_dir"/*
 git tag --annotate "$tag" --message "${pkg_name} v${version}"
 git push "$remote" "refs/tags/${tag}"
-gh release create "$tag" --repo "$repo" --verify-tag --title "${pkg_name} v${version}" --notes-file "$notes"
+gh release create "$tag" --repo "$repo" --verify-tag --latest=false --title "${pkg_name} v${version}" --notes-file "$notes"
 
 echo "Released ${tag}"
 echo "  https://pypi.org/project/${pkg_name}/${version}/"

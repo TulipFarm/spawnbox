@@ -116,7 +116,7 @@ fi
 cargo publish -p "$crate" --locked
 git tag --annotate "$tag" --message "${crate} v${version}"
 git push "$remote" "refs/tags/${tag}"
-gh release create "$tag" --repo "$repo" --verify-tag --title "${crate} v${version}" --notes-file "$notes"
+gh release create "$tag" --repo "$repo" --verify-tag --latest=false --title "${crate} v${version}" --notes-file "$notes"
 
 echo "Released ${tag}"
 echo "  https://crates.io/crates/${crate}/${version}"
