@@ -33,7 +33,7 @@ pub use backend::{Backend, Vm};
 pub use diff::finish_paused;
 #[cfg(target_os = "linux")]
 pub use node::{
-    Build, Frozen, HOT_FILE, Log, Node, Recipe, RestoreSteps, Restored, ResumeError, Slot,
+    Build, Frozen, HOT_FILE, KERNEL, Log, Node, Recipe, RestoreSteps, Restored, ResumeError, Slot,
     TEMPLATE_INDEX, TemplateInfo, absolute, distinct_files, new_identity,
 };
 #[cfg(target_os = "linux")]

@@ -21,7 +21,7 @@ this format: `{"error": {"code", "message", "request_id", "retryable"}}`.
 | `no_capacity` | 503 | Yes | No host has room. The response has `Retry-After: 30`. |
 | `node_unreachable` | 503 | Yes | The host of the sandbox cannot be reached. |
 | `volume_unavailable` | 503 | Yes | The only copy of a volume is on a host that cannot be reached. |
-| `rebuilding` | 503 | Yes | A build that the sandbox needs is being made. |
+| `rebuilding` | 503 | Yes | A build that the sandbox needs is being made again. |
 | `sandbox_cold` | 503 | Yes | A worker stopped the sandbox, and the primary starts it again. |
 | `stale_route` | 409 | Yes | Forward listener only: the sandbox moved or started again on another host. |
 | `sandbox_paused` | 503 | No | Forward listener only: the sandbox is paused and `X-Spawnbox-Wake: never` was set. |
@@ -458,9 +458,12 @@ These are the rules:
 - If you save a template again, Spawnbox starts a new build. Until the new
   build is ready, sandboxes use the last ready build. If you change only
   `min_warm` or `expire_unused_s`, Spawnbox does not start a new build.
-- If a template has no ready build, a create request gives `409`.
+- If a template never had a ready build, a create request gives `409`.
 - Builds stay after a restart. Spawnbox builds again only when the kernel,
-  base disk, Firecracker version or `--disk-io-engine` changes.
+  base disk, Firecracker version or `--disk-io-engine` changes. During
+  that build, sandboxes use the old build. If this host cannot use the old
+  build, a create request gives `503 rebuilding`. Refer to
+  [Upgrades and old builds](#upgrades-and-old-builds).
 - Spawnbox runs a maximum of `--max-builds` builds at the same time.
 
 #### Delete unused templates automatically

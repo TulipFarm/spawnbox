@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use spawn_egress::Attached;
 use spawn_node::firecracker::{IoEngine, Limits};
-use spawn_node::{Backend, Build, HOT_FILE, Log, Node, Recipe, Slot};
+use spawn_node::{Backend, Build, HOT_FILE, KERNEL, Log, Node, Recipe, Slot};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::db::{self, Db, build_state};
@@ -29,6 +29,9 @@ use crate::tenancy::{scoped, split};
 
 const LOG_FILE: &str = "build.log";
 const MEMORY: &str = "vm.mem";
+const COMPAT_FILE: &str = "inputs.sha256";
+const GUEST_FILE: &str = "guest.version";
+const MAX_SNAPSHOT_CHAIN: usize = 64;
 const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 const STORE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -142,6 +145,7 @@ pub struct ReadyBuild {
     pub id: String,
     seq: i64,
     root: bool,
+    carried: bool,
     pub build: Build,
     pub spec: TemplateSpec,
     dir: PathBuf,
@@ -173,6 +177,7 @@ impl ReadyBuild {
             id: build.id.clone(),
             seq: build.seq,
             root: build.root,
+            carried: false,
             build: files,
             spec,
             dir,
@@ -230,6 +235,8 @@ pub struct Templates {
     inputs: Inputs,
     dir: PathBuf,
     fingerprint: String,
+    compat: String,
+    extra: Vec<u8>,
     defaults: Resources,
     builds: Semaphore,
     current: Mutex<HashMap<String, Arc<ReadyBuild>>>,
@@ -318,7 +325,7 @@ impl Templates {
         collects: bool,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&dir)?;
-        let fingerprint = {
+        let (fingerprint, compat, extra) = {
             let files: Vec<PathBuf> = match node.backend() {
                 Backend::Firecracker => vec![
                     inputs.kernel.clone(),
@@ -332,7 +339,15 @@ impl Templates {
             if node.backend() == Backend::Firecracker && node.host.io_engine == IoEngine::Async {
                 extra.extend_from_slice(b"\0io-engine-async");
             }
-            tokio::task::spawn_blocking(move || fingerprint(&files, &extra)).await??
+            let runtime = [inputs.runtime.clone()];
+            tokio::task::spawn_blocking(move || {
+                anyhow::Ok((
+                    fingerprint(&files, &extra)?,
+                    fingerprint(&runtime, &extra)?,
+                    extra,
+                ))
+            })
+            .await??
         };
         let this = Arc::new(Self {
             db,
@@ -343,6 +358,8 @@ impl Templates {
             inputs,
             dir,
             fingerprint,
+            compat,
+            extra,
             defaults,
             builds: Semaphore::new(max_builds),
             current: Mutex::new(HashMap::new()),
@@ -356,18 +373,24 @@ impl Templates {
             collects,
         });
         this.load()?;
-        if wait_for_base {
-            this.ensure_base().await?;
-        } else {
-            let base = Arc::clone(&this);
-            tokio::spawn(async move {
-                match base.ensure_base().await {
-                    Ok(()) => eprintln!("template {BASE_TEMPLATE:?} ready"),
-                    Err(error) => eprintln!("{error:#}"),
-                }
-            });
+        let base = this.base_build()?.map(|b| b.id);
+        if let Some(id) = base.clone() {
+            if wait_for_base && !this.serves_base() {
+                this.run_base(id).await?;
+            } else {
+                let this = Arc::clone(&this);
+                tokio::spawn(async move {
+                    match this.run_base(id).await {
+                        Ok(()) => eprintln!("template {BASE_TEMPLATE:?} ready"),
+                        Err(error) => eprintln!("{error:#}"),
+                    }
+                });
+            }
         }
         for build in this.db.builds_in(&[build_state::QUEUED])? {
+            if base.as_ref() == Some(&build.id) {
+                continue;
+            }
             if build.root {
                 this.db
                     .set_build_state(&build.id, build_state::REMOVED, now_ms(), None)?;
@@ -466,6 +489,9 @@ impl Templates {
             .filter_map(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
+        if ready.dir.join(GUEST_FILE).is_file() {
+            names.push(GUEST_FILE.to_owned());
+        }
         let pages = names.iter().position(|n| n == MEMORY).map(|at| {
             let hot = std::fs::read(ready.dir.join(HOT_FILE))
                 .ok()
@@ -628,7 +654,12 @@ impl Templates {
         } else {
             "the template's build could not be fetched; it is being built again"
         };
-        ApiError::new(Code::Conflict, message)
+        let code = if ready.spec.snapshot.is_some() {
+            Code::Conflict
+        } else {
+            Code::Rebuilding
+        };
+        ApiError::new(code, message)
     }
 
     pub async fn ensure_startable(
@@ -930,6 +961,14 @@ impl Templates {
         spec: &TemplateSpec,
     ) -> Result<Option<Arc<ReadyBuild>>, ApiError> {
         let wanted = spec.for_build();
+        let carried = self
+            .current()
+            .get(template)
+            .filter(|b| b.carried && b.spec.for_build() == wanted)
+            .cloned();
+        if carried.is_some() {
+            return Ok(carried);
+        }
         let builds = self.db.builds_in(&[build_state::READY])?;
         for build in builds.iter().rev() {
             let same = build.template == template
@@ -1021,7 +1060,9 @@ impl Templates {
         let now = now_ms();
         let mut keep = Vec::new();
         let roots = self.db.build_roots()?;
-        for build in self.db.builds_in(&[build_state::READY])? {
+        let builds = self.db.builds_in(&[build_state::READY])?;
+        let mut proven = HashMap::new();
+        for build in &builds {
             if build.root {
                 if !roots.contains(&build.id) {
                     self.db
@@ -1033,12 +1074,23 @@ impl Templates {
             let spec = serde_json::from_str::<TemplateSpec>(&build.spec);
             let ready = match (&template, spec) {
                 (None, _) => Err(build_state::REMOVED),
-                (Some(_), _) if build.fingerprint != self.fingerprint => Err(build_state::OUTDATED),
-                (Some(_), Ok(spec)) => self.open(&build, spec).ok_or(build_state::OUTDATED),
+                (Some(_), Ok(spec)) if build.fingerprint != self.fingerprint => self
+                    .carry(build, spec, &builds, &mut proven)
+                    .ok_or(build_state::OUTDATED),
+                (Some(_), Ok(spec)) => self.open(build, spec).ok_or(build_state::OUTDATED),
                 (Some(_), Err(_)) => Err(build_state::OUTDATED),
             };
             match ready {
                 Ok(ready) => {
+                    if ready.carried
+                        && let Some(template) = template
+                    {
+                        eprintln!(
+                            "template {:?} keeps its build {} from the last release",
+                            template.name, build.id
+                        );
+                        keep.push(template);
+                    }
                     if let Some(old) = self.current().insert(build.template.clone(), ready) {
                         self.db
                             .set_build_state(&old.id, build_state::REMOVED, now, None)?;
@@ -1056,16 +1108,19 @@ impl Templates {
             }
         }
         for template in keep {
-            if template.name == BASE_TEMPLATE || self.current().contains_key(&template.name) {
+            let carried = self.current().get(&template.name).map(|b| b.carried);
+            if template.name == BASE_TEMPLATE || carried == Some(false) {
                 continue;
             }
             let snapshot = serde_json::from_str::<TemplateSpec>(&template.spec)
                 .is_ok_and(|spec| spec.snapshot.is_some());
             if snapshot {
-                eprintln!(
-                    "snapshot template {:?} no longer matches this host's inputs",
-                    template.name
-                );
+                if carried.is_none() {
+                    eprintln!(
+                        "snapshot template {:?} no longer matches this host's inputs",
+                        template.name
+                    );
+                }
                 continue;
             }
             let pending = self
@@ -1100,15 +1155,142 @@ impl Templates {
 
     fn open(&self, build: &db::Build, spec: TemplateSpec) -> Option<Arc<ReadyBuild>> {
         let dir = self.dir.join(&build.id);
-        let limits = limits(&spec.resources);
-        let has_layer = spec.has_layer();
-        let files = Build::at(&dir, self.node.backend(), limits, has_layer)
-            .with_own_rootfs(spec.own_rootfs());
-        let complete = files.files().iter().all(|p| p.is_file());
+        let files = self.files(&dir, &spec);
+        let complete = self.complete(&files, &spec);
         let stored =
             self.store.is_some() && build.store_key.is_some() && build.uploaded_at.is_some();
         (complete || stored)
             .then(|| Arc::new(ReadyBuild::new(&self.db, build, files, spec, dir, complete)))
+    }
+
+    fn carry(
+        &self,
+        build: &db::Build,
+        spec: TemplateSpec,
+        builds: &[db::Build],
+        proven: &mut HashMap<String, bool>,
+    ) -> Option<Arc<ReadyBuild>> {
+        let guest = match self.guest_of(build, &spec) {
+            Ok(guest) => guest?,
+            Err(error) => {
+                eprintln!("build {}: guest version: {error:#}", build.id);
+                return None;
+            }
+        };
+        let build = db::Build {
+            guest: Some(guest),
+            store_key: None,
+            uploaded_at: None,
+            ..build.clone()
+        };
+        if guest_too_old(&build) {
+            return None;
+        }
+        let dir = self.dir.join(&build.id);
+        let files = self.files(&dir, &spec);
+        let optional: &[&str] = if spec.snapshot.is_some() {
+            &[KERNEL]
+        } else {
+            &[]
+        };
+        files.check_files(optional).ok()?;
+        let same = match std::fs::read_to_string(dir.join(COMPAT_FILE)) {
+            Ok(saved) => saved == self.compat,
+            Err(_) => *proven
+                .entry(build.fingerprint.clone())
+                .or_insert_with(|| self.only_inputs_changed(&build.fingerprint, builds)),
+        };
+        if !same || !self.complete(&files, &spec) {
+            return None;
+        }
+        self.save_compat(&dir);
+        self.save_guest(&build, &dir);
+        let mut ready = ReadyBuild::new(&self.db, &build, files, spec, dir, true);
+        ready.carried = true;
+        Some(Arc::new(ready))
+    }
+
+    fn complete(&self, files: &Build, spec: &TemplateSpec) -> bool {
+        if spec.snapshot.is_some()
+            && files.check_files(&[KERNEL]).is_ok()
+            && let Err(error) = files.add_kernel(&self.inputs.kernel)
+        {
+            eprintln!("warning: add the kernel to a snapshot template: {error:#}");
+        }
+        files.check_files(&[]).is_ok()
+    }
+
+    fn guest_of(&self, build: &db::Build, spec: &TemplateSpec) -> Result<Option<String>> {
+        let known = |guest: &String| spawn_proto::parse_version(guest).is_some();
+        let mut build = build.clone();
+        let mut snapshot = spec.snapshot.clone();
+        for _ in 0..MAX_SNAPSHOT_CHAIN {
+            let saved = std::fs::read_to_string(self.dir.join(&build.id).join(GUEST_FILE)).ok();
+            if let Some(guest) = build.guest.filter(known).or(saved.filter(known)) {
+                return Ok(Some(guest));
+            }
+            let Some(of) = snapshot else {
+                return Ok(self.db.guest_with_inputs(&build.fingerprint)?);
+            };
+            let Some(id) = of.build else {
+                return Ok(None);
+            };
+            let Some(source) = self.db.get_build(&id)? else {
+                return Ok(None);
+            };
+            snapshot = serde_json::from_str::<TemplateSpec>(&source.spec)?.snapshot;
+            build = source;
+        }
+        Ok(None)
+    }
+
+    fn save_guest(&self, build: &db::Build, dir: &Path) {
+        let Some(guest) = &build.guest else { return };
+        let path = dir.join(GUEST_FILE);
+        if let Err(error) = std::fs::write(&path, guest) {
+            eprintln!("warning: write {}: {error}", path.display());
+        }
+        if let Err(error) = self.db.set_build_guest(&build.id, guest) {
+            eprintln!("build {}: guest version: {error}", build.id);
+        }
+    }
+
+    fn only_inputs_changed(&self, old: &str, builds: &[db::Build]) -> bool {
+        builds
+            .iter()
+            .filter(|b| b.fingerprint == old)
+            .find_map(|build| {
+                let spec: TemplateSpec = serde_json::from_str(&build.spec).ok()?;
+                if spec.own_rootfs() {
+                    return None;
+                }
+                let files = self.files(&self.dir.join(&build.id), &spec);
+                let inputs = match self.node.backend() {
+                    Backend::Firecracker => {
+                        vec![files.kernel(), files.rootfs(), self.inputs.runtime.clone()]
+                    }
+                    Backend::Gvisor => vec![files.rootfs(), self.inputs.runtime.clone()],
+                };
+                fingerprint(&inputs, &self.extra).ok()
+            })
+            .is_some_and(|found| found == old)
+    }
+
+    fn files(&self, dir: &Path, spec: &TemplateSpec) -> Build {
+        Build::at(
+            dir,
+            self.node.backend(),
+            limits(&spec.resources),
+            spec.has_layer(),
+        )
+        .with_own_rootfs(spec.own_rootfs())
+    }
+
+    fn save_compat(&self, dir: &Path) {
+        let path = dir.join(COMPAT_FILE);
+        if let Err(error) = std::fs::write(&path, &self.compat) {
+            eprintln!("warning: write {}: {error}", path.display());
+        }
     }
 
     fn remove_unused_dirs(&self) -> Result<()> {
@@ -1131,26 +1313,32 @@ impl Templates {
         Ok(())
     }
 
-    async fn ensure_base(self: &Arc<Self>) -> Result<()> {
+    fn serves_base(&self) -> bool {
+        self.current()
+            .get(BASE_TEMPLATE)
+            .is_some_and(|b| b.spec == TemplateSpec::base(self.defaults))
+    }
+
+    fn base_build(&self) -> Result<Option<db::Build>> {
         let spec = TemplateSpec::base(self.defaults);
         let ready = self
             .current()
             .get(BASE_TEMPLATE)
-            .is_some_and(|b| b.spec == spec);
+            .is_some_and(|b| b.spec == spec && !b.carried);
         if ready {
-            return Ok(());
+            return Ok(None);
         }
         let json = serde_json::to_string(&spec)?;
         self.db.put_template(BASE_TEMPLATE, &json, now_ms())?;
-        let build = match self.db.latest_build(BASE_TEMPLATE)? {
+        Ok(Some(match self.db.latest_build(BASE_TEMPLATE)? {
             Some(b) if b.state == build_state::QUEUED && self.wanted(&b)? => b,
             _ => self.new_build(BASE_TEMPLATE, &json)?,
-        };
-        Arc::clone(self).run(build.id.clone()).await;
-        let build = self
-            .db
-            .get_build(&build.id)?
-            .context("base build vanished")?;
+        }))
+    }
+
+    async fn run_base(self: &Arc<Self>, id: String) -> Result<()> {
+        Arc::clone(self).run(id.clone()).await;
+        let build = self.db.get_build(&id)?.context("base build vanished")?;
         if build.state != build_state::READY {
             bail!(
                 "template {BASE_TEMPLATE:?} failed to build: {}; see {}",
@@ -1515,6 +1703,12 @@ impl Templates {
         local: bool,
     ) -> Result<()> {
         let now = now_ms();
+        let build = &db::Build {
+            guest: self.guest_of(build, &spec)?,
+            ..build.clone()
+        };
+        self.save_compat(&dir);
+        self.save_guest(build, &dir);
         if build.root {
             self.db
                 .set_build_state(&build.id, build_state::READY, now, None)?;
@@ -1568,6 +1762,18 @@ impl Templates {
         let key = self.key(ns, template)?;
         if let Some(build) = self.current().get(&key) {
             return Ok((key, Arc::clone(build)));
+        }
+        let pending = self.db.latest_build(&key)?.is_some_and(|b| {
+            matches!(
+                b.state.as_str(),
+                build_state::QUEUED | build_state::BUILDING
+            )
+        });
+        if pending && self.db.had_outdated_build(&key)? {
+            return Err(ApiError::new(
+                Code::Rebuilding,
+                format!("template {template:?} is being built again for this host; try again soon"),
+            ));
         }
         Err(ApiError::new(
             Code::Conflict,
@@ -1904,6 +2110,7 @@ impl Templates {
             let limits = limits(&spec.resources);
             let files = Build::at(&dir, self.node.backend(), limits, spec.has_layer())
                 .with_own_rootfs(spec.own_rootfs());
+            files.add_kernel(&self.inputs.kernel)?;
             self.publish(&build, spec.clone(), files, dir.clone(), true)?;
             self.current()
                 .get(&build.template)
@@ -2096,6 +2303,7 @@ impl Write for CappedLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SnapshotOf;
 
     fn build(fingerprint: &str, guest: Option<&str>) -> db::Build {
         let db = Db::memory().unwrap();
@@ -2201,6 +2409,8 @@ mod tests {
             },
             dir: dir.join("builds"),
             fingerprint: "f".into(),
+            compat: "c".into(),
+            extra: Vec::new(),
             defaults: Resources::default(),
             builds: Semaphore::new(1),
             current: Mutex::new(HashMap::new()),
@@ -2331,6 +2541,447 @@ mod tests {
         assert_eq!(templates.list(None).unwrap().len(), 3);
         drop(templates);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Host {
+        dir: PathBuf,
+        db: Db,
+    }
+
+    impl Host {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("spawnbox-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("builds")).unwrap();
+            let host = Self {
+                dir,
+                db: Db::memory().unwrap(),
+            };
+            host.install("vmlinux", "kernel 1");
+            host.install("rootfs.ext4", "disk 1");
+            host.install("firecracker", "runtime 1");
+            host
+        }
+
+        fn install(&self, file: &str, content: &str) {
+            let path = self.dir.join(file);
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(path, content).unwrap();
+        }
+
+        async fn start(&self) -> Arc<Templates> {
+            let mut templates = templates(self.db.clone(), &self.dir).await;
+            let inputs = [
+                self.dir.join("vmlinux"),
+                self.dir.join("rootfs.ext4"),
+                self.dir.join("firecracker"),
+            ];
+            let this = Arc::get_mut(&mut templates).unwrap();
+            this.extra = b"extra".to_vec();
+            this.fingerprint = fingerprint(&inputs, &this.extra).unwrap();
+            this.compat = fingerprint(&inputs[2..], &this.extra).unwrap();
+            templates.load().unwrap();
+            templates
+        }
+
+        fn publish(&self, templates: &Templates, spec: &TemplateSpec) -> String {
+            let json = serde_json::to_string(spec).unwrap();
+            self.db.put_template(&spec.name, &json, now_ms()).unwrap();
+            let build = templates.new_build(&spec.name, &json).unwrap();
+            self.finish(templates, build, spec);
+            self.db.latest_build(&spec.name).unwrap().unwrap().id
+        }
+
+        fn finish(&self, templates: &Templates, mut build: db::Build, spec: &TemplateSpec) {
+            let guest = spawn_proto::version_string(&spawn_proto::PROTOCOL_VERSION);
+            self.db.set_build_guest(&build.id, &guest).unwrap();
+            build.guest = Some(guest);
+            let dir = templates.dir.join(&build.id);
+            self.write_files(templates, &dir, spec);
+            let files = templates.files(&dir, spec);
+            templates
+                .publish(&build, spec.clone(), files, dir, true)
+                .unwrap();
+        }
+
+        fn write_files(&self, templates: &Templates, dir: &Path, spec: &TemplateSpec) {
+            std::fs::create_dir_all(dir).unwrap();
+            let files = templates.files(dir, spec);
+            for path in files.files() {
+                std::fs::write(path, "saved").unwrap();
+            }
+            files
+                .link_inputs(&templates.inputs.kernel, &templates.inputs.rootfs)
+                .unwrap();
+        }
+
+        fn save_snapshot(&self, templates: &Templates, dir: &Path, spec: &TemplateSpec) {
+            self.write_files(templates, dir, spec);
+            std::fs::remove_file(dir.join(KERNEL)).unwrap();
+        }
+
+        fn forget_proofs(&self) {
+            for entry in std::fs::read_dir(self.dir.join("builds")).unwrap() {
+                let _ = std::fs::remove_file(entry.unwrap().path().join(COMPAT_FILE));
+            }
+        }
+
+        fn forget_guest(&self, build: &str) {
+            self.db.set_build_guest(build, "").unwrap();
+            let _ = std::fs::remove_file(self.dir.join("builds").join(build).join(GUEST_FILE));
+        }
+
+        fn states(&self, template: &str) -> Vec<String> {
+            let mut found = Vec::new();
+            for state in ["ready", "outdated", "queued", "removed", "failed"] {
+                for build in self.db.builds_in(&[state]).unwrap() {
+                    if build.template == template {
+                        found.push(state.to_owned());
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn named(name: &str) -> TemplateSpec {
+        TemplateSpec {
+            name: name.into(),
+            setup: vec!["make".into()],
+            ..TemplateSpec::base(Resources::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_build_serves_until_its_replacement_is_ready() {
+        for legacy in [false, true] {
+            let host = Host::new(&format!("carry-{legacy}"));
+            let spec = named("py");
+            let image = TemplateSpec {
+                base: Some("node:26".into()),
+                ..named("image")
+            };
+            let before = host.start().await;
+            let old = host.publish(&before, &spec);
+            let old_image = host.publish(&before, &image);
+            drop(before);
+            if legacy {
+                host.forget_proofs();
+            }
+            host.install("rootfs.ext4", "disk 2");
+            host.install("vmlinux", "kernel 2");
+
+            let after = host.start().await;
+            let (_, ready) = after.ready(None, "py").unwrap();
+            assert_eq!(ready.id, old, "legacy: {legacy}");
+            assert!(!after.ensure_local(&ready).await.unwrap());
+            assert_eq!(after.ready(None, "image").unwrap().1.id, old_image);
+            assert_eq!(host.states("py"), ["ready", "queued"]);
+            drop((ready, after));
+
+            let again = host.start().await;
+            assert_eq!(again.ready(None, "py").unwrap().1.id, old);
+            assert_eq!(host.states("py"), ["ready", "queued"], "queued once");
+            assert_eq!(
+                std::fs::read(again.dir.join(&old).join("rootfs.ext4")).unwrap(),
+                b"disk 1"
+            );
+
+            let next = host.db.latest_build("py").unwrap().unwrap();
+            let new = next.id.clone();
+            host.finish(&again, next, &spec);
+            assert_eq!(again.ready(None, "py").unwrap().1.id, new);
+            assert_eq!(host.states("py"), ["ready", "removed"]);
+            assert!(!again.dir.join(&old).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_build_that_may_not_run_here_is_not_carried() {
+        type Change = fn(&Host, &str);
+        let changes: [(&str, Change); 5] = [
+            ("runtime", |host, _| {
+                host.install("firecracker", "runtime 2")
+            }),
+            ("legacy runtime", |host, _| {
+                host.forget_proofs();
+                host.install("firecracker", "runtime 2");
+            }),
+            ("old guest", |host, build| {
+                host.db.set_build_guest(build, "0.1").unwrap();
+            }),
+            ("missing file", |host, build| {
+                std::fs::remove_file(host.dir.join("builds").join(build).join("vm.mem")).unwrap();
+            }),
+            ("changed disk", |host, build| {
+                host.forget_proofs();
+                let disk = host.dir.join("builds").join(build).join("rootfs.ext4");
+                std::fs::remove_file(&disk).unwrap();
+                std::fs::write(disk, "other").unwrap();
+            }),
+        ];
+        for (name, change) in changes {
+            let host = Host::new("no-carry");
+            let before = host.start().await;
+            let old = host.publish(&before, &named("py"));
+            drop(before);
+            host.install("rootfs.ext4", "disk 2");
+            change(&host, &old);
+            let after = host.start().await;
+            let error = after.ready(None, "py").err().unwrap();
+            assert_eq!(error.code, Code::Rebuilding, "{name}");
+            assert_eq!(host.states("py"), ["outdated", "queued"], "{name}");
+            assert!(!after.dir.join(&old).exists(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_template_that_never_had_a_build_is_not_rebuilding() {
+        let host = Host::new("first-build");
+        let templates = host.start().await;
+        let json = serde_json::to_string(&named("py")).unwrap();
+        host.db.put_template("py", &json, now_ms()).unwrap();
+        templates.new_build("py", &json).unwrap();
+        let error = templates.ready(None, "py").err().unwrap();
+        assert_eq!(error.code, Code::Conflict);
+    }
+
+    #[tokio::test]
+    async fn a_failed_replacement_leaves_the_old_build_and_is_tried_again() {
+        let host = Host::new("carry-failed");
+        let before = host.start().await;
+        let old = host.publish(&before, &named("py"));
+        drop(before);
+        host.install("rootfs.ext4", "disk 2");
+        let after = host.start().await;
+        let next = host.db.latest_build("py").unwrap().unwrap();
+        host.db
+            .fail_build(&next.id, now_ms(), "no network")
+            .unwrap();
+        assert_eq!(after.ready(None, "py").unwrap().1.id, old);
+        drop(after);
+
+        let again = host.start().await;
+        assert_eq!(again.ready(None, "py").unwrap().1.id, old);
+        assert_eq!(host.states("py"), ["ready", "queued", "failed"]);
+    }
+
+    fn snapshot_of(build: Option<String>) -> TemplateSpec {
+        TemplateSpec {
+            snapshot: Some(SnapshotOf {
+                id: "snp_a".into(),
+                sandbox: "sbx_a".into(),
+                build,
+                layer: false,
+                rootfs: false,
+            }),
+            ..named("saved")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_carried_snapshot_template_stays_and_is_never_built_again() {
+        for legacy in [false, true] {
+            let host = Host::new("carry-snapshot");
+            let before = host.start().await;
+            let source = host.publish(&before, &named("py"));
+            let spec = snapshot_of(Some(source));
+            let (build, dir) = before.begin_snapshot("saved", &spec).unwrap();
+            host.save_snapshot(&before, &dir, &spec);
+            if legacy {
+                let files = before.files(&dir, &spec);
+                before
+                    .publish(&build, spec.clone(), files, dir, true)
+                    .unwrap();
+                host.forget_proofs();
+                host.forget_guest(&build.id);
+            } else {
+                before.finish_snapshot(&build, &spec, Ok(())).await.unwrap();
+            }
+            drop(before);
+            for disk in ["disk 2", "disk 3"] {
+                host.install("rootfs.ext4", disk);
+                let after = host.start().await;
+                let (_, ready) = after.ready(None, "saved").unwrap();
+                assert_eq!(ready.id, build.id, "{disk}, legacy {legacy}");
+                assert_eq!(host.states("saved"), ["ready"], "{disk}, legacy {legacy}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_template_survives_a_plain_restart() {
+        for legacy in [false, true] {
+            let host = Host::new("restart-snapshot");
+            let before = host.start().await;
+            let source = host.publish(&before, &named("py"));
+            let spec = snapshot_of(Some(source));
+            let (build, dir) = before.begin_snapshot("saved", &spec).unwrap();
+            host.save_snapshot(&before, &dir, &spec);
+            if legacy {
+                let files = before.files(&dir, &spec);
+                before
+                    .publish(&build, spec.clone(), files, dir.clone(), true)
+                    .unwrap();
+            } else {
+                before.finish_snapshot(&build, &spec, Ok(())).await.unwrap();
+            }
+            drop(before);
+            let after = host.start().await;
+            let (_, ready) = after.ready(None, "saved").unwrap();
+            assert_eq!(ready.id, build.id, "legacy {legacy}");
+            assert!(!ready.carried);
+            assert_eq!(
+                std::fs::read_to_string(dir.join(KERNEL)).unwrap(),
+                "kernel 1"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_template_without_its_memory_or_disk_is_dropped() {
+        for (missing, upgrade) in [
+            ("vm.mem", false),
+            ("vm.mem", true),
+            ("rootfs.ext4", false),
+            ("rootfs.ext4", true),
+        ] {
+            let host = Host::new("broken-snapshot");
+            let before = host.start().await;
+            let source = host.publish(&before, &named("py"));
+            let spec = snapshot_of(Some(source));
+            let (build, dir) = before.begin_snapshot("saved", &spec).unwrap();
+            host.save_snapshot(&before, &dir, &spec);
+            before.finish_snapshot(&build, &spec, Ok(())).await.unwrap();
+            drop(before);
+            std::fs::remove_file(dir.join(missing)).unwrap();
+            if upgrade {
+                host.install("rootfs.ext4", "disk 2");
+            }
+            let after = host.start().await;
+            assert!(after.ready(None, "saved").is_err(), "{missing} {upgrade}");
+            assert_eq!(host.states("saved"), ["outdated"], "{missing} {upgrade}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_template_with_an_unknown_guest_is_not_carried() {
+        for source in [None, Some("bld_gone".to_owned())] {
+            let host = Host::new("carry-snapshot-unknown");
+            let before = host.start().await;
+            host.publish(&before, &named("py"));
+            let spec = snapshot_of(source.clone());
+            let (build, dir) = before.begin_snapshot("saved", &spec).unwrap();
+            host.write_files(&before, &dir, &spec);
+            before.finish_snapshot(&build, &spec, Ok(())).await.unwrap();
+            drop(before);
+            host.install("rootfs.ext4", "disk 2");
+            let after = host.start().await;
+            assert!(after.ready(None, "saved").is_err(), "{source:?}");
+            assert!(after.ready(None, "py").is_ok(), "{source:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_without_a_recorded_guest_is_carried_only_when_another_proves_it() {
+        for proof in [true, false] {
+            let host = Host::new("carry-fetched");
+            let before = host.start().await;
+            let old = host.publish(&before, &named("py"));
+            let other = host.publish(&before, &named("js"));
+            drop(before);
+            host.forget_guest(&old);
+            if !proof {
+                host.forget_guest(&other);
+            }
+            host.install("rootfs.ext4", "disk 2");
+            let after = host.start().await;
+            assert_eq!(after.ready(None, "py").is_ok(), proof);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_never_proves_the_guest_of_other_builds() {
+        let host = Host::new("carry-snapshot-guest");
+        let before = host.start().await;
+        let source = host.publish(&before, &named("js"));
+        let fetched = host.publish(&before, &named("py"));
+        let saved = host.publish(&before, &snapshot_of(Some(source.clone())));
+        drop(before);
+        for build in [&source, &fetched] {
+            host.forget_guest(build);
+        }
+        assert!(host.db.get_build(&saved).unwrap().unwrap().guest.is_some());
+        host.install("rootfs.ext4", "disk 2");
+        let after = host.start().await;
+        assert!(after.ready(None, "py").is_err());
+        assert!(after.ready(None, "saved").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_of_a_guest_that_is_too_old_is_not_carried() {
+        let host = Host::new("carry-snapshot-old-guest");
+        let before = host.start().await;
+        let source = host.publish(&before, &named("py"));
+        host.db.set_build_guest(&source, "0.1").unwrap();
+        let spec = snapshot_of(Some(source));
+        let (build, dir) = before.begin_snapshot("saved", &spec).unwrap();
+        host.write_files(&before, &dir, &spec);
+        before.finish_snapshot(&build, &spec, Ok(())).await.unwrap();
+        drop(before);
+        host.install("rootfs.ext4", "disk 2");
+        assert!(host.start().await.ready(None, "saved").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_carried_build_is_not_sent_to_the_build_store_or_trimmed() {
+        let host = Host::new("carry-store");
+        let before = host.start().await;
+        let old = host.publish(&before, &named("py"));
+        drop(before);
+        host.db.set_build_uploaded(&old, now_ms()).unwrap();
+        host.install("rootfs.ext4", "disk 2");
+        let after = host.start().await;
+        let (_, ready) = after.ready(None, "py").unwrap();
+        assert!(ready.store_key.is_none());
+        assert!(!ready.uploaded.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_carried_base_does_not_hold_up_the_start() {
+        let host = Host::new("carry-base");
+        let base = TemplateSpec::base(Resources::default());
+        let before = host.start().await;
+        let old = host.publish(&before, &base);
+        assert!(before.base_build().unwrap().is_none());
+        drop(before);
+        host.install("rootfs.ext4", "disk 2");
+        let after = host.start().await;
+        assert_eq!(after.ready(None, BASE_TEMPLATE).unwrap().1.id, old);
+        assert!(after.serves_base());
+        let first = after.base_build().unwrap().unwrap();
+        assert_ne!(first.id, old);
+        assert_eq!(after.base_build().unwrap().unwrap().id, first.id);
+    }
+
+    #[tokio::test]
+    async fn a_persistent_sandbox_can_start_from_a_carried_build() {
+        let host = Host::new("carry-persistent");
+        let spec = named("py");
+        let before = host.start().await;
+        let old = host.publish(&before, &spec);
+        drop(before);
+        host.install("rootfs.ext4", "disk 2");
+        let after = host.start().await;
+        assert_eq!(after.root(&old).unwrap().id, old);
+        let found = after.same_root("py", &spec).await.unwrap();
+        assert_eq!(found.unwrap().id, old);
     }
 
     #[tokio::test]

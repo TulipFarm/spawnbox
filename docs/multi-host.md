@@ -542,6 +542,10 @@ room, or for a worker of a release before the primary, which cannot stop
 persistent sandboxes for a drain (`node.drained` then counts them as
 `failed`, and the log of the primary says that the worker is too old).
 
+After an upgrade, a host makes each template build again, and starts
+sandboxes from the old builds until the new ones are ready. A worker
+that joins during this time gets its builds as before.
+
 A sandbox started from a template build of an older release keeps that
 build. If its guest is too old for the new release, it starts again from
 a new build of its template; refer to

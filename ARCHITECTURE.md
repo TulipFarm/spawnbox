@@ -429,6 +429,23 @@ when the build's snapshot is taken; unknown for builds fetched from the
 store or made by earlier releases). A host accepts a guest of the same
 major version and at most two minor versions apart.
 
+- **Carried builds.** At startup, a ready build whose fingerprint is not
+  this host's stays current if it can still run here: its files are on
+  the host, its guest is known and accepted, and the runtime
+  (Firecracker or runsc) and the disk IO engine are the same. The kernel
+  and the base disk may differ, because each build holds its own. The
+  build directory has the hash of the runtime and IO engine in
+  `inputs.sha256`. For a build without that file, the host computes the
+  old fingerprint from a build's own kernel and base disk with the
+  runtime of now; the same value proves that the runtime did not change.
+  A carried build queues one replacement, and is not sent to the build
+  store or used under this host's fingerprint. A snapshot template has
+  no replacement and keeps its build.
+  The guest version comes from the build's row, then its `guest.version`
+  file, then the build a snapshot was taken from, then another build with
+  the same fingerprint. A build whose guest stays unknown is not carried.
+  A snapshot template holds its own kernel; one saved without it gets the
+  kernel back at startup if the fingerprint proves it is the same one.
 - **Resume.** Before a paused persistent sandbox resumes, the host reads
   the guest of its start record's build. If the host does not accept it,
   or the restored guest's handshake says so, the snapshot is dropped and

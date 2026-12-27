@@ -46,7 +46,9 @@ get one). Do not run the smoke test
 while the installed service runs: they share the host's nftables table.
 The smoke test needs `openssl` for its HTTPS checks. If you change how a
 fleet places or starts sandboxes, also run `scripts/fleet_smoke.py` on two
-hosts.
+hosts. If you change how builds are kept or made again, also run
+`scripts/upgrade_smoke.py` from the last release to your build, with each
+backend.
 
 Add focused tests for changed behavior. Do not treat a macOS test pass or a
 successful `doctor` run as proof that Firecracker works. Real VM tests must
