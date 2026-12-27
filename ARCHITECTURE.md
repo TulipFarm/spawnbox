@@ -839,9 +839,16 @@ flowchart TB
 - **Admission.** Create and resume count the tenant's running and starting
   sandboxes against `running_sandboxes`, `running_vcpus` and
   `running_memory_mib` under one lock, so parallel requests cannot
-  overshoot. Pause works the same way for `snapshot_storage_gib`. An idle
+  overshoot. Pause works the same way for `snapshot_storage_gib`. In a
+  fleet, each heartbeat brings the snapshot bytes of a worker to the
+  primary, and the reply has the bytes of the other hosts, so the quota
+  covers the fleet with a delay of one heartbeat. An idle
   sandbox that the quota refuses keeps running, except a persistent one:
   it stops and becomes `cold` with the reason `pause_failed`.
+- **Wakes.** A forwarded request that wakes a sandbox first takes a slot of
+  its tenant (`concurrent_wakes`), then a slot of the host
+  (`--forward-max-wakes`). A tenant at its limit therefore never holds host
+  slots while it waits.
 
 ## Events and usage
 

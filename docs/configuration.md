@@ -46,7 +46,7 @@ To see all the flags, type `/opt/spawnbox/bin/spawn-api serve --help`.
 | `--shutdown-pause-s` | 30 | On SIGTERM, time for running persistent sandboxes to pause. The ones that do not pause in this time stop and become `cold`. |
 | `--forward-listen` | None | Address of the [forward listener](#forward-requests-from-a-gateway) for your gateway. Off if not set. |
 | `--forward-tls-cert`, `--forward-tls-key` | None | HTTPS for the forward listener |
-| `--forward-max-wakes`, `--forward-wake-queue-s` | 8, 10 | Wakes from forwarded requests that run at once, and how long a request waits for one |
+| `--forward-max-wakes`, `--forward-wake-queue-s` | 8, 10 | Wakes from forwarded requests that run at once, and how long a request waits for one. The tenant quota `concurrent_wakes` limits the part of one tenant. |
 | `--forward-max-in-flight` | 1024 | Forwarded and preview requests in flight for one sandbox |
 | `--forward-max-response-s` | 600 | Longest `X-Spawnbox-Timeout-Ms` a gateway can ask for, in seconds |
 | `--endpoint-propagation-s` | 2 | After an endpoint switch, the time before the old target starts to drain |

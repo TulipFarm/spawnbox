@@ -9,6 +9,7 @@ pub mod retire;
 pub mod volumes;
 pub mod worker;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -110,6 +111,24 @@ impl Capacity {
     }
 }
 
+pub type TenantBytes = BTreeMap<String, u64>;
+
+fn elsewhere<'a>(
+    asking: Option<&str>,
+    primary: Option<&TenantBytes>,
+    hosts: impl Iterator<Item = (&'a str, &'a TenantBytes)>,
+) -> TenantBytes {
+    let mut total = primary.cloned().unwrap_or_default();
+    for (tenant, bytes) in hosts
+        .filter(|(host, _)| Some(*host) != asking)
+        .flat_map(|(_, held)| held)
+    {
+        let sum = total.entry(tenant.clone()).or_default();
+        *sum = sum.saturating_add(*bytes);
+    }
+    total
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Heartbeat {
     pub url: String,
@@ -124,6 +143,8 @@ pub struct Heartbeat {
     pub fence_after_s: u64,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub snapshots: TenantBytes,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,6 +155,8 @@ pub struct HeartbeatReply {
     pub release: Vec<String>,
     #[serde(default)]
     pub stale: Vec<String>,
+    #[serde(default)]
+    pub snapshots_elsewhere: TenantBytes,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -415,6 +438,36 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(hb.version, "");
+        assert!(hb.snapshots.is_empty());
+        let reply: HeartbeatReply = serde_json::from_value(serde_json::json!({
+            "config_version": 1,
+            "events_after": 0,
+        }))
+        .unwrap();
+        assert!(reply.snapshots_elsewhere.is_empty());
+    }
+
+    #[test]
+    fn a_host_gets_the_snapshot_bytes_of_the_other_hosts() {
+        let bytes = |held: &[(&str, u64)]| -> TenantBytes {
+            held.iter().map(|(t, n)| ((*t).to_owned(), *n)).collect()
+        };
+        let own = bytes(&[("acme", 1)]);
+        let a = bytes(&[("acme", 10), ("globex", 5)]);
+        let b = bytes(&[("acme", 100)]);
+        let hosts = || [("a", &a), ("b", &b)].into_iter();
+        assert_eq!(
+            elsewhere(Some("a"), Some(&own), hosts()),
+            bytes(&[("acme", 101)])
+        );
+        assert_eq!(
+            elsewhere(Some("b"), Some(&own), hosts()),
+            bytes(&[("acme", 11), ("globex", 5)])
+        );
+        assert_eq!(
+            elsewhere(None, None, hosts()),
+            bytes(&[("acme", 110), ("globex", 5)])
+        );
     }
 
     #[test]

@@ -2150,6 +2150,13 @@ def usage_checks():
     stored = info["usage"]["snapshot_storage_bytes"]
     check("tenant shows snapshot storage", stored > 0 and info["usage"]["monthly_egress_bytes"] > 1000, info)
 
+    expect_error("a wake limit of 0",
+                 *request("PATCH", f"/v1/tenants/{tenant}", {"quotas": {"concurrent_wakes": 0}}), 400, "invalid_request")
+    quotas(concurrent_wakes=3)
+    status, info = request("GET", f"/v1/tenants/{tenant}")
+    check("tenant shows its wake limit", info["quotas"]["concurrent_wakes"] == 3, info)
+    quotas(concurrent_wakes=None)
+
     quotas(snapshot_storage_gib=0)
     status, got = request("POST", f"/v1/sandboxes/{sid}:resume", key=key)
     check("resume", status == 200 and got["state"] == "running", (status, got))
