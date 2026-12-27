@@ -26,6 +26,10 @@ Usage: m1_smoke.py <base-url> <api-key> [api|templates|interactive|pause|jobs|eg
              (uses the template from `templates` if it exists)
   restart    after a server restart: the template build from `templates`
              is still current and works, and the paused sandbox resumes
+  terminal-jobs  jobs on a terminal: size, input, several viewers, reconnects,
+             the ring of kept output, pauses, tokens and refusals; leaves a
+             running job for `terminal-jobs-restart`
+  terminal-jobs-restart  after a server restart: that job goes on
   jobs-restart  after a server restart: the job from `jobs` goes on
   jobs-lost  after a server crash: the jobs from `jobs-restart` are lost
   backups    volume backups: refusals, readers during a backup, restores to
@@ -45,10 +49,11 @@ import os
 import re
 import socket
 import statistics
-import struct
 import sys
 import time
 import urllib.parse
+
+from smoke_websocket import WebSocket
 
 BASE, KEY = sys.argv[1], sys.argv[2]
 MODE = sys.argv[3] if len(sys.argv) > 3 else "api"
@@ -724,93 +729,13 @@ def egress_checks():
     request("DELETE", "/v1/secrets/git_token")
     expect_error("deleted secret", *request("GET", "/v1/secrets/echo_token"), 404, "not_found")
 
-class WebSocket:
-    """A minimal WebSocket client: enough for the terminal and previews."""
-
-    def __init__(self, host, port, path, headers):
-        self.sock = socket.create_connection((host, port), timeout=30)
-        key = base64.b64encode(os.urandom(16)).decode()
-        lines = [
-            f"GET {path} HTTP/1.1",
-            f"Host: {host}:{port}",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Key: {key}",
-            "Sec-WebSocket-Version: 13",
-            *[f"{k}: {v}" for k, v in headers.items()],
-        ]
-        self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = self.sock.recv(1)
-            if not chunk:
-                break
-            head += chunk
-        self.status = int(head.split(b" ", 2)[1]) if head else 0
-        self.head = head.decode(errors="replace")
-        accept = base64.b64encode(
-            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-        ).decode()
-        self.accepted = self.status == 101 and accept in self.head
-
-    def send(self, payload, opcode=2):
-        if isinstance(payload, str):
-            payload = payload.encode()
-        header = bytes([0x80 | opcode])
-        n = len(payload)
-        if n < 126:
-            header += bytes([0x80 | n])
-        elif n < 65536:
-            header += bytes([0x80 | 126]) + struct.pack(">H", n)
-        else:
-            header += bytes([0x80 | 127]) + struct.pack(">Q", n)
-        mask = os.urandom(4)
-        self.sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
-
-    def text(self, value):
-        self.send(json.dumps(value), opcode=1)
-
-    def _read(self, n):
-        data = b""
-        while len(data) < n:
-            chunk = self.sock.recv(n - len(data))
-            if not chunk:
-                raise EOFError
-            data += chunk
-        return data
-
-    def recv(self):
-        """Returns (opcode, payload), or (None, b"") once closed."""
-        try:
-            first, second = self._read(2)
-            n = second & 0x7F
-            if n == 126:
-                n = struct.unpack(">H", self._read(2))[0]
-            elif n == 127:
-                n = struct.unpack(">Q", self._read(8))[0]
-            mask = self._read(4) if second & 0x80 else None
-            payload = self._read(n)
-            if mask:
-                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-            return first & 0x0F, payload
-        except (EOFError, ConnectionError, socket.timeout):
-            return None, b""
-
-    def close(self):
-        try:
-            self.send(b"\x03\xe8", opcode=8)
-        except OSError:
-            pass
-        self.sock.close()
-
 class Terminal:
     """A terminal session: collects output and the final text frames."""
 
-    def __init__(self, sandbox_id, **params):
+    def __init__(self, sandbox_id, path="pty", key=None, **params):
         query = urllib.parse.urlencode(params)
-        self.ws = WebSocket(
-            URL.hostname, URL.port, f"/v1/sandboxes/{sandbox_id}/pty?{query}", {"Authorization": "Bearer " + KEY}
-        )
+        headers = {} if "session_token" in params else {"Authorization": "Bearer " + (key or KEY)}
+        self.ws = WebSocket(URL.hostname, URL.port, f"/v1/sandboxes/{sandbox_id}/{path}?{query}", headers)
         self.output = b""
         self.messages = []
 
@@ -1554,6 +1479,212 @@ def job_lost_checks(sid):
     check("a lost job stays lost", get_job(sid, "finished")["state"] == "lost")
     status, _ = request("DELETE", f"/v1/sandboxes/{sid}")
     check("delete the persistent sandbox", status == 204, status)
+
+def attach(sid, job, **params):
+    t = Terminal(sid, f"jobs/{job}/attach", **params)
+    check(f"attach to {job}", t.ws.accepted, t.ws.head)
+    return t
+
+def refused_attach(name, want, sid, job, **params):
+    t = Terminal(sid, f"jobs/{job}/attach", **params)
+    t.ws.sock.close()
+    check(f"attach is refused: {name}", t.ws.status == want, t.ws.head)
+
+def session_token(sid, **fields):
+    status, got = request("POST", f"/v1/sandboxes/{sid}/session-tokens", fields)
+    check(f"make a {fields['audience']} token", status == 200, (status, got))
+    return got["token"]
+
+def terminal_job_checks():
+    sid = create({"timeout_s": 1800})["id"]
+
+    line = "tty; stty size; echo T=$TERM U=$(id -un); read a; echo got=$a; stty size; exit 3"
+    job = start_job(sid, line, id="shell", tty={"cols": 100, "rows": 30})
+    check("a terminal job shows its size", job["tty"] == {"cols": 100, "rows": 30}, job)
+    check("a repeat gives the same job", start_job(sid, line, want=200, id="shell", tty={"cols": 100, "rows": 30})["id"] == "shell")
+    body = {"cmd": line, "id": "shell"}
+    expect_error("same id, no terminal", *request("POST", f"/v1/sandboxes/{sid}/jobs", body), 409, "conflict")
+    t = attach(sid, "shell")
+    check("a job has a terminal of the asked size", t.until(r"/dev/\S+\s+30 100\s+T=xterm-256color U=user\s"), t.output)
+    check("the first frame says where the output starts", t.messages[0] == {"type": "attached", "offset": 0, "cols": 100, "rows": 30}, t.messages)
+    t.ws.text({"type": "resize", "cols": 120, "rows": 40})
+    t.ws.text({"type": "input", "data": "he"})
+    t.ws.send(b"llo\n")
+    last = t.finish()
+    check("typing and resizing reach the job", re.search(rb"got=hello\s+40 120\s", t.output), t.output)
+    check(
+        "the last frame is the result",
+        last["type"] == "exit" and last["exit_code"] == 3 and last["signal"] is None and not last["timed_out"]
+        and not last["cancelled"] and last["duration_ms"] > 0,
+        t.messages,
+    )
+    check("a viewer hears the new size", {"type": "resize", "cols": 120, "rows": 40} in t.messages, t.messages)
+    done = get_job(sid, "shell")
+    check("the job has its result", done["exit_code"] == 3 and done["tty"] == {"cols": 120, "rows": 40} and done["stderr_bytes"] == 0, done)
+    check("the output endpoint has the same bytes", all_output(sid, "shell") == (t.output, False))
+    check("stderr is empty", all_output(sid, "shell", "stderr") == (b"", False))
+    t = attach(sid, "shell", view="true")
+    check("a finished job plays back", t.finish()["exit_code"] == 3 and t.output == all_output(sid, "shell")[0], t.messages)
+
+    finish_job(sid, start_job(sid, "stty size; echo err >&2", id="plain", tty={})["id"])
+    check("the default size, and stderr on the terminal", all_output(sid, "plain")[0] == b"24 80\r\nerr\r\n", all_output(sid, "plain"))
+    finish_job(sid, start_job(sid, "echo no", id="pipe")["id"])
+    check("a job without a terminal says so", get_job(sid, "pipe")["tty"] is None)
+
+    start_job(sid, "i=0; while [ $i -lt 200 ]; do i=$((i+1)); echo line-$i; sleep 0.03; done", id="lines", tty={})
+    first = attach(sid, "lines")
+    check("the first viewer reads", first.until(r"line-20\r"), first.output)
+    first.ws.sock.close()
+    time.sleep(1)
+    check("the job goes on without a viewer", get_job(sid, "lines")["state"] == "running")
+    second = attach(sid, "lines", offset=len(first.output))
+    second.finish()
+    want = b"".join(b"line-%d\r\n" % i for i in range(1, 201))
+    check("a new connection goes on at the offset", first.output + second.output == want, (len(first.output), len(second.output), len(want)))
+
+    start_job(sid, "trap 'echo size=$(stty size)' WINCH; echo up; while :; do sleep 0.1; done", id="shared", tty={})
+    one, two = attach(sid, "shared"), attach(sid, "shared", view="true")
+    check("both viewers see the output", one.until("up") and two.until("up"), (one.output, two.output))
+    three = attach(sid, "shared", cols=80, rows=24)
+    check("an attach with the same size draws again", one.until("size=24 80") and two.until("size=24 80"), one.output)
+    three.ws.close()
+    two.ws.send(b"\x03")
+    two.ws.text({"type": "resize", "cols": 10, "rows": 10})
+    deadline = time.monotonic() + 10
+    while len([m for m in two.messages if m["type"] == "error"]) < 2 and time.monotonic() < deadline:
+        two.until("never", 0.5)
+    check("a viewer that types gets errors", [m["message"] for m in two.messages if m["type"] == "error"] == ["this connection can only view the job"] * 2, two.messages)
+    one.ws.text({"type": "resize", "cols": 0, "rows": 5})
+    one.ws.text({"nonsense": 1})
+    one.ws.text({"type": "resize", "cols": 90, "rows": 25})
+    check("bad messages do not end the connection", one.until("size=25 90") and two.until("size=25 90"), (one.output, one.messages))
+    check("bad messages give errors", len([m for m in one.messages if m["type"] == "error"]) == 2, one.messages)
+    one.ws.send(b"\x03")
+    last = one.finish()
+    check("ctrl-c reaches the job", last["type"] == "exit" and last["signal"] == 2 or last["exit_code"] == 130, last)
+    check("the viewer gets the same result", two.finish() == last, two.messages)
+
+    size, kept = 20_000_000, 8 << 20
+    start_job(sid, f"stty -opost; seq -f %09.0f 1 {size // 10}", id="ring", tty={})
+    done = finish_job(sid, "ring")
+    want = b"".join(b"%09d\n" % i for i in range(1, size // 10 + 1))
+    check("all output is counted", done["stdout_bytes"] == size and done["stdout_truncated"], done)
+    t = attach(sid, "ring", offset=0)
+    t.finish(60)
+    check("the last 8 MiB are kept", t.messages[0]["offset"] == size - kept and t.output == want[-kept:], (t.messages, len(t.output)))
+    t = attach(sid, "ring")
+    t.finish()
+    check("an attach starts with the last 256 KiB", t.messages[0]["offset"] == size - (256 << 10) and t.output == want[-(256 << 10):], t.messages[:1])
+    refused_attach("offset past the end", 400, sid, "ring", offset=size + 1)
+
+    start_job(sid, f"stty -opost; echo up; sleep 2; seq -f %09.0f 1 {size // 5}; sleep 1", id="slow", tty={})
+    t = attach(sid, "slow")
+    t.until("up")
+    deadline = time.monotonic() + 120
+    while get_job(sid, "slow")["state"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.5)
+    check("a slow viewer does not hold the job", get_job(sid, "slow")["state"] == "finished")
+    last = t.finish(60)
+    skips = [m for m in t.messages if m["type"] == "skipped"]
+    check("a slow viewer skips old output", skips and last["type"] == "exit" and t.output.endswith(b"%09d\n" % (size // 5)), t.messages)
+    report["slow_viewer"] = {"skips": len(skips), "read_bytes": len(t.output)}
+
+    start_job(sid, "stty raw -echo; echo up; sleep 8; echo still", id="deaf", tty={})
+    t = attach(sid, "deaf")
+    t.until("up")
+    for _ in range(8):
+        t.ws.send(b"x" * 65536)
+    check("a job that does not read input gives an error, not a hang", t.until("still", 30) and any("input was dropped" in m.get("message", "") for m in t.messages), t.messages)
+    check("the job still ends", t.finish()["type"] == "exit", t.messages)
+
+    start_job(sid, "cat > /dev/null; echo closed", id="eof", tty={})
+    t = attach(sid, "eof")
+    t.ws.send(b"abc\n\x04")
+    check("ctrl-d ends the input", t.finish()["exit_code"] == 0 and b"closed" in t.output, t.output)
+    started = time.monotonic()
+    start_job(sid, "(trap '' HUP; sleep 20) & echo parent", id="child", tty={})
+    finish_job(sid, "child")
+    check("a child on the terminal does not hold the job", time.monotonic() - started < 6, time.monotonic() - started)
+
+    start_job(sid, "echo up; sleep 308", id="stopped", tty={})
+    t = attach(sid, "stopped")
+    t.until("up")
+    cancel_job(sid, "stopped")
+    last = t.finish()
+    check("a viewer hears a cancel", last["cancelled"] and last["signal"] is not None, last)
+    start_job(sid, "echo up; sleep 309", id="late", tty={}, timeout_s=2)
+    check("a viewer hears a timeout", attach(sid, "late").finish()["timed_out"])
+
+    start_job(sid, "i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo $i; sleep 0.2; done", id="paused", tty={})
+    t = attach(sid, "paused")
+    t.until("3\r")
+    pause(sid)
+    last = t.finish()
+    check("a pause ends the connection", last["type"] == "error" and "attach again" in last["message"], t.messages)
+    time.sleep(1)
+    check("the ended connection does not wake the sandbox", get_sandbox(sid)["state"] == "paused")
+    again = attach(sid, "paused", offset=len(t.output))
+    check("an attach wakes the sandbox and the job goes on", again.finish()["exit_code"] == 0 and t.output + again.output == b"".join(b"%d\r\n" % i for i in range(1, 41)), (t.output, again.output))
+
+    start_job(sid, "read a; echo got=$a", id="mine", tty={})
+    token = session_token(sid, audience="job", job="mine")
+    refused_attach("job token without view", 401, sid, "mine", session_token=token)
+    refused_attach("job token, view=false", 401, sid, "mine", session_token=token, view="false")
+    refused_attach("job token for another job", 401, sid, "shell", session_token=token, view="true")
+    t = Terminal(sid, session_token=token)
+    check("a job token does not open a shell", t.ws.status == 401, t.ws.head)
+    viewer = attach(sid, "mine", session_token=token, view="true")
+    viewer.ws.send(b"no\n")
+    typist = attach(sid, "mine", session_token=session_token(sid, audience="terminal"))
+    typist.ws.send(b"yes\n")
+    check("only the terminal token can type", typist.finish()["exit_code"] == 0 and b"got=yes" in typist.output and viewer.finish()["exit_code"] == 0, (typist.output, viewer.messages))
+    for name, fields in [
+        ("no job", {"audience": "job"}),
+        ("bad job", {"audience": "job", "job": "../x"}),
+        ("job and port", {"audience": "job", "job": "mine", "port": 80}),
+        ("terminal and job", {"audience": "terminal", "job": "mine"}),
+    ]:
+        expect_error(f"token with {name}", *request("POST", f"/v1/sandboxes/{sid}/session-tokens", fields), 400, "invalid_request")
+
+    refused_attach("no terminal", 409, sid, "pipe")
+    refused_attach("unknown job", 404, sid, "nope")
+    refused_attach("unknown sandbox", 404, "sbx_0000000000000000", "nope")
+    refused_attach("bad key", 401, sid, "shell", key="sbk_wrong")
+    refused_attach("unknown field", 400, sid, "shell", colour="red")
+    refused_attach("cols without rows", 400, sid, "shell", cols=80)
+    refused_attach("a viewer with a size", 400, sid, "shell", cols=80, rows=24, view="true")
+    refused_attach("a size of 0", 400, sid, "shell", cols=0, rows=24)
+    status, got = request("GET", f"/v1/sandboxes/{sid}/jobs/shell/attach")
+    check("attach needs a WebSocket", status in (400, 426), (status, got))
+    for name, tty in [("zero", {"cols": 0}), ("large", {"rows": 1001}), ("unknown", {"depth": 1}), ("bool", True)]:
+        expect_error(f"terminal size: {name}", *request("POST", f"/v1/sandboxes/{sid}/jobs", {"cmd": "true", "tty": tty}), 400, "invalid_request")
+
+    for i in range(20):
+        finish_job(sid, start_job(sid, "echo hi", id=f"many-{i}", tty={})["id"])
+    left = "for p in $(ps ax -o pid=,comm= | awk '/spawn/ {print $1}'); do ls -l /proc/$p/fd; done | grep -c -e ptmx -e /dev/pts || true"
+    report["open_terminals"] = run(sid, left, user="root")["stdout"].strip()
+    check("finished jobs hold no terminal", report["open_terminals"] == "0", report["open_terminals"])
+
+    time.sleep(2)
+    status, page = request("GET", f"/v1/sandboxes/{sid}/events?type=job.*&limit=1000")
+    events = [e for e in page["events"] if e["attrs"]["job"] == "stopped"]
+    kinds = [e["type"] for e in events]
+    check("events for a terminal job", sorted(kinds) == ["job.attached", "job.detached", "job.finished", "job.started"], kinds)
+    ended = next(e["attrs"] for e in events if e["type"] == "job.detached")
+    check("a detach has its reason", ended["reason"] == "job finished" and ended["view"] is False and ended["duration_ms"] > 0, ended)
+    request("DELETE", f"/v1/sandboxes/{sid}")
+
+    kept = persistent_sandbox()
+    start_job(kept, "i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo $i; sleep 0.2; done", id="long", tty={})
+    t = attach(kept, "long")
+    t.until("5\r")
+    t.ws.sock.close()
+    report["terminal_kept_id"] = kept
+
+def terminal_job_restart_checks(sid):
+    t = attach(sid, "long", offset=0)
+    check("a terminal job survives a server restart", t.finish(60)["exit_code"] == 0 and t.output == b"".join(b"%d\r\n" % i for i in range(1, 151)), t.output[-50:])
+    request("DELETE", f"/v1/sandboxes/{sid}")
 
 def tenant_checks():
     def as_key(key):
@@ -2468,6 +2599,10 @@ elif MODE == "jobs-restart":
     job_restart_checks(sys.argv[4])
 elif MODE == "jobs-lost":
     job_lost_checks(sys.argv[4])
+elif MODE == "terminal-jobs":
+    terminal_job_checks()
+elif MODE == "terminal-jobs-restart":
+    terminal_job_restart_checks(sys.argv[4])
 elif MODE == "egress":
     egress_checks()
 elif MODE == "tenants":

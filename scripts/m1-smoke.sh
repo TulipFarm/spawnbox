@@ -129,6 +129,8 @@ python3 scripts/m1_smoke.py "$base" "$key" pause | tee "$data.pause.json"
 python3 scripts/m1_smoke.py "$base" "$key" volumes | tee "$data.volumes.json"
 python3 scripts/m1_smoke.py "$base" "$key" jobs | tee "$data.jobs.json"
 jobs_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["jobs_kept_id"])' "$data.jobs.json")"
+python3 scripts/m1_smoke.py "$base" "$key" terminal-jobs | tee "$data.terminal-jobs.json"
+terminal_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["terminal_kept_id"])' "$data.terminal-jobs.json")"
 grep -q 'sbx_[a-z0-9]* paused in [0-9]* ms' "$log" || { echo "no pause timing log" >&2; exit 1; }
 grep -q 'sbx_[a-z0-9]* resumed in [0-9]* ms' "$log" || { echo "no resume timing log" >&2; exit 1; }
 grep -q 'sbx_[a-z0-9]* is idle; pausing' "$log" || { echo "no idle pause log" >&2; exit 1; }
@@ -161,6 +163,7 @@ mark="$(wc -l <"$log")"
 start_server
 python3 scripts/m1_smoke.py "$base" "$key" restart "$build" "$paused" >/dev/null
 python3 scripts/m1_smoke.py "$base" "$key" jobs-restart "$jobs_id" >/dev/null
+python3 scripts/m1_smoke.py "$base" "$key" terminal-jobs-restart "$terminal_id" >/dev/null
 vcpu_s="$(curl -fsS -H "Authorization: Bearer $key" "$base/v1/usage" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["total"]["vcpu_s"])')"
 python3 -c 'import sys; sys.exit(float(sys.argv[1]) <= 0)' "$vcpu_s" ||

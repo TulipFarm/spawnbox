@@ -467,9 +467,12 @@ async fn jobs(api: &Api, out: &Out, command: JobsCommand) -> Result<i32> {
                 user,
                 env,
                 timeout,
+                tty,
+                attach,
                 cmd,
             } = args;
             let env = pairs(&env, "--env")?;
+            let (cols, rows) = pty::size();
             let body = object([
                 ("id", job.map(Value::from)),
                 ("cmd", Some(json!(shell_line(&cmd)))),
@@ -477,11 +480,20 @@ async fn jobs(api: &Api, out: &Out, command: JobsCommand) -> Result<i32> {
                 ("user", user.map(Value::from)),
                 ("env", (!env.is_empty()).then(|| json!(env))),
                 ("timeout_s", timeout.map(Value::from)),
+                ("tty", tty.then(|| json!({ "cols": cols, "rows": rows }))),
             ]);
             let started = api
                 .post(&format!("/sandboxes/{}/jobs", seg(&id)), &body)
                 .await?;
+            if attach {
+                let job = text(&started["id"]);
+                eprintln!("spawnbox: job {job}; press ctrl-] to detach");
+                return pty::attach(api, &id, &job, pty::Attach { view: false }).await;
+            }
             out.show(&started, || text(&started["id"]));
+        }
+        JobsCommand::Attach { id, job, view } => {
+            return pty::attach(api, &id, &job, pty::Attach { view }).await;
         }
         JobsCommand::Ls { id } => {
             let list = api.get(&format!("/sandboxes/{}/jobs", seg(&id))).await?;

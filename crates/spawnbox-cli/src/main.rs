@@ -212,6 +212,12 @@ pub enum JobsCommand {
         #[arg(long, short = 'f')]
         follow: bool,
     },
+    Attach {
+        id: String,
+        job: String,
+        #[arg(long)]
+        view: bool,
+    },
 }
 
 #[derive(Args)]
@@ -227,6 +233,10 @@ pub struct StartJobArgs {
     pub env: Vec<String>,
     #[arg(long)]
     pub timeout: Option<u32>,
+    #[arg(long)]
+    pub tty: bool,
+    #[arg(long, requires = "tty")]
+    pub attach: bool,
     #[arg(last = true, required = true)]
     pub cmd: Vec<String>,
 }

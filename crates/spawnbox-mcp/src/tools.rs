@@ -86,7 +86,15 @@ pub fn definitions() -> Value {
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "user": { "type": "string" },
                     "timeout_s": { "type": "integer", "description": "Seconds until the job is stopped (default 3600, at most 86400)." },
-                    "no_new_privs": { "type": "boolean", "description": "Block privilege escalation (sudo/setuid) for this command." }
+                    "no_new_privs": { "type": "boolean", "description": "Block privilege escalation (sudo/setuid) for this command." },
+                    "tty": {
+                        "type": "object",
+                        "description": "Run the command on a terminal of this size, for programs that need one. All output is then in stdout, with terminal control codes.",
+                        "properties": {
+                            "cols": { "type": "integer", "description": "1 to 1000 (default 80)." },
+                            "rows": { "type": "integer", "description": "1 to 1000 (default 24)." }
+                        }
+                    }
                 },
                 "required": ["sandbox_id", "cmd"]
             }

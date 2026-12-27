@@ -131,7 +131,7 @@ pub async fn output(
         wait_ms: query.wait_s * 1000,
     };
     let output = app.sandboxes.job_output(request, &origin).await?;
-    let next = query.offset + output.data.len() as u64;
+    let next = query.offset.max(output.offset) + output.data.len() as u64;
     let flag = |on: bool| HeaderValue::from_static(if on { "true" } else { "false" });
     let headers = [
         (
@@ -151,6 +151,7 @@ pub enum Call {
     Get(String),
     Cancel(String),
     Output(String),
+    Attach(String),
 }
 
 impl Call {
@@ -177,6 +178,7 @@ impl Call {
         match rest.split_once('/') {
             None => Some(Self::Get(rest.to_owned())),
             Some((id, "output")) => Some(Self::Output(id.to_owned())),
+            Some((id, "attach")) => Some(Self::Attach(id.to_owned())),
             Some(_) => None,
         }
     }
@@ -203,9 +205,8 @@ pub async fn front(
     match call {
         Call::Start => finish(async move { front.start(req).await }).await,
         Call::List => front.list(req).await,
-        Call::Get(ref job) | Call::Cancel(ref job) | Call::Output(ref job) => {
-            front.one(job, matches!(call, Call::Output(_)), req).await
-        }
+        Call::Get(job) | Call::Cancel(job) => front.one(&job, false, req).await,
+        Call::Output(job) | Call::Attach(job) => front.one(&job, true, req).await,
     }
     .unwrap_or_else(IntoResponse::into_response)
 }
@@ -242,6 +243,7 @@ fn lost_json(row: &JobRow) -> Value {
         "stdout_truncated": false,
         "stderr_truncated": false,
         "output_removed": true,
+        "tty": null,
     })
 }
 
@@ -250,7 +252,7 @@ fn cold() -> ApiError {
 }
 
 async fn refusal(reply: Response) -> Result<(Response, Option<Code>), ApiError> {
-    if reply.status().is_success() {
+    if reply.status().is_success() || reply.status() == StatusCode::SWITCHING_PROTOCOLS {
         return Ok((reply, None));
     }
     let (parts, body) = reply.into_parts();

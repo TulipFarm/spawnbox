@@ -14,11 +14,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code as GrpcCode, Streaming};
 
 use crate::events::Origin;
-use crate::model::{ApiError, check_user};
+use crate::model::{ApiError, check_tty, check_user};
 use crate::server::AppState;
 
 const MAX_CMD_BYTES: usize = 64 * 1024;
-const MAX_SIZE: u32 = 1000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,18 +35,14 @@ pub struct PtyQuery {
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ClientMessage {
+pub enum ClientMessage {
     Resize { cols: u32, rows: u32 },
     Input { data: String },
 }
 
 impl PtyQuery {
     fn check(&self) -> Result<(), ApiError> {
-        for (name, n) in [("cols", self.cols), ("rows", self.rows)] {
-            if n.is_some_and(|n| n == 0 || n > MAX_SIZE) {
-                return Err(ApiError::invalid(format!("{name} must be 1 to {MAX_SIZE}")));
-            }
-        }
+        check_tty(self.cols, self.rows)?;
         if let Some(user) = &self.user {
             check_user(user)?;
         }
@@ -202,10 +197,10 @@ async fn drain(output: &mut Streaming<PtyOutput>) {
     .await;
 }
 
-fn error_frame(message: &str) -> Message {
-    Message::Text(
-        json!({ "type": "error", "message": message })
-            .to_string()
-            .into(),
-    )
+pub fn error_frame(message: &str) -> Message {
+    frame(&json!({ "type": "error", "message": message }))
+}
+
+pub fn frame(value: &Value) -> Message {
+    Message::Text(value.to_string().into())
 }

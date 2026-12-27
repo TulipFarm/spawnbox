@@ -134,7 +134,7 @@ These functions operate now:
 | Commands | Run commands. Get the output as JSON or as a live stream. Send stdin. Pass `no_new_privs: true` to enforce `PR_SET_NO_NEW_PRIVS` and block setuid/`sudo` escalation. |
 | Files | Read, write, list and delete files and directories, plus single-round-trip `tar.zst` archive upload/download (`/v1/sandboxes/{id}/files:archive`). |
 | Terminals | Open an interactive shell through a WebSocket. |
-| Browser sessions | Give a browser a short token for one sandbox. The token opens its terminal and its private preview URLs, without an API key. |
+| Browser sessions | Give a browser a short token for one sandbox. The token opens its terminal, shows one job, or opens a private preview URL, without an API key. |
 | Git | Clone `https://` repositories. Use a secret for private repositories. |
 | Templates | Make your own sandbox image with `setup` and `warmup` commands. Start from the Debian base, which has Node.js 26 and Python 3.15, a container image such as `node:26-bookworm-slim`, or an image-based `devcontainer.json`. Ready-to-customize examples live in [`templates/examples/`](templates/examples/README.md), including multi-context SSE `code-interpreter`, `browser-playwright` with CDP, and `browser-computer-use` with localhost VNC and an HTTP action API. |
 | Warm pools | Keep VMs ready with paused vCPUs, so that a create takes approximately 8 ms. The pool size follows the number of creates. |
@@ -147,6 +147,7 @@ These functions operate now:
 | Fork and snapshot | Start up to 16 copies of a running sandbox, with its memory, processes, files, and any read-only volumes, in less than 1 s. Save a running sandbox as a new template. The sandbox continues to run. |
 | Preview URLs | Show a web app from a sandbox at a `public`, `token` or `private` URL. |
 | Jobs | Run long commands in the background. Repeat a start safely, read the output from any point, wait for new output, and stop a job. Jobs continue when the client disconnects, the server restarts or the sandbox pauses. |
+| Jobs with a terminal | Run a coding agent or a different full-screen program as a job. Show its terminal live in many browsers at the same time, type into it, disconnect, and connect again with no output missing. |
 | Services | Keep programs such as web servers running in a sandbox. Restart them when they stop or fail a health check. Keep their recent output. |
 | Network control | Allow all hosts, only listed hosts, or no hosts. Set a speed limit for each direction. Under restricted policies (`allowlist`, `deny_all`), DNS is limited to `A`, `CNAME`, `AAAA`, `SVCB`, and `HTTPS` queries. Spawnbox records each connection and each DNS query. |
 | Secrets | Keep secrets encrypted. Add them to outbound HTTPS requests (HTTP/1.1, HTTP/2, and WebSocket `Upgrade`) only for allowed hosts. Missing-header injection is opt-in (`inject_missing`, default `false` for `http_header`, `true` for `git_https`). |
@@ -407,6 +408,9 @@ spawnbox jobs start $S -- make test           # run a command in the background
 spawnbox jobs logs $S JOB -f                  # follow its output and get its exit code
 spawnbox jobs ls $S
 spawnbox jobs cancel $S JOB
+spawnbox jobs start $S --tty --attach -- top  # run it on a terminal; ctrl-] detaches
+spawnbox jobs attach $S JOB                   # show its terminal again and type into it
+spawnbox jobs attach $S JOB --view            # show it only
 spawnbox services $S                          # show the state of its services
 spawnbox services restart $S web
 spawnbox services logs $S web --follow
@@ -538,6 +542,59 @@ curl -s -H "$A" -X POST $B/sandboxes/$S/jobs/tests-1:cancel
 
 Refer to [Jobs](docs/api-reference.md#jobs) for the limits, and for when a
 job is `lost`.
+
+### Show the live terminal of a job
+
+Add `tty` to run a command on a terminal. The program then shows its usual
+screen, with colors, and can ask questions.
+
+```sh
+# Start the job
+curl -s -H "$A" -d '{"id": "agent-1", "cmd": "claude", "tty": {"cols": 120, "rows": 40}}' \
+  $B/sandboxes/$S/jobs
+
+# Show its terminal and type into it. Do this from many clients if you want
+websocat -H "$A" --binary "ws://127.0.0.1:8080/v1/sandboxes/$S/jobs/agent-1/attach"
+```
+
+To show the terminal in a web page, make a token on your server:
+
+```sh
+curl -s -H "$A" -d '{"audience": "job", "job": "agent-1"}' $B/sandboxes/$S/session-tokens
+```
+
+Then connect it to [xterm.js](https://xtermjs.org) in the browser:
+
+```ts
+import { Terminal } from "@xterm/xterm";
+
+const terminal = new Terminal();
+terminal.open(element);
+
+const query = new URLSearchParams({ view: "true", session_token: token });
+const socket = new WebSocket(`${url}/v1/sandboxes/${sandbox}/jobs/agent-1/attach?${query}`);
+socket.binaryType = "arraybuffer";
+socket.onmessage = ({ data }) => {
+  if (typeof data !== "string") {
+    terminal.write(new Uint8Array(data));
+    return;
+  }
+  const frame = JSON.parse(data);
+  if (frame.type === "attached" || frame.type === "resize") {
+    terminal.resize(frame.cols, frame.rows);
+  }
+};
+```
+
+A `job` token can only show the job. To let the user type, use a token with
+the `terminal` audience, remove `view`, and send the input:
+
+```ts
+terminal.onData((data) => socket.send(JSON.stringify({ type: "input", data })));
+```
+
+Refer to [Jobs with a terminal](docs/api-reference.md#jobs-with-a-terminal)
+for all frames, and for how to connect again without a gap.
 
 ### Read and write files
 
@@ -777,7 +834,8 @@ Type `exit` to close the terminal.
 
 Do not give your API key to a browser. Get a session token for one
 sandbox from your server, and give the token to the browser. A token
-opens one thing: the terminal, or the `private` preview of one port.
+opens one thing: the terminal, one job to view, or the `private` preview of
+one port.
 
 ```sh
 curl -s -H "$A" -d '{"ttl_s": 900, "audience": "terminal"}' $B/sandboxes/$S/session-tokens
@@ -1222,9 +1280,9 @@ scripts/m1-smoke.sh    # the full API, with a restart, a crash and HTTPS
 > service runs. The two use the same firewall table. First, type
 > `sudo systemctl stop spawnbox`.
 
-`scripts/fleet_smoke.py` tests repeated creates and jobs on a fleet: lost
-replies, crashes of the primary and the worker, and an upgrade from an
-older worker.
+`scripts/fleet_smoke.py` tests repeated creates, jobs and terminals on a
+fleet: lost replies, crashes of the primary and the worker, and an upgrade
+from an older worker.
 Run it on your computer. It connects with SSH to two test hosts in one
 private network, which must allow TCP ports 7443 and 7545 between them:
 

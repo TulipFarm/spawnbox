@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
@@ -11,14 +12,17 @@ use std::time::{Duration, Instant};
 use nix::fcntl::OFlag;
 use nix::sys::signal::Signal;
 use spawn_proto::guest::v1::{
-    JobOutputRequest, JobOutputResponse, JobRequest, JobStartRequest, JobStartResponse, JobStatus,
-    JobsListRequest, JobsListResponse, jobs_server,
+    JobInputRequest, JobInputResponse, JobOutputRequest, JobOutputResponse, JobRequest,
+    JobStartRequest, JobStartResponse, JobStatus, JobsListRequest, JobsListResponse, PtySize,
+    jobs_server,
 };
 use tokio::io::AsyncReadExt;
+use tokio::io::unix::AsyncFd;
 use tokio::net::unix::pipe::Receiver;
 use tokio::sync::{Notify, oneshot, watch};
 use tonic::{Request, Response, Status};
 
+use crate::pty::{self, Terminal};
 use crate::reaper::Reaper;
 use crate::supervisor::{KILLED, lock, now_ms, signal_group};
 
@@ -34,6 +38,7 @@ pub struct Config {
     pub kept_max: usize,
     pub stop_grace: Duration,
     pub drain_grace: Duration,
+    pub input_grace: Duration,
     pub as_user: bool,
 }
 
@@ -47,6 +52,7 @@ impl Config {
             kept_max: 1000,
             stop_grace: Duration::from_secs(5),
             drain_grace: Duration::from_millis(500),
+            input_grace: Duration::from_secs(5),
             as_user: true,
         }
     }
@@ -77,6 +83,13 @@ struct Job {
     stop: Arc<Notify>,
     out: Arc<Capture>,
     err: Arc<Capture>,
+    tty: Option<Arc<Terminal>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    First,
+    Last,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -90,14 +103,16 @@ struct Progress {
 struct Capture {
     path: PathBuf,
     max: u64,
+    keep: Keep,
     progress: watch::Sender<Progress>,
 }
 
 impl Capture {
-    fn new(path: PathBuf, max: u64) -> Arc<Self> {
+    fn new(path: PathBuf, max: u64, keep: Keep) -> Arc<Self> {
         Arc::new(Self {
             path,
             max,
+            keep,
             progress: watch::Sender::default(),
         })
     }
@@ -115,7 +130,51 @@ impl Capture {
         *self.progress.borrow()
     }
 
-    fn keep(&self, file: &mut File, mut data: &[u8]) {
+    fn first(&self, progress: Progress) -> u64 {
+        match self.keep {
+            Keep::First => 0,
+            Keep::Last => progress.bytes.saturating_sub(self.max),
+        }
+    }
+
+    fn stored(&self) -> u64 {
+        let progress = self.progress();
+        progress.bytes - self.first(progress)
+    }
+
+    fn keep(&self, file: &mut File, data: &[u8]) {
+        match self.keep {
+            Keep::First => self.keep_first(file, data),
+            Keep::Last => self.keep_last(file, data),
+        }
+    }
+
+    fn keep_last(&self, file: &File, data: &[u8]) {
+        self.progress.send_if_modified(|p| {
+            if p.closed {
+                return false;
+            }
+            let mut at = p.bytes;
+            for part in data.chunks(usize::try_from(self.max).unwrap_or(usize::MAX)) {
+                let place = at % self.max;
+                let room = usize::try_from(self.max - place).unwrap_or(usize::MAX);
+                let (head, tail) = part.split_at(part.len().min(room));
+                let written = file
+                    .write_all_at(head, place)
+                    .and_then(|()| file.write_all_at(tail, 0));
+                if written.is_err() {
+                    p.truncated = true;
+                    return true;
+                }
+                at += part.len() as u64;
+                p.bytes = at;
+            }
+            p.truncated |= p.bytes > self.max;
+            true
+        });
+    }
+
+    fn keep_first(&self, file: &mut File, mut data: &[u8]) {
         self.progress.send_if_modified(|p| {
             if p.closed || p.truncated {
                 return false;
@@ -150,6 +209,25 @@ impl Capture {
                 Ok(n) => self.keep(&mut file, &buf[..n]),
             }
         }
+        self.end();
+    }
+
+    async fn pump_terminal(self: Arc<Self>, master: Arc<AsyncFd<OwnedFd>>, mut file: File) {
+        let mut buf = vec![0; 64 * 1024];
+        let mut progress = self.progress.subscribe();
+        loop {
+            tokio::select! {
+                read = pty::read(&master, &mut buf) => match read {
+                    Ok(n) if n > 0 => self.keep(&mut file, &buf[..n]),
+                    _ => break,
+                },
+                _ = progress.wait_for(|p| p.closed) => break,
+            }
+        }
+        self.end();
+    }
+
+    fn end(&self) {
         self.progress.send_modify(|p| p.ended = true);
     }
 
@@ -161,15 +239,31 @@ impl Capture {
         self.progress.send_modify(|p| p.closed = true);
     }
 
-    fn read(&self, offset: u64, end: u64) -> std::io::Result<Vec<u8>> {
-        let len = (end - offset).min(MAX_CHUNK);
+    fn read(&self, offset: u64) -> std::io::Result<(u64, Vec<u8>, Progress)> {
+        let progress = self.progress.borrow();
+        let offset = offset.max(self.first(*progress));
+        let mut left = progress.bytes.saturating_sub(offset).min(MAX_CHUNK);
         let mut data = Vec::new();
-        if len > 0 {
+        if left > 0 {
             let mut file = File::open(&self.path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.take(len).read_to_end(&mut data)?;
+            let mut place = match self.keep {
+                Keep::First => offset,
+                Keep::Last => offset % self.max,
+            };
+            while left > 0 {
+                let len = match self.keep {
+                    Keep::First => left,
+                    Keep::Last => left.min(self.max - place),
+                };
+                file.seek(SeekFrom::Start(place))?;
+                if Read::by_ref(&mut file).take(len).read_to_end(&mut data)? as u64 != len {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                left -= len;
+                place = 0;
+            }
         }
-        Ok(data)
+        Ok((offset, data, *progress))
     }
 
     fn remove(&self) {
@@ -185,6 +279,7 @@ impl Job {
             stderr_bytes: err.bytes,
             stdout_truncated: out.truncated,
             stderr_truncated: err.truncated,
+            tty: self.tty.as_ref().map(|tty| tty.size()),
             ..self.status.clone()
         }
     }
@@ -193,7 +288,7 @@ impl Job {
         if self.status.output_removed {
             0
         } else {
-            self.out.progress().bytes + self.err.progress().bytes
+            self.out.stored() + self.err.stored()
         }
     }
 
@@ -206,6 +301,7 @@ impl Job {
 
 struct Started {
     pid: u32,
+    tty: Option<Arc<Terminal>>,
     exit: oneshot::Receiver<ExitStatus>,
 }
 
@@ -263,7 +359,12 @@ impl Jobs {
         let number = state.started;
         let capture = |stream: &str| {
             let path = shared.config.dir.join(format!("{number}.{stream}"));
-            Capture::new(path, shared.config.stream_max)
+            let keep = if req.tty.is_some() {
+                Keep::Last
+            } else {
+                Keep::First
+            };
+            Capture::new(path, shared.config.stream_max, keep)
         };
         let (out, err) = (capture("stdout"), capture("stderr"));
         let started = shared.spawn(&req, &out, &err).inspect_err(|_| {
@@ -284,6 +385,7 @@ impl Jobs {
             stop: Arc::clone(&stop),
             out: Arc::clone(&out),
             err: Arc::clone(&err),
+            tty: started.tty.clone(),
         };
         state.jobs.insert(key.clone(), job);
         shared.trim(&mut state, &key.0);
@@ -341,7 +443,7 @@ impl Jobs {
 
     pub async fn output(&self, req: JobOutputRequest) -> Result<JobOutputResponse, Status> {
         let key = (req.owner, req.id);
-        let capture = {
+        let (capture, tty) = {
             let state = lock(&self.0.state);
             let job = state.jobs.get(&key).ok_or_else(|| unknown(&key.1))?;
             if job.status.output_removed {
@@ -350,7 +452,8 @@ impl Jobs {
                     key.1
                 )));
             }
-            Arc::clone(if req.stderr { &job.err } else { &job.out })
+            let capture = if req.stderr { &job.err } else { &job.out };
+            (Arc::clone(capture), job.tty.clone())
         };
         if req.offset > capture.progress().bytes {
             return Err(Status::invalid_argument(format!(
@@ -362,15 +465,45 @@ impl Jobs {
         let mut changes = capture.progress.subscribe();
         let more = changes.wait_for(|p| p.bytes > req.offset || p.closed);
         let _ = tokio::time::timeout(wait(req.wait_ms), more).await;
-        let progress = capture.progress();
-        let data = capture
-            .read(req.offset, progress.bytes)
+        let (offset, data, progress) = capture
+            .read(req.offset)
             .map_err(|e| Status::internal(format!("read the output of job {:?}: {e}", key.1)))?;
         Ok(JobOutputResponse {
-            end: progress.closed && req.offset + data.len() as u64 == progress.bytes,
+            end: progress.closed && offset + data.len() as u64 == progress.bytes,
             truncated: progress.truncated,
             data,
+            offset,
+            tty: tty.map(|tty| tty.size()),
         })
+    }
+
+    pub async fn input(&self, req: JobInputRequest) -> Result<JobInputResponse, Status> {
+        let key = (req.owner, req.id);
+        let terminal = {
+            let state = lock(&self.0.state);
+            let job = state.jobs.get(&key).ok_or_else(|| unknown(&key.1))?;
+            let refuse = |why| Status::failed_precondition(format!("job {:?} {why}", key.1));
+            let tty = job.tty.as_ref().ok_or_else(|| refuse("has no terminal"))?;
+            if !job.status.running {
+                return Err(refuse("has finished"));
+            }
+            Arc::clone(tty)
+        };
+        let failed = |e: std::io::Error| {
+            Status::failed_precondition(format!("write to job {:?}: {e}", key.1))
+        };
+        if let Some(size) = req.resize {
+            terminal.resize(size).map_err(failed)?;
+        }
+        if !req.data.is_empty() {
+            tokio::time::timeout(self.0.config.input_grace, terminal.write(&req.data))
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded(format!("job {:?} does not read its input", key.1))
+                })?
+                .map_err(failed)?;
+        }
+        Ok(JobInputResponse {})
     }
 }
 
@@ -426,9 +559,6 @@ impl Shared {
     ) -> Result<Started, Status> {
         let failed = |e: std::io::Error| Status::failed_precondition(format!("cannot start: {e}"));
         std::fs::create_dir_all(&self.config.dir).map_err(failed)?;
-        let files = (out.create().map_err(failed)?, err.create().map_err(failed)?);
-        let pipe = || nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(|e| failed(e.into()));
-        let ((out_read, out_write), (err_read, err_write)) = (pipe()?, pipe()?);
         let mut cmd = Command::new(crate::exec::shell());
         cmd.arg("-lc")
             .arg(&req.cmd)
@@ -443,8 +573,14 @@ impl Shared {
                 .env("USER", &user.name)
                 .env("LOGNAME", &user.name);
         }
+        cmd.current_dir(crate::exec::cwd(&req.cwd));
+        if let Some(size) = req.tty {
+            return self.spawn_on_terminal(cmd, size, req, out, err);
+        }
+        let files = (out.create().map_err(failed)?, err.create().map_err(failed)?);
+        let pipe = || nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(|e| failed(e.into()));
+        let ((out_read, out_write), (err_read, err_write)) = (pipe()?, pipe()?);
         cmd.envs(&req.env)
-            .current_dir(crate::exec::cwd(&req.cwd))
             .stdin(Stdio::null())
             .stdout(Stdio::from(out_write))
             .stderr(Stdio::from(err_write))
@@ -454,16 +590,48 @@ impl Shared {
         }
         let out_read = Receiver::from_owned_fd(out_read).map_err(failed)?;
         let err_read = Receiver::from_owned_fd(err_read).map_err(failed)?;
+        let (pid, exit) = self.launch(cmd)?;
+        tokio::spawn(Arc::clone(out).pump(out_read, files.0));
+        tokio::spawn(Arc::clone(err).pump(err_read, files.1));
+        Ok(Started {
+            pid,
+            tty: None,
+            exit,
+        })
+    }
+
+    fn spawn_on_terminal(
+        &self,
+        mut cmd: Command,
+        size: PtySize,
+        req: &JobStartRequest,
+        out: &Arc<Capture>,
+        err: &Arc<Capture>,
+    ) -> Result<Started, Status> {
+        let file = out
+            .create()
+            .map_err(|e| Status::failed_precondition(format!("cannot start: {e}")))?;
+        cmd.env("TERM", pty::TERM).envs(&req.env);
+        let (terminal, master) = Terminal::open(&mut cmd, size, req.no_new_privs)?;
+        let (pid, exit) = self.launch(cmd)?;
+        tokio::spawn(Arc::clone(out).pump_terminal(master, file));
+        err.end();
+        Ok(Started {
+            pid,
+            tty: Some(Arc::new(terminal)),
+            exit,
+        })
+    }
+
+    fn launch(&self, cmd: Command) -> Result<(u32, oneshot::Receiver<ExitStatus>), Status> {
         let (tx, exit) = oneshot::channel();
         let pid = self
             .reaper
             .spawn(cmd, move |status| {
                 let _ = tx.send(status);
             })
-            .map_err(failed)?;
-        tokio::spawn(Arc::clone(out).pump(out_read, files.0));
-        tokio::spawn(Arc::clone(err).pump(err_read, files.1));
-        Ok(Started { pid, exit })
+            .map_err(|e| Status::failed_precondition(format!("cannot start: {e}")))?;
+        Ok((pid, exit))
     }
 
     async fn follow(
@@ -476,7 +644,7 @@ impl Shared {
         timeout_ms: u32,
     ) {
         let began = Instant::now();
-        let Started { pid, mut exit } = started;
+        let Started { pid, tty, mut exit } = started;
         let deadline = async {
             match timeout_ms {
                 0 => std::future::pending().await,
@@ -517,6 +685,9 @@ impl Shared {
             job.finished_at_ms = now_ms();
             job.duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         });
+        if let Some(tty) = tty {
+            tty.close();
+        }
         out.close();
         err.close();
         self.trim(&mut state, &key.0);
@@ -550,5 +721,12 @@ impl jobs_server::Jobs for Jobs {
         Self::output(self, req.into_inner())
             .await
             .map(Response::new)
+    }
+
+    async fn input(
+        &self,
+        req: Request<JobInputRequest>,
+    ) -> Result<Response<JobInputResponse>, Status> {
+        Self::input(self, req.into_inner()).await.map(Response::new)
     }
 }
