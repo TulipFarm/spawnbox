@@ -351,14 +351,61 @@ pub fn definitions() -> Value {
         },
         {
             "name": "volume_create",
-            "description": "Create a persistent named volume.",
+            "description": "Create a persistent named volume, empty or from a backup.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "size_gib": { "type": "integer" }
+                    "size_gib": { "type": "integer" },
+                    "from_backup": { "type": "string" }
                 },
                 "required": ["name"]
+            }
+        },
+        {
+            "name": "volume_backup",
+            "description": "Start a backup of a volume. Poll volume_backup_list until its state is ready.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "volume_backup_list",
+            "description": "List the backups of a volume, newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "volume_backup_delete",
+            "description": "Delete one backup of a volume.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "backup": { "type": "string" }
+                },
+                "required": ["name", "backup"]
+            }
+        },
+        {
+            "name": "volume_restore",
+            "description": "Replace all files of a volume with those of a backup. Poll volume_list until its state is ready.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "backup": { "type": "string" }
+                },
+                "required": ["name", "backup"]
             }
         },
         {
@@ -748,6 +795,51 @@ pub async fn dispatch(client: &SpawnboxClient, name: &str, args: Value) -> Resul
                 .delete(&format!("/volumes/{}", encode_segment(name)), None)
                 .await?;
             Ok(json!({ "name": name, "deleted": deleted }))
+        }
+        "volume_backup" => {
+            let name = req_str(&args, "name")?;
+            client
+                .post_json(
+                    &format!("/volumes/{}/backups", encode_segment(name)),
+                    &json!({}),
+                    None,
+                )
+                .await?
+                .ok_or_else(|| anyhow!("volume {name} not found"))
+        }
+        "volume_backup_list" => {
+            let name = req_str(&args, "name")?;
+            client
+                .get_json(&format!("/volumes/{}/backups", encode_segment(name)), None)
+                .await?
+                .ok_or_else(|| anyhow!("volume {name} not found"))
+        }
+        "volume_backup_delete" => {
+            let name = req_str(&args, "name")?;
+            let backup = req_str(&args, "backup")?;
+            let deleted = client
+                .delete(
+                    &format!(
+                        "/volumes/{}/backups/{}",
+                        encode_segment(name),
+                        encode_segment(backup)
+                    ),
+                    None,
+                )
+                .await?;
+            Ok(json!({ "backup": backup, "deleted": deleted }))
+        }
+        "volume_restore" => {
+            let name = req_str(&args, "name")?;
+            let backup = req_str(&args, "backup")?;
+            client
+                .post_json(
+                    &format!("/volumes/{}:restore", encode_segment(name)),
+                    &json!({ "backup": backup }),
+                    None,
+                )
+                .await?
+                .ok_or_else(|| anyhow!("volume {name} or backup {backup} not found"))
         }
         "template_list" => client
             .get_json("/templates", None)

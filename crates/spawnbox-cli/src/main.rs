@@ -353,6 +353,42 @@ pub enum VolumesCommand {
         name: String,
         #[arg(long)]
         size: Option<u32>,
+        #[arg(long, value_name = "BACKUP")]
+        from_backup: Option<String>,
+        #[arg(long, requires = "from_backup")]
+        wait: bool,
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+        #[arg(long)]
+        tenant: Option<String>,
+    },
+    Backup {
+        name: String,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+        #[arg(long)]
+        tenant: Option<String>,
+    },
+    Backups {
+        name: String,
+        #[arg(long)]
+        tenant: Option<String>,
+    },
+    Restore {
+        name: String,
+        backup: String,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+        #[arg(long)]
+        tenant: Option<String>,
+    },
+    RmBackup {
+        name: String,
+        backup: String,
         #[arg(long)]
         tenant: Option<String>,
     },

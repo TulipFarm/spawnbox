@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,6 +97,7 @@ pub struct BuildStore {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     url: String,
+    dir: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +135,7 @@ impl BackupWriter {
 
 impl BuildStore {
     pub fn open(url: &str) -> Result<Self> {
+        let mut dir = None;
         let (store, prefix): (Arc<dyn ObjectStore>, &str) =
             if let Some(rest) = url.strip_prefix("s3://") {
                 let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
@@ -145,9 +147,10 @@ impl BuildStore {
                     .build()
                     .with_context(|| format!("build store {url:?}"))?;
                 (Arc::new(s3), prefix)
-            } else if let Some(dir) = url.strip_prefix("file://") {
-                std::fs::create_dir_all(dir).with_context(|| format!("create {dir}"))?;
-                (Arc::new(LocalFileSystem::new_with_prefix(dir)?), "")
+            } else if let Some(path) = url.strip_prefix("file://") {
+                std::fs::create_dir_all(path).with_context(|| format!("create {path}"))?;
+                dir = Some(PathBuf::from(path));
+                (Arc::new(LocalFileSystem::new_with_prefix(path)?), "")
             } else {
                 bail!("build store {url:?} must start with s3:// or file://");
             };
@@ -155,6 +158,7 @@ impl BuildStore {
             store,
             prefix: Path::parse(prefix.trim_matches('/'))?,
             url: url.to_owned(),
+            dir,
         })
     }
 
@@ -373,6 +377,26 @@ impl BuildStore {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub async fn drop_unfinished_backup(&self, id: &str) -> Result<()> {
+        self.delete_backup(id).await?;
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let part = format!("{id}#");
+        let entries = match std::fs::read_dir(dir.join("backups")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&part) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn download(&self, key: &str, dir: &FsPath) -> Result<bool> {
@@ -876,8 +900,6 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn temp(name: &str) -> PathBuf {

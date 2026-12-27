@@ -2062,11 +2062,15 @@ impl Db {
         Ok(())
     }
 
-    pub fn interrupt_volume_work(&self, now: i64) -> Result<usize> {
+    pub fn interrupt_volume_work(&self, now: i64) -> Result<(Vec<String>, usize)> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let error = "the server stopped before this finished";
-        let backups = tx.execute(
+        let backups = tx
+            .prepare("SELECT id FROM volume_backups WHERE state = 'creating'")?
+            .query_map((), |row| row.get(0))?
+            .collect::<Result<Vec<String>>>()?;
+        tx.execute(
             "UPDATE volume_backups SET state = 'failed', error = ?1, finished_at = ?2
              WHERE state = 'creating'",
             params![error, now],
@@ -2076,7 +2080,7 @@ impl Db {
             [error],
         )?;
         tx.commit()?;
-        Ok(backups + restores)
+        Ok((backups, restores))
     }
 
     pub fn volume_gib(&self, tenant: &str) -> Result<u64> {
@@ -4796,8 +4800,11 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         db.begin_volume_restore("vol_3", "vbk_0").unwrap().unwrap();
-        assert_eq!(db.interrupt_volume_work(9).unwrap(), 3);
-        assert_eq!(db.interrupt_volume_work(9).unwrap(), 0);
+        assert_eq!(
+            db.interrupt_volume_work(9).unwrap(),
+            (vec!["vbk_1".to_string()], 2)
+        );
+        assert_eq!(db.interrupt_volume_work(9).unwrap(), (vec![], 0));
         let state = |id: &str| db.get_volume_by_id(id).unwrap().unwrap().state;
         assert_eq!(db.volume_work("vol_1").unwrap(), None);
         assert_eq!(state("vol_2"), VolumeState::Failed);

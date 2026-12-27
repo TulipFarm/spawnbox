@@ -20,7 +20,8 @@ scripts/build-artifacts.sh "$artifacts"
 cargo build --release --locked -p spawn-api
 api="$repo/target/release/spawn-api"
 
-sudo rm -rf "$data"
+sudo rm -rf "$data" "$data.store"
+mkdir -p "$data.store"
 key="$(sudo "$api" create-key --data-dir "$data")"
 pidfile="$data/server.pid"
 log="$(mktemp)"
@@ -195,6 +196,40 @@ python3 scripts/m1_smoke.py "$base" "$key" jobs-lost "$jobs_id" >/dev/null
 stop_server TERM
 leftovers
 echo "crash recovery: ok"
+
+extra=(--build-store "file://$data.store")
+backups_step() {
+  python3 scripts/m1_smoke.py "$base" "$key" backups-step "$1" "$data.backups.json" >/dev/null
+}
+start_server
+python3 scripts/m1_smoke.py "$base" "$key" backups | tee "$data.backups.json"
+for cut in backup new in-place; do
+  backups_step "start-$cut"
+  stop_server KILL
+  start_server
+  backups_step "cut-$cut"
+done
+stop_server KILL
+start_server
+backups_step cold
+kept="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["kept_backup"])' "$data.backups.json")"
+[[ "$(sudo find "$data.store/backups" -type f)" == "$data.store/backups/$kept" ]] ||
+  { echo "the store has more than one backup:" >&2; sudo find "$data.store/backups" -type f >&2; exit 1; }
+sudo python3 - "$data.store/backups/$kept" <<'PY'
+import sys
+with open(sys.argv[1], "r+b") as f:
+    at = f.seek(0, 2) // 2
+    f.seek(at)
+    byte = f.read(1)[0]
+    f.seek(at)
+    f.write(bytes([byte ^ 1]))
+PY
+backups_step damaged
+[[ -z "$(sudo find "$data.store/backups" -type f)" ]] || { echo "a deleted backup is still stored" >&2; exit 1; }
+stop_server TERM
+leftovers
+extra=()
+echo "volume backups: ok"
 
 tls="$(mktemp -d)"
 new_cert() {

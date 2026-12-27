@@ -2,7 +2,7 @@
 """End-to-end checks for the spawn-api HTTP API. Uses only the standard
 library. Prints a JSON report and exits non-zero on the first failed check.
 
-Usage: m1_smoke.py <base-url> <api-key> [api|templates|interactive|pause|jobs|egress|tenants|events|restart <build-id> <paused-id>|jobs-restart <id>|jobs-lost <id>]
+Usage: m1_smoke.py <base-url> <api-key> [api|templates|interactive|pause|jobs|egress|tenants|events|restart <build-id> <paused-id>|jobs-restart <id>|jobs-lost <id>|backups|backups-step <step> <report>]
   api          sandboxes, exec and limits (the default)
   templates    custom template builds and file access
   interactive  terminals, git clone and preview URLs (needs internet and
@@ -27,7 +27,13 @@ Usage: m1_smoke.py <base-url> <api-key> [api|templates|interactive|pause|jobs|eg
   restart    after a server restart: the template build from `templates`
              is still current and works, and the paused sandbox resumes
   jobs-restart  after a server restart: the job from `jobs` goes on
-  jobs-lost  after a server crash: the jobs from `jobs-restart` are lost"""
+  jobs-lost  after a server crash: the jobs from `jobs-restart` are lost
+  backups    volume backups: refusals, readers during a backup, restores to
+             a new volume and in place, tenants and events (needs a server
+             with --build-store); leaves the volume `smoke-kept` and a
+             backup of it for `backups-step`
+  backups-step  one step around a server crash or a damaged backup, with
+             the report of `backups`"""
 
 import base64
 import concurrent.futures
@@ -2180,6 +2186,269 @@ def volume_checks():
         check(f"delete volume {name}", status == 204, status)
     expect_error("deleted volume is gone", *request("GET", "/v1/volumes/smoke-data"), 404, "not_found")
 
+VOLUME_STOPPED = "the server stopped before this finished"
+
+def get_volume(name):
+    status, got = request("GET", f"/v1/volumes/{name}")
+    check(f"get volume {name}", status == 200, (status, got))
+    return got
+
+def mounted(name, path="/data", read_only=False, **fields):
+    return {"volumes": [{"volume": name, "path": path, "read_only": read_only}], **fields}
+
+def with_volume(name, cmd, read_only=False):
+    sid = create(mounted(name, read_only=read_only))["id"]
+    out = run(sid, cmd, timeout_s=300)
+    check(f"command on {name}", out["exit_code"] == 0, out)
+    status, _ = request("DELETE", f"/v1/sandboxes/{sid}")
+    check("delete the sandbox", status == 204, status)
+    return out["stdout"].strip()
+
+DIGEST = "cd /data && { find . -path ./lost+found -prune -o -printf '%p %y %m %u %s %l\\n' | grep -v '^. ' | sort; find . -type f -not -path './lost+found/*' | sort | xargs sha256sum; } | sha256sum"
+
+def digest(name):
+    return with_volume(name, DIGEST, read_only=True)
+
+def start_backup(name):
+    status, got = request("POST", f"/v1/volumes/{name}/backups")
+    check(f"start a backup of {name}", status == 202 and got["state"] == "creating" and got["finished_at"] is None, (status, got))
+    return got["id"]
+
+def wait_for(what, probe, busy, limit_s=180):
+    deadline = time.monotonic() + limit_s
+    while (got := probe())["state"] == busy:
+        check(f"{what} ends in time", time.monotonic() < deadline, got)
+        time.sleep(0.1)
+    return got
+
+def backup_done(name, backup, state="ready"):
+    def probe():
+        status, got = request("GET", f"/v1/volumes/{name}/backups/{backup}")
+        check("get backup", status == 200, (status, got))
+        return got
+    got = wait_for("backup", probe, "creating")
+    check(f"backup is {state}", got["state"] == state and got["finished_at"], got)
+    return got
+
+def restore(name, backup):
+    status, got = request("POST", f"/v1/volumes/{name}:restore", {"backup": backup})
+    check(f"start a restore of {name}", status == 202 and got["state"] == "restoring" and got["backup"] == backup, (status, got))
+    return got
+
+def restore_new(name, backup, **fields):
+    status, got = request("POST", "/v1/volumes", {"name": name, "from_backup": backup, **fields})
+    check(f"start a restore to {name}", status == 201 and got["state"] == "restoring" and got["backup"] == backup, (status, got))
+    return got
+
+def restored(name, state="ready"):
+    got = wait_for("restore", lambda: get_volume(name), "restoring")
+    check(f"volume {name} is {state}", got["state"] == state, got)
+    return got
+
+def delete_volume(name):
+    status, got = request("DELETE", f"/v1/volumes/{name}")
+    check(f"delete volume {name}", status == 204, (status, got))
+
+def backup_checks():
+    def refused(name, method, path, body=None, status=409, code="conflict"):
+        expect_error(name, *request(method, path, body), status, code)
+
+    status, kept = request("POST", "/v1/volumes", {"name": "smoke-kept", "size_gib": 1})
+    check("create the volume", status == 201 and kept["state"] == "ready" and kept["backup"] is None, (status, kept))
+    backups = "/v1/volumes/smoke-kept/backups"
+    refused("backup of a volume that was never mounted", "POST", backups)
+    refused("backup of an unknown volume", "POST", "/v1/volumes/nope/backups", status=404, code="not_found")
+    refused("get an unknown backup", "GET", f"{backups}/vbk_nope", status=404, code="not_found")
+    refused("restore an unknown backup", "POST", "/v1/volumes/smoke-kept:restore", {"backup": "vbk_nope"}, 404, "not_found")
+    refused("new volume from an unknown backup", "POST", "/v1/volumes", {"name": "x", "from_backup": "vbk_nope"}, 404, "not_found")
+    refused("restore without a backup", "POST", "/v1/volumes/smoke-kept:restore", {}, 400, "invalid_request")
+    status, got = request("GET", backups)
+    check("no backups yet", status == 200 and got == {"backups": []}, (status, got))
+
+    writer = create(mounted("smoke-kept", timeout_s=900))["id"]
+    out = run(
+        writer,
+        "cd /data && head -c 600M /dev/urandom > big && mkdir -p a/b && echo one > a/b/note && ln -s a/b/note link"
+        " && chmod 750 a && truncate -s 200M hole && echo end >> hole",
+        timeout_s=300,
+    )
+    check("fill the volume", out["exit_code"] == 0, out)
+    refused("backup under a running writer", "POST", backups)
+    pause(writer, "pause the writer")
+    refused("backup under a paused writer", "POST", backups)
+    status, _ = request("DELETE", f"/v1/sandboxes/{writer}")
+    check("delete the writer", status == 204, status)
+    before = digest("smoke-kept")
+
+    reader = create(mounted("smoke-kept", read_only=True))["id"]
+    first = start_backup("smoke-kept")
+    refused("second backup at once", "POST", backups)
+    refused("writer during a backup", "POST", "/v1/sandboxes", mounted("smoke-kept"))
+    refused("delete the volume during a backup", "DELETE", "/v1/volumes/smoke-kept")
+    refused("restore an unfinished backup", "POST", "/v1/volumes", {"name": "x", "from_backup": first})
+    status, got = request("GET", f"{backups}/{first}")
+    check("the refusals came during the backup", status == 200 and got["state"] == "creating", (status, got))
+    out = run(reader, "cat /data/a/b/note")
+    check("a reader works during a backup", out["stdout"] == "one\n", out)
+    second = create(mounted("smoke-kept", read_only=True))["id"]
+    status, got = request("GET", f"{backups}/{first}")
+    report["reader_started_during_backup"] = got["state"] == "creating"
+    done = backup_done("smoke-kept", first)
+    check("the backup says what it holds", done["volume"] == "smoke-kept" and done["volume_id"] == kept["id"]
+          and done["size_gib"] == 1 and done["error"] is None and 600 << 20 < done["stored_bytes"] < 700 << 20, done)
+    report["backup_s"] = round(stamp(done["finished_at"]) - stamp(done["created_at"]), 2)
+    refused("restore in place under readers", "POST", "/v1/volumes/smoke-kept:restore", {"backup": first})
+    for sid in (reader, second):
+        request("DELETE", f"/v1/sandboxes/{sid}")
+
+    with_volume("smoke-kept", "echo two > /data/a/b/note; rm /data/link; echo new > /data/new; sync")
+    refused("new volume with another size", "POST", "/v1/volumes", {"name": "x", "from_backup": first, "size_gib": 2}, 400, "invalid_request")
+    started = time.monotonic()
+    restore_new("smoke-copy", first)
+    refused("mount during a restore", "POST", "/v1/sandboxes", mounted("smoke-copy", read_only=True))
+    refused("delete the volume during a restore", "DELETE", "/v1/volumes/smoke-copy")
+    refused("delete the backup during a restore", "DELETE", f"{backups}/{first}")
+    refused("backup during a restore", "POST", "/v1/volumes/smoke-copy/backups")
+    restored("smoke-copy")
+    report["restore_s"] = round(time.monotonic() - started, 2)
+    check("the copy has the files of the backup", digest("smoke-copy") == before)
+    out = with_volume("smoke-copy", "echo mine >> /data/a/b/note; cat /data/a/b/note")
+    check("the copy is writable", out == "one\nmine", out)
+    out = with_volume("smoke-kept", "cat /data/a/b/note /data/new", read_only=True)
+    check("the first volume did not change", out == "two\nnew", out)
+    delete_volume("smoke-copy")
+
+    status, _ = request("POST", "/v1/volumes", {"name": "smoke-large", "size_gib": 2})
+    check("create a larger volume", status == 201, status)
+    refused("restore into another size", "POST", "/v1/volumes/smoke-large:restore", {"backup": first}, 400, "invalid_request")
+    delete_volume("smoke-large")
+
+    got = restore("smoke-kept", first)
+    check("an in-place restore keeps the volume", got["id"] == kept["id"], got)
+    refused("mount during an in-place restore", "POST", "/v1/sandboxes", mounted("smoke-kept", read_only=True))
+    restored("smoke-kept")
+    check("the volume is back as it was", digest("smoke-kept") == before)
+
+    names = [f"smoke-many-{i}" for i in range(4)]
+    for name in names:
+        restore_new(name, first)
+    refused("a fifth restore at once", "POST", "/v1/volumes", {"name": "smoke-many-4", "from_backup": first}, 503, "too_many_requests")
+    for name in names:
+        restored(name)
+        check(f"{name} is complete", digest(name) == before)
+        delete_volume(name)
+
+    stopped = start_backup("smoke-kept")
+    status, _ = request("DELETE", f"{backups}/{stopped}")
+    check("delete a backup while it is written", status == 204, status)
+    refused("a deleted backup is gone", "GET", f"{backups}/{stopped}", status=404, code="not_found")
+    with_volume("smoke-kept", "true")
+
+    status, _ = request("POST", "/v1/volumes", {"name": "smoke-gone", "size_gib": 1})
+    check("create a volume to lose", status == 201, status)
+    with_volume("smoke-gone", "echo saved > /data/f")
+    gone = start_backup("smoke-gone")
+    small = backup_done("smoke-gone", gone)
+    check("empty space is not stored", small["stored_bytes"] < 16 << 20, small)
+    delete_volume("smoke-gone")
+    status, got = request("GET", "/v1/volumes/smoke-gone/backups")
+    check("a backup outlives its volume", status == 200 and [b["id"] for b in got["backups"]] == [gone], (status, got))
+
+    status, got = request("POST", "/v1/tenants", {"id": "smoke-backups"})
+    check("create another tenant", status == 201, (status, got))
+    refused("another tenant restores the backup", "POST", "/v1/volumes",
+            {"name": "x", "from_backup": gone, "tenant": "smoke-backups"}, 404, "not_found")
+    refused("another tenant reads the backup", "GET", f"/v1/volumes/smoke-gone/backups/{gone}?tenant=smoke-backups", None, 404, "not_found")
+    refused("another tenant deletes the backup", "DELETE", f"/v1/volumes/smoke-gone/backups/{gone}?tenant=smoke-backups", None, 404, "not_found")
+    status, got = request("GET", "/v1/volumes/smoke-gone/backups?tenant=smoke-backups")
+    check("another tenant does not see the backup", status == 200 and got == {"backups": []}, (status, got))
+    status, _ = request("DELETE", "/v1/tenants/smoke-backups")
+    check("delete the other tenant", status in (200, 202, 204), status)
+
+    restore_new("smoke-gone", gone)
+    restored("smoke-gone")
+    check("a deleted volume comes back", with_volume("smoke-gone", "cat /data/f") == "saved")
+    delete_volume("smoke-gone")
+    status, _ = request("DELETE", f"/v1/volumes/smoke-gone/backups/{gone}")
+    check("delete a backup", status == 204, status)
+
+    for kind, want in (("volume.backed_up", 2), ("volume.restored", 7), ("volume.backup_deleted", 2)):
+        status, got = request("GET", f"/v1/events?type={kind}&limit=100")
+        check(f"{kind} events", status == 200 and len(got["events"]) == want, (status, got))
+
+    with_volume("smoke-kept", "echo later > /data/later")
+    report["kept_backup"] = first
+    report["kept_before"] = before
+    report["kept_now"] = digest("smoke-kept")
+
+def backup_step(step, saved):
+    with open(saved) as f:
+        saved = json.load(f)
+    first, before, now = saved["kept_backup"], saved["kept_before"], saved["kept_now"]
+    backups = "/v1/volumes/smoke-kept/backups"
+
+    if step == "start-backup":
+        start_backup("smoke-kept")
+    elif step == "cut-backup":
+        status, got = request("GET", backups)
+        cut = got["backups"][0]
+        check("a crash fails the backup", cut["id"] != first and cut["state"] == "failed" and cut["error"] == VOLUME_STOPPED, got)
+        expect_error("restore a failed backup", *request("POST", "/v1/volumes", {"name": "x", "from_backup": cut["id"]}), 409, "conflict")
+        check("the volume is free and unchanged", digest("smoke-kept") == now)
+        status, _ = request("DELETE", f"{backups}/{cut['id']}")
+        check("delete the failed backup", status == 204, status)
+    elif step == "start-new":
+        restore_new("smoke-cut", first)
+    elif step == "cut-new":
+        got = restored("smoke-cut", "failed")
+        check("a crash fails the restore", got["error"] == VOLUME_STOPPED, got)
+        expect_error("mount a volume that was not restored", *request("POST", "/v1/sandboxes", mounted("smoke-cut")), 409, "conflict")
+        restore("smoke-cut", first)
+        got = restored("smoke-cut")
+        check("a second restore works", got["error"] is None and digest("smoke-cut") == before, got)
+        delete_volume("smoke-cut")
+    elif step == "start-in-place":
+        restore("smoke-kept", first)
+    elif step == "cut-in-place":
+        got = restored("smoke-kept")
+        found = digest("smoke-kept")
+        check("a cut restore leaves the old or the restored files", got["error"] == VOLUME_STOPPED and found in (before, now), (got, found))
+        report["after_cut"] = "restored" if found == before else "old"
+        restore("smoke-kept", first)
+        got = restored("smoke-kept")
+        check("the restore works again", got["error"] is None and digest("smoke-kept") == before, got)
+        sid = persistent_sandbox(**mounted("smoke-kept"))
+        run(sid, "echo later > /data/later; sync")
+        report["cold_id"] = sid
+    elif step == "cold":
+        status, got = request("GET", "/v1/sandboxes?state=cold")
+        sid = next(s["id"] for s in got["sandboxes"] if any(v["volume"] == "smoke-kept" for v in s["volumes"]))
+        backup = start_backup("smoke-kept")
+        expect_error("a cold writer can not wake during a backup", *request("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true"}), 409, "conflict")
+        check("it is still cold", get_sandbox(sid)["state"] == "cold")
+        backup_done("smoke-kept", backup)
+        out = run(sid, "cat /data/later")
+        check("it wakes after the backup", out["stdout"] == "later\n", out)
+        status, _ = request("DELETE", f"/v1/sandboxes/{sid}")
+        check("delete the persistent sandbox", status == 204, status)
+        status, _ = request("DELETE", f"{backups}/{backup}")
+        check("delete the backup", status == 204, status)
+    elif step == "damaged":
+        was = digest("smoke-kept")
+        restore("smoke-kept", first)
+        got = restored("smoke-kept")
+        check("a damaged backup does not touch the volume", "damaged" in (got["error"] or "") and digest("smoke-kept") == was, got)
+        restore_new("smoke-bad", first)
+        got = restored("smoke-bad", "failed")
+        check("a damaged backup makes no volume", "damaged" in got["error"], got)
+        expect_error("mount the failed volume", *request("POST", "/v1/sandboxes", mounted("smoke-bad")), 409, "conflict")
+        delete_volume("smoke-bad")
+        status, _ = request("DELETE", f"{backups}/{first}")
+        check("delete the damaged backup", status == 204, status)
+        delete_volume("smoke-kept")
+    else:
+        sys.exit(f"unknown step {step!r}")
+
 def run_as(key, sandbox_id, cmd):
     status, body = request("POST", f"/v1/sandboxes/{sandbox_id}/exec", {"cmd": cmd}, key=key)
     check(f"exec {cmd[:40]!r} returns 200", status == 200, (status, body))
@@ -2209,6 +2478,10 @@ elif MODE == "usage":
     usage_checks()
 elif MODE == "volumes":
     volume_checks()
+elif MODE == "backups":
+    backup_checks()
+elif MODE == "backups-step":
+    backup_step(sys.argv[4], sys.argv[5])
 elif MODE == "restart":
     restart_checks(sys.argv[4], sys.argv[5])
 else:

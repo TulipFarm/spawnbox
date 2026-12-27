@@ -647,8 +647,11 @@ async fn run(
             json!({ "reason": "server_restarted" }),
         );
     }
+    let mut cut_backups = Vec::new();
     if !matches!(role, Role::Worker(_)) {
-        let stopped = db.interrupt_volume_work(now_ms())?;
+        let restores;
+        (cut_backups, restores) = db.interrupt_volume_work(now_ms())?;
+        let stopped = cut_backups.len() + restores;
         if stopped > 0 {
             eprintln!("{stopped} volume backups and restores from the last run did not finish");
         }
@@ -717,6 +720,15 @@ async fn run(
         }
         None => None,
     };
+    if let Some(store) = build_store.clone().filter(|_| !cut_backups.is_empty()) {
+        tokio::spawn(async move {
+            for id in cut_backups {
+                if let Err(error) = store.drop_unfinished_backup(&id).await {
+                    eprintln!("delete the object of backup {id}: {error:#}");
+                }
+            }
+        });
+    }
     let backups = Backups::new(build_store.clone());
     let wait_for_base = args.database_url.is_none()
         || !db

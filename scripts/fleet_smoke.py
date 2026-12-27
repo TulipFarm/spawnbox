@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""End-to-end checks for repeated creates and for background jobs on a fleet of
-two real hosts. Uses only the standard library. Prints a JSON report and exits
+"""End-to-end checks for repeated creates, background jobs and volume backups on
+a fleet of two real hosts. Uses only the standard library. Prints a JSON report and exits
 non-zero on the first failed check.
 
 It starts a gVisor primary on one host and a Firecracker worker on the other
@@ -161,6 +161,7 @@ class Fleet:
         self.primary = Host(args, args.primary, args.primary_address)
         self.worker = Host(args, args.worker, args.worker_address)
         self.data = "/var/tmp/spawnbox-fleet-smoke"
+        self.store = "/var/tmp/spawnbox-fleet-store"
         self.tunnel = None
         self.key = None
         self.worker_bin = args.bin
@@ -179,6 +180,7 @@ class Fleet:
             *self.argv(self.args.bin, "gvisor"), "--listen", "127.0.0.1:18080",
             "--preview-listen", "127.0.0.1:18081", "--warm-pool-memory-pct", "0",
             "--fleet-listen", f"{self.primary.address}:7443", "--persistent-placement", "any",
+            "--build-store", f"file://{self.store}",
         ])
         until("primary answers", 180, self.healthy)
 
@@ -199,7 +201,7 @@ class Fleet:
     def clean(self):
         for host in (self.worker, self.primary):
             host.stop("sbx-fleet")
-            host.run(f"sudo rm -rf {self.data}")
+            host.run(f"sudo rm -rf {self.data} {self.store} && sudo mkdir -p {self.store}")
         self.worker.stop("sbx-proxy")
 
     def up(self, worker_bin):
@@ -507,6 +509,7 @@ def old_worker(f, new_bin):
     report["old_worker_job"] = [status, got]
     check("old worker: a job is refused", status in (404, 409), (status, got))
     kept.done(sid)
+    kept, backup, was = copies(f, node["id"], "old-vol")
     lost = Case(f, "old-lost", "fc")
     f.proxy("lose-once")
     status, got = lost.create()
@@ -522,6 +525,9 @@ def old_worker(f, new_bin):
     on_worker(f, node["id"])
     lost_reply(f, node["id"], "upgraded")
     jobs(f, node["id"])
+    kept.restore(backup)
+    kept.restored()
+    check("old worker: a backup from before the upgrade restores", kept.digest() == was)
 
 
 class Job:
@@ -641,6 +647,163 @@ def jobs(f, node):
     c.done(sid)
 
 
+class Volume:
+    def __init__(self, fleet, node, name):
+        self.f = fleet
+        self.node = node
+        self.name = name
+
+    def path(self, rest=""):
+        return f"/v1/volumes/{self.name}{rest}?tenant=fc"
+
+    def make(self, **fields):
+        status, got = self.f.call("POST", "/v1/volumes", {"name": self.name, "tenant": "fc", **fields})
+        check(f"{self.name}: make the volume", status == 201, (status, got))
+        return got
+
+    def get(self):
+        status, got = self.f.call("GET", self.path())
+        check(f"{self.name}: get the volume", status == 200, (status, got))
+        return got
+
+    def run(self, cmd):
+        c, sid = sandbox(self.f, self.node, self.name, volumes=[{"volume": self.name, "path": "/data"}])
+        status, got = self.f.call("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": cmd, "timeout_s": 300})
+        check(f"{self.name}: run a command", status == 200 and got["exit_code"] == 0, (status, got))
+        c.done(sid)
+        return got["stdout"]
+
+    def digest(self):
+        return self.run("cd /data && find . -type f -not -path './lost+found/*' | sort | xargs sha256sum | sha256sum")
+
+    def back_up(self):
+        status, got = self.f.call("POST", self.path("/backups"))
+        check(f"{self.name}: start a backup", status == 202 and got["state"] == "creating", (status, got))
+        return got["id"]
+
+    def backed_up(self, backup, state="ready", limit_s=120):
+        def probe():
+            status, got = self.f.call("GET", self.path(f"/backups/{backup}"))
+            return got if status == 200 and got["state"] != "creating" else None
+        got = until(f"{self.name}: the backup ends", limit_s, probe)
+        check(f"{self.name}: the backup is {state}", got["state"] == state, got)
+        return got
+
+    def restore(self, backup):
+        status, got = self.f.call("POST", self.path(":restore"), {"backup": backup})
+        check(f"{self.name}: start a restore", status == 202 and got["state"] == "restoring", (status, got))
+
+    def restored(self, state="ready", limit_s=120):
+        got = until(f"{self.name}: the restore ends", limit_s, lambda: (
+            lambda v: v if v["state"] != "restoring" else None)(self.get()))
+        check(f"{self.name}: the volume is {state}", got["state"] == state, got)
+        return got
+
+    def delete(self):
+        status, got = self.f.call("DELETE", self.path())
+        check(f"{self.name}: delete the volume", status == 204, (status, got))
+
+
+FILL = "head -c 600M /dev/urandom > /data/big && echo one > /data/note && sync"
+
+
+def copies(f, node, name):
+    v = Volume(f, node, name)
+    v.make(size_gib=1)
+    v.run(FILL)
+    was = v.digest()
+    backup = v.back_up()
+    got = v.backed_up(backup)
+    check(f"{name}: the backup is of the worker's backend", got["backend"] == "firecracker", got)
+    copy = Volume(f, node, f"{name}-copy")
+    copy.make(from_backup=backup)
+    got = copy.restored()
+    check(f"{name}: the copy is on the worker", got["node"] == node, got)
+    check(f"{name}: the copy has the same files", copy.digest() == was)
+    copy.delete()
+    v.run("echo two > /data/note; sync")
+    v.restore(backup)
+    v.restored()
+    check(f"{name}: an in-place restore brings the files back", v.digest() == was)
+    return v, backup, was
+
+
+def backups(f, node):
+    v, backup, was = copies(f, node, "vol")
+
+    cut = v.back_up()
+    f.worker.stop("sbx-fleet", "KILL")
+    got = v.backed_up(cut, "failed")
+    report["backup_after_worker_crash"] = got["error"]
+    until("vol: the worker is down", 90, lambda: f.node()["state"] == "down")
+    status, got = f.call("POST", v.path("/backups"))
+    check("vol: no backup without its host", status == 503 and code(got) == "volume_unavailable", (status, got))
+    fresh = Volume(f, node, "vol-fresh")
+    status, got = f.call("POST", "/v1/volumes", {"name": "vol-fresh", "tenant": "fc", "from_backup": backup})
+    check("vol: no restore without a fitting host", status == 503 and code(got) == "no_capacity", (status, got))
+    f.start_worker()
+    f.ready()
+    check("vol: the volume is unchanged", v.digest() == was)
+
+    fresh.make(from_backup=backup)
+    f.worker.stop("sbx-fleet", "KILL")
+    got = fresh.restored("failed")
+    report["restore_after_worker_crash"] = got["error"]
+    f.start_worker()
+    f.ready()
+    fresh.restore(backup)
+    fresh.restored()
+    check("vol-fresh: a second restore works", fresh.digest() == was)
+    fresh.delete()
+
+    v.restore(backup)
+    f.worker.stop("sbx-fleet", "KILL")
+    got = v.restored()
+    check("vol: a cut in-place restore says so", got["error"], got)
+    f.start_worker()
+    f.ready()
+    check("vol: a cut in-place restore leaves whole files", v.digest() == was)
+
+    cut = v.back_up()
+    f.primary.stop("sbx-fleet", "KILL")
+    f.start_primary()
+    f.ready()
+    v.backed_up(cut, "failed")
+    check("vol: the volume is free after a primary crash", v.digest() == was)
+    v.restore(backup)
+    f.primary.stop("sbx-fleet", "KILL")
+    f.start_primary()
+    f.ready()
+    got = v.restored()
+    check("vol: a primary crash ends the restore", got["error"], got)
+    check("vol: the files are whole after a primary crash", v.digest() == was)
+
+    status, got = f.call("POST", f"/v1/nodes/{node}:drain")
+    check("vol: drain the worker", status in (200, 202), (status, got))
+    status, got = f.call("POST", "/v1/volumes", {"name": "vol-fresh", "tenant": "fc", "from_backup": backup})
+    check("vol: no new volume on a draining host", status == 503 and code(got) == "no_capacity", (status, got))
+    again = v.back_up()
+    v.backed_up(again)
+    status, got = f.call("POST", f"/v1/nodes/{node}:undrain")
+    check("vol: undrain the worker", status == 200, (status, got))
+    f.ready()
+
+    v.delete()
+    status, got = f.call("GET", v.path("/backups"))
+    check("vol: its backups are kept", status == 200 and {backup, again} <= {b["id"] for b in got["backups"]}, got)
+    v.make(from_backup=backup)
+    v.restored()
+    check("vol: the deleted volume is back", v.digest() == was)
+    v.delete()
+    left = f.worker.run(f"sudo ls {f.data}/volumes")
+    check("vol: no volume file is left on the worker", left == "", left)
+    for b in got["backups"]:
+        status, reply = f.call("DELETE", v.path(f"/backups/{b['id']}"))
+        check("vol: delete a backup", status == 204, (status, reply))
+    left = f.primary.run(f"sudo find {f.store}/backups -type f")
+    check("vol: the store is empty", left == "", left)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--primary", required=True, help="ssh target of the primary")
@@ -649,7 +812,7 @@ def main():
     p.add_argument("--worker-address", required=True, help="private IP address of the worker")
     p.add_argument("--bin", required=True, help="path of spawn-api on both hosts")
     p.add_argument("--old-worker-bin", help="path of an older spawn-api on the worker")
-    p.add_argument("--only", choices=["creates", "jobs"], help="run only these checks")
+    p.add_argument("--only", choices=["creates", "jobs", "backups"], help="run only these checks")
     p.add_argument("--artifacts", required=True, help="path of the artifacts on both hosts")
     p.add_argument("--ssh-config", help="ssh config file")
     p.add_argument("--port", type=int, default=28080, help="local port for the tunnel to the API")
@@ -663,7 +826,7 @@ def main():
         f.up(args.bin)
         make_tenant(f)
         node = f.ready()["id"]
-        if args.only != "jobs":
+        if args.only in (None, "creates"):
             on_worker(f, node)
             lost_reply(f, node, "lost")
             lost_reply(f, node, "lost-persistent", persistent=True, timeout_s=None)
@@ -674,8 +837,10 @@ def main():
             worker_restart(f)
             worker_down(f)
             local_crash(f, node)
-        if args.only != "creates":
+        if args.only in (None, "jobs"):
             jobs(f, node)
+        if args.only in (None, "backups"):
+            backups(f, node)
         f.clean()
     finally:
         if f.tunnel:

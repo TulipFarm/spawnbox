@@ -26,7 +26,7 @@ this format: `{"error": {"code", "message", "request_id", "retryable"}}`.
 | `stale_route` | 409 | Yes | Forward listener only: the sandbox moved or started again on another host. |
 | `sandbox_paused` | 503 | No | Forward listener only: the sandbox is paused and `X-Spawnbox-Wake: never` was set. |
 | `wake_busy` | 503 | Yes | Forward listener only: the host wakes too many sandboxes now. The response has `Retry-After: 5`. |
-| `too_many_requests` | 503 | Yes | Forward listener only: the sandbox has too many requests in flight. The response has `Retry-After: 1`. |
+| `too_many_requests` | 503 | Yes | The forward listener has too many requests in flight for the sandbox. The response has `Retry-After: 1`. Also: too many volume backups and restores run at the same time. |
 | `not_ready` | 503 | Yes | Forward listener only: the service on the port is not healthy after 30 s. |
 | `upstream_timeout` | 504 | No | Forward listener only: the wake or the app took too long. |
 | `upstream_unreachable` | 502 | No | Forward listener only: nothing answers on the port in the sandbox. |
@@ -687,11 +687,13 @@ switch the endpoint to the new one. Gateways send requests to
 ### Volumes
 
 - `POST /v1/volumes` creates a volume. Fields: `name`, `size_gib` (1 to
-  1024, default 10), `tenant`. A name has 1 to 63 characters: `a-z`,
-  `0-9` and `-`. It cannot start with `-`.
+  1024, default 10), `tenant`, `from_backup`. A name has 1 to 63
+  characters: `a-z`, `0-9` and `-`. It cannot start with `-`.
 - `GET /v1/volumes` lists volumes. `GET /v1/volumes/{name}` gets one
-  volume. The response shows `size_gib`, `backend`, `node` and `mounts`:
-  the sandboxes that use the volume.
+  volume. The response shows `size_gib`, `backend`, `node`, `mounts` (the
+  sandboxes that use the volume), `state`, `backup` and `error`.
+- `state` is `ready`, `restoring` or `failed`. You can mount a volume only
+  when it is `ready`.
 - `DELETE /v1/volumes/{name}` deletes a volume and its data. If a sandbox
   uses the volume, the response is `409`. Delete the sandbox first.
 - To mount volumes, add `volumes` to `POST /v1/sandboxes`. Each item has
@@ -702,6 +704,68 @@ switch the endpoint to the new one. Gateways send requests to
 - Spawnbox makes the disk of a volume when a sandbox mounts it the first
   time. The disk uses space on the host only for the data in it.
 - Usage shows the full `size_gib` of each volume as disk use.
+
+### Volume backups
+
+A volume backup is an encrypted copy of a volume in the object store of
+`--build-store`. Without that flag, the calls to back up and restore give
+`409`.
+
+| Call | Function |
+| --- | --- |
+| `POST /v1/volumes/{name}/backups` | Start a backup. The response is `202` with the backup. |
+| `GET /v1/volumes/{name}/backups` | List the backups of a volume, the newest first. This also works after you delete the volume. |
+| `GET /v1/volumes/{name}/backups/{id}` | Get one backup. |
+| `DELETE /v1/volumes/{name}/backups/{id}` | Delete a backup, also one that is not finished. The response is `204`. |
+| `POST /v1/volumes` with `from_backup` | Make a new volume from a backup. The response is `201` with `state` `restoring`. |
+| `POST /v1/volumes/{name}:restore` with `{"backup": "vbk_..."}` | Replace the content of a volume. The volume keeps its ID. The response is `202`. |
+
+An org key selects the tenant with `?tenant=`, or with the field `tenant`
+in `POST /v1/volumes`.
+
+A backup shows `id`, `volume`, `volume_id`, `tenant`, `size_gib`,
+`backend`, `state`, `stored_bytes`, `error`, `created_at` and
+`finished_at`. `state` is `creating`, `ready` or `failed`. Only a `ready`
+backup can be restored.
+
+Rules for a backup:
+
+- No running or paused sandbox can have the volume mounted to write. If
+  one does, the response is `409`. Sandboxes that mount it to read only,
+  and `cold` sandboxes, do not stop a backup.
+- During the backup, no sandbox can start to write to the volume. A `cold`
+  sandbox that writes to it cannot start until the backup ends.
+- A volume that was never mounted has no disk yet, so you cannot back it
+  up. The response is `409`.
+
+Rules for a restore:
+
+- The new volume has the size of the backup. A different `size_gib` gives
+  `400`. An in-place restore needs a volume of the same size.
+- A restored volume works only with the backend of the backup, Firecracker
+  or gVisor. If no host has that backend, the response is
+  `503 no_capacity` on a fleet and `409` on a single host.
+- For an in-place restore, no running or paused sandbox can have the
+  volume mounted, also not to read only.
+- Spawnbox checks the full backup before it changes the volume. If an
+  in-place restore fails, the volume is `ready` with an `error`, and its
+  content is all from before the restore or all from the backup. If a new
+  volume cannot be filled, it is `failed`. Restore into it again, or
+  delete it.
+
+Limits:
+
+- At most 4 backups and restores run at the same time. One more gives
+  `503 too_many_requests`.
+- If the server stops during a backup, the backup becomes `failed`. The
+  same rules as above apply to a restore that the server did not finish.
+- A backup needs the secrets key of the server that made it. Keep the key
+  safe: refer to [The keys](backup-restore.md#the-keys).
+- Backups are not in the usage data, and `volume_storage_gib` does not
+  count them. Spawnbox does not delete old backups.
+- You cannot delete a tenant that has volume backups.
+- On S3, add a lifecycle rule that deletes incomplete multipart uploads.
+  They can stay when a server stops during a backup.
 
 ### Tenants and keys
 
@@ -782,7 +846,9 @@ switch the endpoint to the new one. Gateways send requests to
   - `net.dns` (with `name`, `type`, `verdict`, `rcode`, `answers` and
     `duration_ms`)
   - `secret.injected` (without the value)
-  - `volume.created`, `volume.deleted`
+  - `volume.created`, `volume.deleted`, `volume.backed_up`,
+    `volume.backup_failed`, `volume.backup_deleted`, `volume.restored`,
+    `volume.restore_failed`
   - `sandbox.drain_started`, `sandbox.drained`
   - `endpoint.created`, `endpoint.switched`, `endpoint.deleted`
   - changes to tenants, keys, secrets and templates, such as

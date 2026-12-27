@@ -63,7 +63,7 @@ To see all the flags, type `/opt/spawnbox/bin/spawn-api serve --help`.
 | `--events-output-bytes` | 65536 | Bytes of output kept in `exec.finished` |
 | `--warm-pool-memory-pct` | 10 | Percent of host memory for warm VMs. `0` turns warm pools off. |
 | `--warm-pool-min` | 1 | Minimum number of warm VMs for `base` |
-| `--build-store` | None | Object store for builds: `s3://bucket/prefix` or `file:///path`. Refer to [Keep builds in an object store](#keep-builds-in-an-object-store). |
+| `--build-store` | None | Object store for template builds and [volume backups](api-reference.md#volume-backups): `s3://bucket/prefix` or `file:///path`. Refer to [Keep builds in an object store](#keep-builds-in-an-object-store). |
 | `--build-cache-gib` | 0 | Maximum disk for builds on the host. `0` means no limit. Needs `--build-store`. |
 | `--otlp-endpoint` | None | OpenTelemetry collector for events and traces. You can also use `OTEL_EXPORTER_OTLP_ENDPOINT`. |
 | `--metrics-listen` | None | Address for Prometheus metrics at `/metrics`, for example `127.0.0.1:9464`. It has no authentication. Refer to [See metrics in Prometheus](#see-metrics-in-prometheus). |

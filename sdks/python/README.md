@@ -189,10 +189,15 @@ Each per-sandbox method also exists on the sync `SpawnboxClient` with `sandbox_i
 
 | Method | Returns | Description |
 | --- | --- | --- |
-| `create_volume(name, *, size_gib=None)` | `dict[str, Any]` | Create a persistent volume |
+| `create_volume(name, *, size_gib=None, from_backup=None)` | `dict[str, Any]` | Create a persistent volume, empty or from a backup |
 | `list_volumes()` | `Any` | List volumes |
 | `get_volume(name)` | `dict[str, Any] \| None` | Get a volume, or `None` if `404` |
 | `delete_volume(name)` | `bool` | Delete a volume (`False` if `404`) |
+| `create_volume_backup(name)` | `dict[str, Any]` | Start a backup. Poll `get_volume_backup` until `state` is `ready` or `failed` |
+| `list_volume_backups(name)` | `dict[str, Any]` | List the backups, the newest first |
+| `get_volume_backup(name, backup_id)` | `dict[str, Any] \| None` | Get a backup, or `None` if `404` |
+| `delete_volume_backup(name, backup_id)` | `bool` | Delete a backup (`False` if `404`) |
+| `restore_volume(name, backup_id)` | `dict[str, Any]` | Replace the content of a volume. Poll `get_volume` until `state` is `ready` |
 | `list_templates()` | `Any` | List templates |
 | `get_template(name)` | `dict[str, Any] \| None` | Get a template, or `None` if `404` |
 | `put_template(spec)` | `dict[str, Any]` | Create or update a template |

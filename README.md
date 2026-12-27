@@ -141,7 +141,7 @@ These functions operate now:
 | More than one host | Add worker hosts to one primary host. Clients use only the primary. The primary puts each sandbox on the host that has the most free space. Drain a worker to move its sandboxes to other hosts. Add an edge that sends commands, terminals, files and previews directly to the correct host. |
 | Build store | Keep template builds in an S3-compatible object store. Get a build from the store instead of building it again. Build each template on one host only: the other hosts wait and get it from the store. Set a limit for the disk that builds use. On a Firecracker host, start a sandbox before all of its memory is on the host. |
 | Two backends | Run sandboxes in Firecracker microVMs on hosts with KVM. Run them in gVisor on hosts without KVM, for example usual cloud VMs. A tenant can require microVMs. |
-| Volumes | Keep files after a sandbox ends. Mount the same volume in the next sandbox. Mount one volume in many sandboxes to read only. |
+| Volumes | Keep files after a sandbox ends. Mount the same volume in the next sandbox. Mount one volume in many sandboxes to read only. Back up a volume to the build store and restore it, on the same host or a different one. |
 | Pause and resume | Save the memory, processes and files of a sandbox to disk. Resume in approximately 65 ms. An idle sandbox pauses automatically. A new request resumes it. |
 | Persistent sandboxes | Keep a sandbox until you delete it. If its VM is lost, the next request starts it again from its template, with the same ID, env, secrets, volumes and ports. One host only. |
 | Fork and snapshot | Start up to 16 copies of a running sandbox, with its memory, processes, files, and any read-only volumes, in less than 1 s. Save a running sandbox as a new template. The sandbox continues to run. |
@@ -418,6 +418,11 @@ spawnbox templates build ./py.json            # same body as POST /v1/templates
 spawnbox templates build .devcontainer/devcontainer.json --devcontainer --name web
 spawnbox secrets set openai --hosts api.openai.com --env OPENAI_API_KEY
 spawnbox volumes create work --size 5         # a 5 GiB volume
+spawnbox volumes backup work --wait           # print the ID of the backup
+spawnbox volumes backups work
+spawnbox volumes create work2 --from-backup BACKUP --wait
+spawnbox volumes restore work BACKUP --wait   # replace the content of work
+spawnbox volumes rm-backup work BACKUP
 spawnbox create -v work:/data                 # mount it at /data
 spawnbox create -v work:/data:ro              # mount it to read only
 spawnbox tenants create acme
@@ -979,8 +984,45 @@ Rules:
 - A volume works only with the backend of the first sandbox that mounted
   it: Firecracker or gVisor.
 
-> **CAUTION:** A volume is on the disk of one host. Spawnbox does not
-> make a backup copy. If you lose the host, you lose the volume.
+> **CAUTION:** A volume is on the disk of one host. If you lose the host,
+> you lose the volume. Back up the volumes that you must not lose.
+
+#### Back up a volume
+
+Backups need an object store. Start the server with
+`--build-store s3://bucket/prefix` first.
+
+1. Make sure that no running or paused sandbox writes to the volume. Then
+   start a backup:
+
+   ```sh
+   K=$(curl -s -H "$A" -X POST $B/volumes/work/backups | jq -r .id)
+   ```
+
+2. Get the backup until its `state` is `ready`:
+
+   ```sh
+   curl -s -H "$A" $B/volumes/work/backups/$K
+   ```
+
+3. Make a new volume from the backup:
+
+   ```sh
+   curl -s -H "$A" $B/volumes -d "{\"name\": \"work-2\", \"from_backup\": \"$K\"}"
+   ```
+
+   Or put the content of the backup back into the same volume:
+
+   ```sh
+   curl -s -H "$A" $B/volumes/work:restore -d "{\"backup\": \"$K\"}"
+   ```
+
+   You can mount the volume when its `state` is `ready`.
+
+A backup stays when you delete the volume. Spawnbox makes a backup only
+when you ask for it, and keeps it until you delete it. Refer to
+[Volume backups](docs/api-reference.md#volume-backups) for the rules, and
+to [Backup and restore](docs/backup-restore.md) for the database and keys.
 
 ### Control network access
 
@@ -1114,6 +1156,8 @@ Prometheus adds the `instance` label.
 | `spawnbox_cold_starts_total` (counter) | `result` (`ok` or an error code) | Cold starts of persistent sandboxes on this host, by result |
 | `spawnbox_cold_start_seconds` (histogram) | None | Time of each cold start that worked |
 | `spawnbox_leader_term` (gauge) | `holder` (this host's ID) | The term of the database lease this server holds as the primary. Only the leader shows it. It goes up each time a primary takes the lease: at a failover, and when the same primary restarts. A new `holder` means another host took over. |
+| `spawnbox_volume_backups_total` (counter) | `result` (`ok`, `failed`) | Volume backups that ended, on a primary or a single host |
+| `spawnbox_volume_restores_total` (counter) | `result` (`ok`, `failed`) | Volume restores that ended, on a primary or a single host |
 | `spawnbox_data_dir_available_bytes`, `spawnbox_data_dir_size_bytes` (gauges) | None | Free space and size of the file system of `--data-dir` |
 | `spawnbox_start_time_seconds` (gauge) | None | When this server process started, in seconds since the Unix epoch. It changes at each restart. |
 | `spawnbox_forward_requests_total` (counter) | `code` (`ok` or an error code) | Requests on the forward listener, by result |

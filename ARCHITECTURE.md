@@ -599,6 +599,12 @@ flowchart LR
 - **Usage.** The full `size_gib` counts as disk, each hour, with the
   volume ID as the usage key. The `volume_storage_gib` quota caps the sum
   per tenant.
+- **Backups.** `volume_backups` holds one row for each backup. The host
+  that has the volume reads its file, and the primary seals it in chunks
+  of up to 1 MiB and streams it to `<prefix>/backups/<id>` in the build
+  store. A restore writes a new file, checks every chunk, and then renames
+  it over the old one. A `restoring` volume cannot be mounted. Refer to
+  [ADR-0005](docs/adr/0005-volume-backups.md).
 
 ## Hosts without KVM: gVisor
 

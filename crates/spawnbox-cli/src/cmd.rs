@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Method, StatusCode};
@@ -925,18 +925,135 @@ fn volume_mount(text: &str) -> Result<Value> {
     Ok(json!({ "volume": name, "path": path, "read_only": read_only }))
 }
 
+const COPY_POLL: Duration = Duration::from_secs(1);
+
+async fn wait_copy(api: &Api, path: &str, busy: &str, timeout: u64) -> Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    loop {
+        let got = api.get(path).await?;
+        if got["state"] != busy {
+            return Ok(got);
+        }
+        if Instant::now() >= deadline {
+            bail!("not finished after {timeout} s; it goes on in the server");
+        }
+        tokio::time::sleep(COPY_POLL).await;
+    }
+}
+
+fn copy_result(out: &Out, got: &Value, done: impl FnOnce() -> String) -> i32 {
+    if let Some(error) = got["error"].as_str() {
+        out.show(got, || format!("failed: {error}"));
+        return 1;
+    }
+    out.show(got, done);
+    0
+}
+
 async fn volumes(api: &Api, out: &Out, command: VolumesCommand) -> Result<i32> {
     match command {
-        VolumesCommand::Create { name, size, tenant } => {
+        VolumesCommand::Create {
+            name,
+            size,
+            from_backup,
+            wait,
+            timeout,
+            tenant,
+        } => {
+            let path = format!("/volumes/{}{}", seg(&name), tenant_query(tenant.as_deref()));
+            let restoring = from_backup.is_some();
             let body = object([
                 ("name", Some(json!(name))),
                 ("size_gib", size.map(Value::from)),
+                ("from_backup", from_backup.map(Value::from)),
                 ("tenant", tenant.map(Value::from)),
             ]);
             let volume = api.post("/volumes", &body).await?;
+            if wait {
+                let volume = wait_copy(api, &path, "restoring", timeout).await?;
+                return Ok(copy_result(out, &volume, || format!("{name} restored")));
+            }
             out.show(&volume, || {
-                format!("{name} created ({} GiB)", text(&volume["size_gib"]))
+                let size = text(&volume["size_gib"]);
+                if restoring {
+                    format!("{name} created ({size} GiB); the restore is running")
+                } else {
+                    format!("{name} created ({size} GiB)")
+                }
             });
+        }
+        VolumesCommand::Backup {
+            name,
+            wait,
+            timeout,
+            tenant,
+        } => {
+            let query = tenant_query(tenant.as_deref());
+            let path = format!("/volumes/{}/backups", seg(&name));
+            let backup = api.post(&format!("{path}{query}"), &json!({})).await?;
+            let id = text(&backup["id"]);
+            if wait {
+                let path = format!("{path}/{}{query}", seg(&id));
+                let backup = wait_copy(api, &path, "creating", timeout).await?;
+                return Ok(copy_result(out, &backup, || id));
+            }
+            out.show(&backup, || id);
+        }
+        VolumesCommand::Backups { name, tenant } => {
+            let list = api
+                .get(&format!(
+                    "/volumes/{}/backups{}",
+                    seg(&name),
+                    tenant_query(tenant.as_deref())
+                ))
+                .await?;
+            let items = list["backups"].as_array().cloned().unwrap_or_default();
+            out.table(
+                &list,
+                &items,
+                &[
+                    ("ID", "id"),
+                    ("STATE", "state"),
+                    ("SIZE_GIB", "size_gib"),
+                    ("STORED_BYTES", "stored_bytes"),
+                    ("CREATED", "created_at"),
+                    ("ERROR", "error"),
+                ],
+            );
+        }
+        VolumesCommand::Restore {
+            name,
+            backup,
+            wait,
+            timeout,
+            tenant,
+        } => {
+            let query = tenant_query(tenant.as_deref());
+            let volume = api
+                .post(
+                    &format!("/volumes/{}:restore{query}", seg(&name)),
+                    &json!({ "backup": backup }),
+                )
+                .await?;
+            if wait {
+                let path = format!("/volumes/{}{query}", seg(&name));
+                let volume = wait_copy(api, &path, "restoring", timeout).await?;
+                return Ok(copy_result(out, &volume, || format!("{name} restored")));
+            }
+            out.show(&volume, || format!("the restore of {name} is running"));
+        }
+        VolumesCommand::RmBackup {
+            name,
+            backup,
+            tenant,
+        } => {
+            api.delete(&format!(
+                "/volumes/{}/backups/{}{}",
+                seg(&name),
+                seg(&backup),
+                tenant_query(tenant.as_deref())
+            ))
+            .await?;
         }
         VolumesCommand::Ls { tenant } => {
             let list = api
@@ -968,6 +1085,7 @@ async fn volumes(api: &Api, out: &Out, command: VolumesCommand) -> Result<i32> {
                 &[
                     ("NAME", "name"),
                     ("SIZE_GIB", "size_gib"),
+                    ("STATE", "state"),
                     ("BACKEND", "backend"),
                     ("NODE", "node"),
                     ("USED_BY", "used_by"),
