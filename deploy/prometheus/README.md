@@ -278,7 +278,8 @@ volume's only copy.
 free (`spawnbox_data_dir_available_bytes`).
 **Likely cause.** Paused sandboxes, builds, volumes or logs.
 **First response.** Run `du -sh /var/lib/spawnbox/*`. Delete unused
-templates and old builds, lower `--paused-retention-s`, or grow the disk. Do not
+templates and old builds, lower `--paused-retention-s`, or grow the disk. If your
+program makes templates with changing names, set `expire_unused_s` on them. Do not
 delete files under `/var/lib/spawnbox` by hand.
 
 ### SpawnboxDataDirFillsSoon (warning)

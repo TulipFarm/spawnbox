@@ -132,6 +132,11 @@ for t in threads:
 print(json.dumps(answers))
 '''
 
+HOOK = r'''#!/bin/sh
+echo "$SPAWNBOX_ACTION $SPAWNBOX_REQUEST_ID $SPAWNBOX_JOIN_TOKEN $SPAWNBOX_PRIMARY_CA_SHA256" >> /var/tmp/spawnbox-fleet-scale.log
+cat >/dev/null
+'''
+
 report = {"checks": []}
 
 
@@ -201,12 +206,12 @@ class Fleet:
             "--forward-max-wakes", "2", "--forward-wake-queue-s", "0",
         ]
 
-    def start_primary(self):
+    def start_primary(self, *extra):
         self.primary.start("sbx-fleet", [
             *self.argv(self.args.bin, "gvisor"), "--listen", "127.0.0.1:18080",
             "--preview-listen", "127.0.0.1:18081", "--forward-listen", "127.0.0.1:18082", "--warm-pool-memory-pct", "0",
             "--fleet-listen", f"{self.primary.address}:7443", "--persistent-placement", "any",
-            "--build-store", f"file://{self.store}",
+            "--build-store", f"file://{self.store}", *extra,
         ])
         until("primary answers", 180, self.healthy)
 
@@ -231,6 +236,13 @@ class Fleet:
         self.worker.stop("sbx-proxy")
 
     def up(self, worker_bin):
+        self.up_primary(worker_bin)
+        status, self.join = self.call("POST", "/v1/nodes/tokens")
+        check("make a join token", status == 201 or status == 200, (status, self.join))
+        self.start_worker()
+        self.ready()
+
+    def up_primary(self, worker_bin, *extra):
         self.worker_bin = worker_bin
         self.clean()
         self.key = self.primary.run(f"sudo {self.args.bin} create-key --data-dir {self.data} 2>/dev/null")
@@ -245,11 +257,7 @@ class Fleet:
         self.proxy("pass")
         self.worker.start("sbx-proxy", [
             "python3", "/tmp/sbx-proxy.py", "7545", "7444", "/tmp/sbx-proxy.mode", self.worker.address])
-        self.start_primary()
-        status, self.join = self.call("POST", "/v1/nodes/tokens")
-        check("make a join token", status == 201 or status == 200, (status, self.join))
-        self.start_worker()
-        self.ready()
+        self.start_primary(*extra)
 
     def proxy(self, mode):
         self.worker.run(f"echo {mode} | sudo tee /tmp/sbx-proxy.mode >/dev/null")
@@ -1039,6 +1047,52 @@ def limits(f, node):
     near()
 
 
+def autoscale(f):
+    log = "/var/tmp/spawnbox-fleet-scale.log"
+    hook = "/var/tmp/spawnbox-fleet-hook.sh"
+    f.primary.run(f"sudo rm -f {log} {hook} && sudo tee {hook} >/dev/null && sudo chmod 755 {hook}", stdin=HOOK)
+    f.up_primary(f.args.bin, "--autoscale-hook", hook, "--autoscale-max-workers", "4",
+                 "--autoscale-worker-warmup-s", "30")
+    status, got = f.call("POST", "/v1/tenants", {"id": "fc", "isolation": "microvm-only"})
+    check("autoscale: make the microvm-only tenant", status == 201, (status, got))
+    status, got = f.call("POST", "/v1/templates", {"name": "slow", "setup": ["sleep 120"]})
+    check("autoscale: make a slow template", status == 202, (status, got))
+    build = f"/v1/templates/slow/builds/{got['build']['id']}"
+    until("autoscale: the primary builds it", 400, lambda: f.call("GET", build)[1]["state"] == "ready")
+
+    def calls():
+        return [line.split() for line in f.primary.run(f"sudo cat {log} 2>/dev/null", ok=False).splitlines()]
+
+    c = Case(f, "autoscale", "fc", template="slow")
+    status, got = c.create()
+    check("autoscale: the first create is refused", status == 503 and code(got) == "no_capacity", (status, got))
+    asked = until("autoscale: the hook runs", 60, calls)
+    check("autoscale: it asks for a worker", asked[0][0] == "scale_up", asked)
+    f.join = {"token": asked[0][2], "ca_sha256": asked[0][3]}
+    boot = time.monotonic()
+    started = False
+
+    def served():
+        nonlocal started
+        if not started and time.monotonic() - boot > 45:
+            f.start_worker()
+            started = True
+        time.sleep(3)
+        status, got = c.create()
+        return got if status == 201 else None
+
+    got = until("autoscale: the new worker takes the create", 900, served)
+    check("autoscale: it runs on the new worker", got["node"] == f.node()["id"], got)
+    report["autoscale_served_after_s"] = round(time.monotonic() - boot, 1)
+    time.sleep(45)
+    ran = [call[:2] for call in calls()]
+    report["autoscale_calls"] = ran
+    check("autoscale: one refused create launches one worker", len(ran) == 1, ran)
+    c.done(got["id"])
+    f.clean()
+    f.primary.run(f"sudo rm -f {log} {hook}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--primary", required=True, help="ssh target of the primary")
@@ -1047,7 +1101,7 @@ def main():
     p.add_argument("--worker-address", required=True, help="private IP address of the worker")
     p.add_argument("--bin", required=True, help="path of spawn-api on both hosts")
     p.add_argument("--old-worker-bin", help="path of an older spawn-api on the worker")
-    p.add_argument("--only", choices=["creates", "jobs", "terminals", "backups", "limits"], help="run only these checks")
+    p.add_argument("--only", choices=["creates", "jobs", "terminals", "backups", "limits", "autoscale"], help="run only these checks")
     p.add_argument("--artifacts", required=True, help="path of the artifacts on both hosts")
     p.add_argument("--ssh-config", help="ssh config file")
     p.add_argument("--port", type=int, default=28080, help="local port for the tunnel to the API")
@@ -1058,9 +1112,13 @@ def main():
             f.up(args.old_worker_bin)
             make_tenant(f)
             old_worker(f, args.bin)
-        f.up(args.bin)
-        make_tenant(f)
-        node = f.ready()["id"]
+        if args.only in (None, "autoscale"):
+            autoscale(f)
+        node = None
+        if args.only != "autoscale":
+            f.up(args.bin)
+            make_tenant(f)
+            node = f.ready()["id"]
         if args.only in (None, "creates"):
             on_worker(f, node)
             lost_reply(f, node, "lost")

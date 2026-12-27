@@ -582,12 +582,21 @@ async fn config(
     let held = app
         .secrets
         .shareable(&req.held, &p.pushed_to(&node.id), &refs);
+    let needed = p
+        .autoscaler
+        .get()
+        .map(|scaler| scaler.recently_refused(now_ms()))
+        .unwrap_or_default();
     let templates = names
         .into_iter()
         .map(|t| TemplateCopy {
-            uses: uses.get(&t.name).copied().unwrap_or(0),
+            uses: if needed.contains(&t.name) {
+                u64::MAX
+            } else {
+                uses.get(&t.name).copied().unwrap_or(0)
+            },
             key: t.name,
-            spec: t.spec,
+            spec: crate::templates::without_expiry(&t.spec),
         })
         .collect();
     Ok(Json(Config {

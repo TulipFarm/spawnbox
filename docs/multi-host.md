@@ -613,14 +613,25 @@ How it decides:
 - If the load stays above `--autoscale-up-pct` for
   `--autoscale-up-after-s`, the primary asks for one more worker
   (`scale_up`).
-- After a new worker joins, it still needs time to build templates
-  before it can host sandboxes. The autoscaler holds new scale-up and
-  scale-down decisions for up to `--autoscale-worker-warmup-s` (default
-  `180`), and exits warmup early as soon as the worker reports a ready
-  build of the template that was refused.
+- After a new worker joins, it still needs time to start and to build
+  templates before it can host sandboxes. Until then, the autoscaler does
+  not ask for another worker:
+  - A worker that has not sent its first report holds decisions for up to
+    10 minutes.
+  - While the worker builds the template that was refused, it holds
+    decisions for up to 30 minutes after it joined.
+  - In all other cases, it holds decisions for up to
+    `--autoscale-worker-warmup-s` (default `180`).
+
+  The hold ends as soon as the worker has a ready build of the template
+  that was refused, or goes down after its first report. If you need many
+  workers at once, raise `--autoscale-min-workers`.
+- New workers build the templates that were refused in the last 15 minutes
+  first.
 - If there are fewer workers than `--autoscale-min-workers`, the primary
-  asks for all the missing workers at once. To get ready for a known
-  burst, raise the minimum before it starts. With the default
+  asks for all the missing workers at once. A worker that joined but has
+  not sent its first report counts. To get ready for a known burst, raise
+  the minimum before it starts. With the default
   `--autoscale-min-workers 0`, the fleet scales all the way back down to
   zero workers when idle.
 - If the load stays below `--autoscale-down-pct` for

@@ -439,6 +439,10 @@ These are the rules:
   - `min_warm`: the minimum number of warm VMs that each host keeps for
     this template, 0 to 16. The default is 0. Refer to
     [Warm pools](#warm-pools).
+  - `expire_unused_s`: Spawnbox deletes the template and its builds when
+    it is unused for this many seconds, 60 to 31536000. The default is 0:
+    the template stays until you delete it. Refer to
+    [Delete unused templates automatically](#delete-unused-templates-automatically).
   - `base`: a container image to start from, for example
     `node:22-bookworm-slim`. If you do not set it, the template starts
     from the Debian base. Refer to
@@ -453,11 +457,27 @@ These are the rules:
 - You cannot change or delete the `base` template.
 - If you save a template again, Spawnbox starts a new build. Until the new
   build is ready, sandboxes use the last ready build. If you change only
-  `min_warm`, Spawnbox does not start a new build.
+  `min_warm` or `expire_unused_s`, Spawnbox does not start a new build.
 - If a template has no ready build, a create request gives `409`.
 - Builds stay after a restart. Spawnbox builds again only when the kernel,
   base disk, Firecracker version or `--disk-io-engine` changes.
 - Spawnbox runs a maximum of `--max-builds` builds at the same time.
+
+#### Delete unused templates automatically
+
+Each template keeps its builds on the disk of each host. If your program
+makes templates with changing names, for example one for each version of an
+app, set `expire_unused_s` so that old ones do not fill the disk.
+
+- A template is in use while it has a sandbox in any state, also a paused
+  or cold one. The time starts when you last saved the template or when its
+  last sandbox ended, whichever is later.
+- Sandboxes of all tenants count for an organization template.
+- Spawnbox checks each minute, and records `template.deleted` with
+  `reason: "unused"`.
+- After that, a create request for the template gives `400`. Save the
+  template again to build it.
+- Templates that Spawnbox makes from a sandbox snapshot do not expire.
 
 ### Services
 
@@ -893,7 +913,8 @@ Limits:
   response is `429 quota_exceeded`.
 
   `snapshot_storage_gib` counts the paused sandboxes on all hosts of a
-  fleet. Hosts send their totals every few seconds, so pauses at the same
+  fleet. It does not count build files that a sandbox shares with its
+  template. Hosts send their totals every few seconds, so pauses at the same
   time on different hosts can go over the quota for a short time. A host
   that is down is not counted.
 
@@ -942,7 +963,8 @@ Limits:
   - `sandbox.drain_started`, `sandbox.drained`
   - `endpoint.created`, `endpoint.switched`, `endpoint.deleted`
   - changes to tenants, keys, secrets and templates, such as
-    `template.saved` and `template.deleted`
+    `template.saved` and `template.deleted` (with `reason: "unused"` if
+    the template expired)
   - `autoscale.requested`, `.done`, `.failed` (primary only)
 - `GET /v1/events` and `GET /v1/sandboxes/{id}/events` get events. These
   are the filters: `tenant`, `sandbox`, `step_id`, `type`, `since`,
@@ -1031,7 +1053,8 @@ Each sandbox has the field `node`: the ID of the worker that runs it, or
 - Each row has these fields:
   - `vcpu_s` and `mem_gib_s`: the reserved size while the sandbox runs. A
     paused sandbox uses no vCPU or memory.
-  - `disk_gib_h`: the bytes that are on the disk of the host.
+  - `disk_gib_h`: the bytes that are on the disk of the host, without the
+    build files that a paused sandbox shares with its template.
   - `egress_bytes`: the TCP bytes sent and received.
 - Limits:
   - Spawnbox counts the bytes of a connection when the connection closes.

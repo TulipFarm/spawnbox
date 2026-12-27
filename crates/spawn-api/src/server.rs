@@ -366,6 +366,23 @@ impl App {
     }
 }
 
+fn expire_templates(app: &App) {
+    match app.templates.expire_unused(now_ms()) {
+        Ok(gone) => {
+            for key in gone {
+                let (tenant, name) = crate::tenancy::split(&key);
+                app.admin_event(
+                    "template.deleted",
+                    &Origin::system(),
+                    tenant,
+                    json!({ "name": name, "reason": "unused" }),
+                );
+            }
+        }
+        Err(error) => eprintln!("delete unused templates: {error:#}"),
+    }
+}
+
 fn secret_attrs(view: &SecretView) -> Value {
     json!({
         "name": view.spec.name,
@@ -860,6 +877,9 @@ async fn run(
                 if Instant::now() >= next_roots {
                     next_roots = Instant::now() + Duration::from_secs(60);
                     app.templates.prune_roots();
+                    if !matches!(app.role, Role::Worker(_)) {
+                        expire_templates(&app);
+                    }
                 }
                 if Instant::now() >= next_keys {
                     next_keys = Instant::now() + Duration::from_secs(60);

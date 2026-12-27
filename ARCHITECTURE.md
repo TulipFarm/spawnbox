@@ -437,7 +437,8 @@ major version and at most two minor versions apart.
 - **Choosing the build.** A cold start uses the start record's build if
   its guest is accepted and its files are here or in the build store.
   Otherwise, under a per-host lock keyed by SHA-256 of the template, the
-  spec without `min_warm` and registry secrets, and the fingerprint, it
+  spec without `min_warm`, `expire_unused_s` and registry secrets, and the
+  fingerprint, it
   takes the newest ready build with that template, spec and fingerprint
   whose guest is accepted and whose files are reachable. With none, it
   queues a root build of the recorded spec and runs it like a template
@@ -1069,7 +1070,11 @@ pure `decide()` turns the load trend into wait, scale up, scale down or
 cancel a scale down, one change at a time. Scale up makes a join token
 and runs the hook. Scale down drains the emptiest worker with
 migration, and runs the hook and removes the node only when it has no
-sandboxes or volumes. Requests live in `scale_requests`, so a restart
+sandboxes or volumes. A new worker holds further changes until it has a
+ready build of the refused template: up to 10 minutes without a first
+heartbeat, and up to 30 minutes while its heartbeats (`capacity.building`)
+say it builds that template. Refused templates go first in the worker's
+build order. Requests live in `scale_requests`, so a restart
 resumes them.
 
 **Volumes in a fleet.** A volume's file lives on one host, its **home**

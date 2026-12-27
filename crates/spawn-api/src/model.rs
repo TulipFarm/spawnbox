@@ -27,6 +27,7 @@ const MAX_TEMPLATE_NAME: usize = 63;
 const MAX_SETUP_STEPS: usize = 64;
 const MAX_WARMUP_STEPS: usize = 16;
 const MAX_MIN_WARM: u32 = 16;
+const EXPIRE_UNUSED_S: std::ops::RangeInclusive<u32> = 60..=365 * 86_400;
 const MAX_STEP_BYTES: usize = 64 * 1024;
 const MAX_IMAGE_REF: usize = 512;
 const MAX_REGISTRY_SECRETS: usize = 4;
@@ -1023,6 +1024,8 @@ pub struct TemplateSpec {
     pub resources: Resources,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_warm: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub expire_unused_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1071,6 +1074,7 @@ impl TemplateSpec {
             env: BTreeMap::new(),
             resources: defaults,
             min_warm: 0,
+            expire_unused_s: 0,
             base: None,
             registry_secrets: Vec::new(),
             snapshot: None,
@@ -1095,6 +1099,13 @@ impl TemplateSpec {
         Self {
             min_warm: 0,
             registry_secrets: Vec::new(),
+            ..self.without_expiry()
+        }
+    }
+
+    pub fn without_expiry(&self) -> Self {
+        Self {
+            expire_unused_s: 0,
             ..self.clone()
         }
     }
@@ -1136,6 +1147,13 @@ impl TemplateSpec {
         if self.min_warm > MAX_MIN_WARM {
             return Err(ApiError::invalid(format!(
                 "min_warm must be 0 to {MAX_MIN_WARM}"
+            )));
+        }
+        if self.expire_unused_s != 0 && !EXPIRE_UNUSED_S.contains(&self.expire_unused_s) {
+            return Err(ApiError::invalid(format!(
+                "expire_unused_s must be 0, or {} to {}",
+                EXPIRE_UNUSED_S.start(),
+                EXPIRE_UNUSED_S.end()
             )));
         }
         let r = &mut self.resources;
@@ -1576,6 +1594,21 @@ mod tests {
         assert_eq!(serde_json::to_string(&spec.for_build()).unwrap(), before);
         spec.min_warm = MAX_MIN_WARM + 1;
         assert!(spec.check(Resources::default()).is_err());
+    }
+
+    #[test]
+    fn expire_unused_s_is_not_part_of_the_build() {
+        let mut spec: TemplateSpec =
+            serde_json::from_value(serde_json::json!({"name": "py", "setup": ["true"]})).unwrap();
+        spec.check(Resources::default()).unwrap();
+        let before = serde_json::to_string(&spec).unwrap();
+        spec.expire_unused_s = 604_800;
+        spec.check(Resources::default()).unwrap();
+        assert_eq!(serde_json::to_string(&spec.for_build()).unwrap(), before);
+        for bad in [EXPIRE_UNUSED_S.start() - 1, EXPIRE_UNUSED_S.end() + 1] {
+            spec.expire_unused_s = bad;
+            assert!(spec.check(Resources::default()).is_err(), "{bad}");
+        }
     }
 
     #[test]
