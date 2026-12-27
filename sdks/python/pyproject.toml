@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spawnbox-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Official Python SDK for the self-hosted Spawnbox microVM sandbox runtime"
 readme = "README.md"
 license = "MIT"
