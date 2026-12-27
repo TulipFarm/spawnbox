@@ -123,7 +123,7 @@ fi
 pnpm --dir "$pkg_dir" publish --access public --no-git-checks
 git tag --annotate "$tag" --message "${pkg_name} v${version}"
 git push "$remote" "refs/tags/${tag}"
-gh release create "$tag" --repo "$repo" --verify-tag --title "${pkg_name} v${version}" --notes-file "$notes"
+gh release create "$tag" --repo "$repo" --verify-tag --latest=false --title "${pkg_name} v${version}" --notes-file "$notes"
 
 echo "Released ${tag}"
 echo "  https://www.npmjs.com/package/${pkg_name}/v/${version}"
