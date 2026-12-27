@@ -1280,9 +1280,9 @@ scripts/m1-smoke.sh    # the full API, with a restart, a crash and HTTPS
 > service runs. The two use the same firewall table. First, type
 > `sudo systemctl stop spawnbox`.
 
-`scripts/fleet_smoke.py` tests repeated creates, jobs and terminals on a
-fleet: lost replies, crashes of the primary and the worker, and an upgrade
-from an older worker.
+`scripts/fleet_smoke.py` tests repeated creates, jobs, terminals, volume
+backups and tenant limits on a fleet: lost replies, crashes of the primary
+and the worker, and an upgrade from an older worker.
 Run it on your computer. It connects with SSH to two test hosts in one
 private network, which must allow TCP ports 7443 and 7545 between them:
 

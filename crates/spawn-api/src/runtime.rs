@@ -24,6 +24,7 @@ use tonic::{Code as GrpcCode, Streaming};
 use crate::db::{self, Db, state};
 use crate::egress::{CA_ENV, Network};
 use crate::events::Origin;
+use crate::fleet::TenantBytes;
 use crate::hub::{ExecLog, Hub};
 use crate::ids;
 use crate::metering::{Meter, Rate};
@@ -205,6 +206,7 @@ struct Inner {
     pausing: HashMap<String, (String, u64)>,
     waking: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     job_watchers: HashMap<String, jobs::Watcher>,
+    snapshots_elsewhere: TenantBytes,
 }
 
 impl Inner {
@@ -237,18 +239,23 @@ impl Inner {
         running.chain(starting).sum()
     }
 
-    fn snapshot_bytes(&self, tenant: &str) -> u64 {
+    fn snapshots_here(&self) -> TenantBytes {
         let paused = self
             .records
             .values()
-            .filter(|r| r.tenant == tenant && matches!(r.vm, VmState::Paused { .. }))
-            .map(|r| r.disk_bytes);
-        let pausing = self
-            .pausing
-            .values()
-            .filter(|(t, _)| t == tenant)
-            .map(|(_, bytes)| *bytes);
-        paused.chain(pausing).sum()
+            .filter(|r| matches!(r.vm, VmState::Paused { .. }))
+            .map(|r| (&r.tenant, r.disk_bytes));
+        let pausing = self.pausing.values().map(|(t, bytes)| (t, *bytes));
+        let mut held = TenantBytes::new();
+        for (tenant, bytes) in paused.chain(pausing) {
+            *held.entry(tenant.clone()).or_default() += bytes;
+        }
+        held
+    }
+
+    fn snapshot_bytes(&self, tenant: &str) -> u64 {
+        let of = |held: &TenantBytes| held.get(tenant).copied().unwrap_or_default();
+        of(&self.snapshots_here()) + of(&self.snapshots_elsewhere)
     }
 }
 
@@ -425,6 +432,7 @@ impl Sandboxes {
                 pausing: HashMap::new(),
                 waking: HashMap::new(),
                 job_watchers: HashMap::new(),
+                snapshots_elsewhere: TenantBytes::new(),
             })),
             closing: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
@@ -522,6 +530,14 @@ impl Sandboxes {
 
     pub fn snapshot_bytes(&self, tenant: &str) -> u64 {
         self.inner().snapshot_bytes(tenant)
+    }
+
+    pub fn snapshots_here(&self) -> TenantBytes {
+        self.inner().snapshots_here()
+    }
+
+    pub fn set_snapshots_elsewhere(&self, bytes: TenantBytes) {
+        self.inner().snapshots_elsewhere = bytes;
     }
 
     fn paused_dir(&self, id: &str) -> PathBuf {

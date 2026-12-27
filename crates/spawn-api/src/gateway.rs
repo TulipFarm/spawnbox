@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::db::{Db, state};
 use crate::events::Origin;
@@ -166,6 +166,7 @@ pub fn strip(headers: &mut HeaderMap) {
 pub struct Gateway {
     pub settings: Settings,
     wakes: Arc<Semaphore>,
+    tenant_wakes: Arc<Mutex<HashMap<String, TenantWakes>>>,
     waking: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     in_flight: Arc<Mutex<HashMap<String, u32>>>,
     keys: Mutex<HashMap<Vec<u8>, (Instant, Caller)>>,
@@ -236,6 +237,38 @@ impl Drop for WakeTurn {
     }
 }
 
+#[derive(Debug, Default)]
+struct TenantWakes {
+    running: u64,
+    freed: Arc<Notify>,
+}
+
+#[derive(Debug)]
+struct TenantSlot {
+    wakes: Arc<Mutex<HashMap<String, TenantWakes>>>,
+    tenant: String,
+}
+
+impl Drop for TenantSlot {
+    fn drop(&mut self) {
+        let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ours) = wakes.get_mut(&self.tenant) {
+            ours.running = ours.running.saturating_sub(1);
+            if ours.running == 0 && Arc::strong_count(&ours.freed) == 1 {
+                wakes.remove(&self.tenant);
+            } else {
+                ours.freed.notify_one();
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WakeSlot {
+    _host: OwnedSemaphorePermit,
+    _tenant: Option<TenantSlot>,
+}
+
 #[derive(Debug)]
 pub struct InFlight {
     counts: Arc<Mutex<HashMap<String, u32>>>,
@@ -259,6 +292,7 @@ impl Gateway {
         Self {
             settings,
             wakes: Arc::new(Semaphore::new(settings.max_wakes)),
+            tenant_wakes: Arc::default(),
             waking: Arc::default(),
             in_flight: Arc::default(),
             keys: Mutex::default(),
@@ -422,29 +456,68 @@ impl Gateway {
         })
     }
 
-    pub async fn wake_slot(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+    async fn tenant_slot(&self, tenant: &str, limit: u64) -> TenantSlot {
+        loop {
+            let freed = {
+                let mut wakes = self.tenant_wakes.lock().unwrap_or_else(|e| e.into_inner());
+                let ours = wakes.entry(tenant.to_owned()).or_default();
+                if ours.running < limit {
+                    ours.running += 1;
+                    return TenantSlot {
+                        wakes: Arc::clone(&self.tenant_wakes),
+                        tenant: tenant.to_owned(),
+                    };
+                }
+                Arc::clone(&ours.freed)
+            };
+            freed.notified().await;
+        }
+    }
+
+    pub async fn wake_slot(&self, tenant: &str, limit: Option<u64>) -> Result<WakeSlot, ApiError> {
         let started = Instant::now();
-        let slot = tokio::time::timeout(
-            self.settings.wake_queue,
-            Arc::clone(&self.wakes).acquire_owned(),
-        )
-        .await;
+        let deadline = tokio::time::Instant::now() + self.settings.wake_queue;
+        let slot = self.slots(tenant, limit, deadline).await;
         metrics::observe(
             "spawnbox_forward_wake_wait_seconds",
             vec![],
             started.elapsed().as_secs_f64(),
         );
-        match slot {
-            Ok(Ok(slot)) => Ok(slot),
-            Ok(Err(_)) => Err(ApiError::internal("wake slots closed")),
-            Err(_) => Err(ApiError::new(
-                Code::WakeBusy,
-                format!(
+        slot
+    }
+
+    async fn slots(
+        &self,
+        tenant: &str,
+        limit: Option<u64>,
+        deadline: tokio::time::Instant,
+    ) -> Result<WakeSlot, ApiError> {
+        let busy = |why: String| ApiError::new(Code::WakeBusy, why);
+        let mine = match limit {
+            Some(limit) => Some(
+                tokio::time::timeout_at(deadline, self.tenant_slot(tenant, limit))
+                    .await
+                    .map_err(|_| {
+                        busy(format!(
+                            "quota concurrent_wakes reached: the tenant wakes {limit} sandboxes on this host; try again"
+                        ))
+                    })?,
+            ),
+            None => None,
+        };
+        let host = tokio::time::timeout_at(deadline, Arc::clone(&self.wakes).acquire_owned())
+            .await
+            .map_err(|_| {
+                busy(format!(
                     "{} sandboxes are waking on this host; try again",
                     self.settings.max_wakes
-                ),
-            )),
-        }
+                ))
+            })?
+            .map_err(|_| ApiError::internal("wake slots closed"))?;
+        Ok(WakeSlot {
+            _host: host,
+            _tenant: mine,
+        })
     }
 }
 
@@ -626,7 +699,11 @@ async fn route(
             return Ok(to_worker(app, &node, id, port, row.generation, req).await);
         }
         if ask.wake.admit(&row.state)? {
-            slot = Some(app.gateway.wake_slot().await?);
+            let limit = app
+                .db
+                .get_tenant(&row.tenant)?
+                .and_then(|t| t.quotas.concurrent_wakes);
+            slot = Some(app.gateway.wake_slot(&row.tenant, limit).await?);
             metrics::inc("spawnbox_forward_wakes_total", vec![]);
             if matches!(app.role, Role::Primary(_)) {
                 within(
@@ -1061,9 +1138,9 @@ mod tests {
             wake_queue: Duration::from_millis(50),
             ..Settings::default()
         });
-        let first = gateway.wake_slot().await.unwrap();
-        let _second = gateway.wake_slot().await.unwrap();
-        let busy = gateway.wake_slot().await.unwrap_err();
+        let first = gateway.wake_slot("acme", None).await.unwrap();
+        let _second = gateway.wake_slot("acme", None).await.unwrap();
+        let busy = gateway.wake_slot("acme", None).await.unwrap_err();
         assert_eq!(busy.code, Code::WakeBusy);
         let response = refusal(busy);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1077,6 +1154,89 @@ mod tests {
         assert!(waiting.await.unwrap());
     }
 
+    fn two_wakes(wake_queue: Duration) -> Gateway {
+        Gateway::new(Settings {
+            max_wakes: 2,
+            wake_queue,
+            ..Settings::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_tenant_over_its_wake_limit_leaves_the_host_slots_to_others() {
+        let gateway = Arc::new(two_wakes(Duration::from_millis(200)));
+        let first = gateway.wake_slot("acme", Some(1)).await.unwrap();
+        let waiting = tokio::spawn({
+            let gateway = Arc::clone(&gateway);
+            async move { gateway.wake_slot("acme", Some(1)).await.map(drop) }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let other = gateway.wake_slot("globex", Some(1)).await.unwrap();
+        let busy = waiting.await.unwrap().unwrap_err();
+        assert_eq!(busy.code, Code::WakeBusy);
+        assert!(
+            busy.message.contains("concurrent_wakes"),
+            "{}",
+            busy.message
+        );
+        drop(first);
+        assert!(gateway.wake_slot("acme", Some(1)).await.is_ok());
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_gives_up_frees_its_tenant_slot() {
+        let gateway = two_wakes(Duration::from_millis(50));
+        let host = [
+            gateway.wake_slot("globex", None).await.unwrap(),
+            gateway.wake_slot("globex", None).await.unwrap(),
+        ];
+        let busy = gateway.wake_slot("acme", Some(1)).await.unwrap_err();
+        assert!(
+            !busy.message.contains("concurrent_wakes"),
+            "{}",
+            busy.message
+        );
+        drop(host);
+        assert!(gateway.wake_slot("acme", Some(1)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn both_waits_share_one_queue_time() {
+        let gateway = Arc::new(two_wakes(Duration::from_millis(500)));
+        let mine = gateway.wake_slot("acme", Some(1)).await.unwrap();
+        let _other = gateway.wake_slot("globex", None).await.unwrap();
+        let started = Instant::now();
+        let waiting = tokio::spawn({
+            let gateway = Arc::clone(&gateway);
+            async move { gateway.wake_slot("acme", Some(1)).await.map(drop) }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _third = {
+            let next = Arc::clone(&gateway.wakes).acquire_owned();
+            drop(mine);
+            next.await.unwrap()
+        };
+        assert_eq!(waiting.await.unwrap().unwrap_err().code, Code::WakeBusy);
+        assert!(started.elapsed() < Duration::from_millis(700));
+    }
+
+    #[tokio::test]
+    async fn a_new_wake_limit_applies_to_the_next_wake() {
+        let gateway = Gateway::new(Settings {
+            wake_queue: Duration::from_millis(50),
+            ..Settings::default()
+        });
+        let _first = gateway.wake_slot("acme", Some(1)).await.unwrap();
+        assert!(gateway.wake_slot("acme", Some(1)).await.is_err());
+        let second = gateway.wake_slot("acme", Some(2)).await.unwrap();
+        assert!(gateway.wake_slot("acme", Some(1)).await.is_err());
+        drop(second);
+        assert!(gateway.wake_slot("acme", None).await.is_ok());
+        drop(_first);
+        assert!(gateway.tenant_wakes.lock().unwrap().is_empty());
+    }
+
     async fn wake_like_a_request(
         gateway: &Gateway,
         id: &str,
@@ -1086,7 +1246,7 @@ mod tests {
         if awake.lock().unwrap().iter().any(|a| a == id) {
             return Ok(false);
         }
-        let _slot = gateway.wake_slot().await.map_err(|e| e.code)?;
+        let _slot = gateway.wake_slot("acme", None).await.map_err(|e| e.code)?;
         tokio::time::sleep(Duration::from_millis(200)).await;
         awake.lock().unwrap().push(id.to_owned());
         Ok(true)

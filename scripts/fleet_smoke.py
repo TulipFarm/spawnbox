@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""End-to-end checks for repeated creates, background jobs, terminal jobs and
-volume backups on a fleet of two real hosts. Uses only the standard library.
-Prints a JSON report and exits non-zero on the first failed check.
+"""End-to-end checks for repeated creates, background jobs, terminal jobs,
+volume backups and tenant limits on a fleet of two real hosts. Uses only the
+standard library. Prints a JSON report and exits non-zero on the first failed
+check.
 
 It starts a gVisor primary on one host and a Firecracker worker on the other
 over ssh, so a `microvm-only` tenant always lands on the worker. A small TCP
@@ -109,6 +110,28 @@ while time.monotonic() < end:
         break
 '''
 
+FORWARD = r'''
+import http.client, json, sys, threading
+asks = json.load(sys.stdin)
+gate = threading.Barrier(len(asks["targets"]))
+answers = [None] * len(asks["targets"])
+
+def ask(i, target):
+    conn = http.client.HTTPConnection("127.0.0.1", 18082, timeout=90)
+    conn.connect()
+    gate.wait()
+    conn.request("GET", "/", headers={"X-Spawnbox-Key": asks["key"], "X-Spawnbox-Target": target})
+    resp = conn.getresponse()
+    answers[i] = [resp.status, resp.getheader("X-Spawnbox-Error"), resp.read().decode()]
+
+threads = [threading.Thread(target=ask, args=at) for at in enumerate(asks["targets"])]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+print(json.dumps(answers))
+'''
+
 report = {"checks": []}
 
 
@@ -175,12 +198,13 @@ class Fleet:
             binary, "serve", "--backend", backend, "--runsc", f"{a}/bin/runsc",
             "--firecracker", f"{a}/bin/firecracker", "--jailer", f"{a}/bin/jailer",
             "--kernel", f"{a}/vmlinux", "--rootfs", f"{a}/rootfs.ext4", "--data-dir", self.data,
+            "--forward-max-wakes", "2", "--forward-wake-queue-s", "0",
         ]
 
     def start_primary(self):
         self.primary.start("sbx-fleet", [
             *self.argv(self.args.bin, "gvisor"), "--listen", "127.0.0.1:18080",
-            "--preview-listen", "127.0.0.1:18081", "--warm-pool-memory-pct", "0",
+            "--preview-listen", "127.0.0.1:18081", "--forward-listen", "127.0.0.1:18082", "--warm-pool-memory-pct", "0",
             "--fleet-listen", f"{self.primary.address}:7443", "--persistent-placement", "any",
             "--build-store", f"file://{self.store}",
         ])
@@ -217,6 +241,7 @@ class Fleet:
         self.worker.run("cat > /tmp/sbx-proxy.py", stdin=PROXY)
         self.worker.run("cat > /tmp/sbx-count.py", stdin=COUNT)
         self.primary.run("cat > /tmp/sbx-count.py", stdin=COUNT)
+        self.primary.run("cat > /tmp/sbx-forward.py", stdin=FORWARD)
         self.proxy("pass")
         self.worker.start("sbx-proxy", [
             "python3", "/tmp/sbx-proxy.py", "7545", "7444", "/tmp/sbx-proxy.mode", self.worker.address])
@@ -867,6 +892,153 @@ def backups(f, node):
     check("vol: the store is empty", left == "", left)
 
 
+class Limited:
+    def __init__(self, fleet, name):
+        self.f = fleet
+        self.id = name
+        status, got = fleet.call("POST", "/v1/tenants", {"id": name, "isolation": "microvm-only"})
+        check(f"{name}: make the tenant", status == 201, (status, got))
+
+    def change(self, **fields):
+        status, got = self.f.call("PATCH", f"/v1/tenants/{self.id}", fields)
+        check(f"{self.id}: change {fields}", status == 200, (status, got))
+        self.f.ready()
+
+    def stored(self):
+        status, got = self.f.call("GET", f"/v1/tenants/{self.id}")
+        check(f"{self.id}: get the tenant", status == 200, (status, got))
+        return got["usage"]["snapshot_storage_bytes"]
+
+    def make(self, node):
+        c = Case(self.f, self.id, self.id, template="limits")
+        status, got = until(f"{self.id}: the template is ready", 300, lambda: (
+            lambda r: r if r[0] == 201 else None)(c.create()))
+        check(f"{self.id}: it is on the right host", got["node"] == node, got)
+        return got["id"]
+
+    def act(self, sid, verb):
+        return self.f.call("POST", f"/v1/sandboxes/{sid}:{verb}")
+
+    def refused(self, name, sid):
+        def probe():
+            status, got = self.act(sid, "pause")
+            if status == 200:
+                check(name, self.act(sid, "resume")[0] == 200)
+            return status == 429 and "snapshot_storage_gib" in got["error"]["message"]
+        until(name, 15, probe)
+        check(name, True)
+
+    def allowed(self, name, sid, limit_s=15):
+        until(name, limit_s, lambda: self.act(sid, "pause")[0] == 200)
+        check(name, True)
+
+
+def snapshot_quota(f, node, far, near):
+    t = Limited(f, "stored")
+    there = t.make(node)
+    far()
+    t.change(isolation="any", quotas={"snapshot_storage_gib": 1})
+    here = t.make(None)
+    near()
+    for sid in (there, here):
+        status, got = f.call("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "head -c 300M /dev/urandom > /dev/shm/fill"})
+        check("snapshots: fill the memory", status == 200 and got["exit_code"] == 0, (status, got))
+
+    t.allowed("snapshots: the worker saves one", there)
+    until("snapshots: the primary counts the worker", 15, lambda: t.stored() > 300 << 20)
+    t.refused("snapshots: the primary has no room after the worker saved one", here)
+    time.sleep(20)
+    alone = t.stored()
+    report["snapshot_bytes_on_worker"] = alone
+    time.sleep(12)
+    check("snapshots: heartbeats do not add up", t.stored() == alone, (t.stored(), alone))
+
+    check("snapshots: the worker resumes", t.act(there, "resume")[0] == 200)
+    t.allowed("snapshots: the primary has room again", here)
+    t.refused("snapshots: the worker has no room after the primary saved one", there)
+
+    check("snapshots: the primary resumes", t.act(here, "resume")[0] == 200)
+    t.allowed("snapshots: the worker saves one again", there)
+    until("snapshots: the primary counts the worker again", 15, lambda: t.stored() > 300 << 20)
+    f.primary.stop("sbx-fleet", "KILL")
+    f.start_primary()
+    f.ready()
+    until("snapshots: a new primary counts the worker", 30, lambda: t.stored() > 300 << 20)
+    f.worker.stop("sbx-fleet", "KILL")
+    until("snapshots: a lost worker is not counted", 90, lambda: f.node()["state"] == "down" and t.stored() < 300 << 20)
+    f.start_worker()
+    f.ready()
+    until("snapshots: a returned worker is counted", 30, lambda: t.stored() > 300 << 20)
+    check("snapshots: the totals were as expected", True)
+    for sid in (there, here):
+        f.call("DELETE", f"/v1/sandboxes/{sid}")
+
+
+def wake_limit(f, node, name):
+    many, other = Limited(f, f"many-{name}"), Limited(f, f"other-{name}")
+    if node is None:
+        many.change(isolation="any")
+        other.change(isolation="any")
+    sids = [t.make(node) for t in (many, many, many, many, other)]
+    for sid in sids:
+        status, got = Job(f, sid, "web").start(
+            "node -e 'require(\"http\").createServer((_, r) => r.end(\"up\")).listen(3000)'")
+        check(f"{name}: start the app", status == 201, (status, got))
+        status, got = f.call("POST", f"/v1/sandboxes/{sid}/ports", {"port": 3000, "access": "gateway"})
+        check(f"{name}: publish the port", status in (200, 201), (status, got))
+
+    def ask(chosen):
+        asks = json.dumps({"key": f.key, "targets": [f"{sid}:3000" for sid in chosen]})
+        return json.loads(f.primary.run("python3 /tmp/sbx-forward.py", stdin=asks))
+
+    def pause_all():
+        for sid in sids:
+            status, got = f.call("POST", f"/v1/sandboxes/{sid}:pause")
+            check(f"{name}: pause", status == 200, (status, got))
+
+    for sid in sids:
+        until(f"{name}: the app answers", 30, lambda: ask([sid])[0][::2] == [200, "up"])
+    pause_all()
+    free = ask(sids[:4])
+    report.setdefault("wakes", []).append([name, "no limit", free])
+    check(f"{name}: without a limit, one tenant fills the host",
+          any(a[1] == "wake_busy" for a in free) and not any("concurrent_wakes" in a[2] for a in free), free)
+
+    many.change(quotas={"concurrent_wakes": 1})
+    for turn in range(5):
+        pause_all()
+        got = ask(sids)
+        report["wakes"].append([name, "limit 1", got])
+        busy = [a for a in got[:4] if a[0] != 200]
+        check(f"{name}: the limit holds in round {turn}",
+              busy and all(a[:2] == [503, "wake_busy"] and "concurrent_wakes" in a[2] for a in busy), got)
+        check(f"{name}: the other tenant still wakes in round {turn}", got[4][::2] == [200, "up"], got)
+    for sid in sids[:4]:
+        check(f"{name}: a later request wakes it", ask([sid])[0][::2] == [200, "up"])
+    for sid in sids:
+        f.call("DELETE", f"/v1/sandboxes/{sid}")
+
+
+def limits(f, node):
+    def far():
+        status, got = f.call("POST", f"/v1/nodes/{node}:drain")
+        check("limits: drain the worker", status in (200, 202), (status, got))
+
+    def near():
+        status, got = f.call("POST", f"/v1/nodes/{node}:undrain")
+        check("limits: undrain the worker", status == 200, (status, got))
+        f.ready()
+
+    status, got = f.call("POST", "/v1/templates", {
+        "name": "limits", "setup": ["true"], "resources": {"vcpus": 1, "memory_mib": 900, "disk_gib": 4}})
+    check("limits: make a template", status == 202, (status, got))
+    snapshot_quota(f, node, far, near)
+    wake_limit(f, node, "worker")
+    far()
+    wake_limit(f, None, "primary")
+    near()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--primary", required=True, help="ssh target of the primary")
@@ -875,7 +1047,7 @@ def main():
     p.add_argument("--worker-address", required=True, help="private IP address of the worker")
     p.add_argument("--bin", required=True, help="path of spawn-api on both hosts")
     p.add_argument("--old-worker-bin", help="path of an older spawn-api on the worker")
-    p.add_argument("--only", choices=["creates", "jobs", "terminals", "backups"], help="run only these checks")
+    p.add_argument("--only", choices=["creates", "jobs", "terminals", "backups", "limits"], help="run only these checks")
     p.add_argument("--artifacts", required=True, help="path of the artifacts on both hosts")
     p.add_argument("--ssh-config", help="ssh config file")
     p.add_argument("--port", type=int, default=28080, help="local port for the tunnel to the API")
@@ -906,6 +1078,8 @@ def main():
             terminals(f, node)
         if args.only in (None, "backups"):
             backups(f, node)
+        if args.only in (None, "limits"):
+            limits(f, node)
         f.clean()
     finally:
         if f.tunnel:

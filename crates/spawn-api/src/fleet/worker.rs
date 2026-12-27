@@ -261,6 +261,7 @@ async fn heartbeat(app: &App, w: &Worker) -> Result<()> {
         self_fence: w.self_fence,
         fence_after_s: w.fence_after.as_secs(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        snapshots: app.sandboxes.snapshots_here(),
     };
     let reply: HeartbeatReply = tokio::time::timeout(
         heartbeat_timeout(w.fence_after),
@@ -281,6 +282,8 @@ async fn heartbeat(app: &App, w: &Worker) -> Result<()> {
     if sent.elapsed() < w.fence_after {
         app.sandboxes.set_fenced(false);
     }
+    app.sandboxes
+        .set_snapshots_elsewhere(reply.snapshots_elsewhere);
     w.events_after.store(reply.events_after, Ordering::SeqCst);
     for id in &reply.release {
         eprintln!("fleet: {id} runs on another host now; removing it here");

@@ -25,7 +25,7 @@ this format: `{"error": {"code", "message", "request_id", "retryable"}}`.
 | `sandbox_cold` | 503 | Yes | A worker stopped the sandbox, and the primary starts it again. |
 | `stale_route` | 409 | Yes | Forward listener only: the sandbox moved or started again on another host. |
 | `sandbox_paused` | 503 | No | Forward listener only: the sandbox is paused and `X-Spawnbox-Wake: never` was set. |
-| `wake_busy` | 503 | Yes | Forward listener only: the host wakes too many sandboxes now. The response has `Retry-After: 5`. |
+| `wake_busy` | 503 | Yes | Forward listener only: the host, or the tenant on that host, wakes too many sandboxes now. The response has `Retry-After: 5`. |
 | `too_many_requests` | 503 | Yes | The forward listener has too many requests in flight for the sandbox. The response has `Retry-After: 1`. Also: too many volume backups and restores run at the same time. |
 | `not_ready` | 503 | Yes | Forward listener only: the service on the port is not healthy after 30 s. |
 | `upstream_timeout` | 504 | No | Forward listener only: the wake or the app took too long. |
@@ -568,6 +568,10 @@ request to the port.
     A request waits up to `--forward-wake-queue-s` (default 10) for a
     slot, then gets `503 wake_busy`. Requests for a sandbox that another
     request already wakes wait for that wake and take no slot.
+  - The tenant quota `concurrent_wakes` (default: no limit): the part of
+    these wakes that one tenant can use on each host. The other requests of
+    the tenant wait and take no slot of the host, so other tenants can
+    still wake their sandboxes. The wait and the error are the same.
   - `--forward-max-in-flight` (default 1024): requests and WebSockets in
     flight for one sandbox. More get `503 too_many_requests`.
   - A wake can take up to 60 s. Then the request gets
@@ -881,11 +885,22 @@ Limits:
   | `snapshot_storage_gib` | No limit |
   | `volume_storage_gib` | No limit |
   | `persistent_sandboxes` | 0 |
+  | `concurrent_wakes` | No limit |
 
   The `default` tenant has no limits, except `persistent_sandboxes`.
   `persistent_sandboxes` counts persistent sandboxes in each state until
   they are deleted. If a request goes over a quota, the
   response is `429 quota_exceeded`.
+
+  `snapshot_storage_gib` counts the paused sandboxes on all hosts of a
+  fleet. Hosts send their totals every few seconds, so pauses at the same
+  time on different hosts can go over the quota for a short time. A host
+  that is down is not counted.
+
+  `concurrent_wakes` applies to
+  [forwarded requests](#forward-requests-from-a-gateway) on each host. It
+  must be at least 1. Over this quota, a request waits and then gets
+  `503 wake_busy`.
 
 ### Events
 

@@ -182,6 +182,7 @@ pub struct Quotas {
     pub snapshot_storage_gib: Option<u64>,
     pub volume_storage_gib: Option<u64>,
     pub persistent_sandboxes: Option<u64>,
+    pub concurrent_wakes: Option<u64>,
 }
 
 impl Default for Quotas {
@@ -196,6 +197,7 @@ impl Default for Quotas {
             snapshot_storage_gib: None,
             volume_storage_gib: None,
             persistent_sandboxes: Some(0),
+            concurrent_wakes: None,
         }
     }
 }
@@ -211,6 +213,7 @@ impl Quotas {
         snapshot_storage_gib: None,
         volume_storage_gib: None,
         persistent_sandboxes: Some(0),
+        concurrent_wakes: None,
     };
 
     pub fn admit(&self, used: Usage, vcpus: u64, memory_mib: u64) -> Result<(), ApiError> {
@@ -355,6 +358,8 @@ pub struct QuotaInput {
     pub volume_storage_gib: Option<Option<u64>>,
     #[serde(default, deserialize_with = "present")]
     pub persistent_sandboxes: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "present")]
+    pub concurrent_wakes: Option<Option<u64>>,
 }
 
 impl QuotaInput {
@@ -372,6 +377,7 @@ impl QuotaInput {
             (&mut quotas.snapshot_storage_gib, self.snapshot_storage_gib),
             (&mut quotas.volume_storage_gib, self.volume_storage_gib),
             (&mut quotas.persistent_sandboxes, self.persistent_sandboxes),
+            (&mut quotas.concurrent_wakes, self.concurrent_wakes),
         ] {
             if let Some(value) = change {
                 *field = value;
@@ -380,6 +386,11 @@ impl QuotaInput {
         if quotas.max_session_s == Some(0) || quotas.max_paused_retention_s == Some(0) {
             return Err(ApiError::invalid(
                 "max_session_s and max_paused_retention_s must be at least 1",
+            ));
+        }
+        if quotas.concurrent_wakes == Some(0) {
+            return Err(ApiError::invalid(
+                "concurrent_wakes must be at least 1; null means no limit",
             ));
         }
         Ok(quotas)
@@ -718,6 +729,18 @@ mod tests {
         let quotas = input.apply(quotas).unwrap();
         assert_eq!(quotas.monthly_egress_bytes, Some(5));
         assert_eq!(quotas.snapshot_storage_gib, None);
+    }
+
+    #[test]
+    fn a_wake_limit_is_at_least_one() {
+        let old: Quotas = serde_json::from_str(r#"{"running_sandboxes":5}"#).unwrap();
+        assert_eq!(old.concurrent_wakes, None);
+        let input = |text: &str| serde_json::from_str::<QuotaInput>(text).unwrap();
+        let set = input(r#"{"concurrent_wakes":1}"#).apply(old).unwrap();
+        assert_eq!(set.concurrent_wakes, Some(1));
+        assert!(input(r#"{"concurrent_wakes":0}"#).apply(old).is_err());
+        let cleared = input(r#"{"concurrent_wakes":null}"#).apply(set).unwrap();
+        assert_eq!(cleared.concurrent_wakes, None);
     }
 
     #[test]

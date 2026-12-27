@@ -30,7 +30,8 @@ use super::volumes::Need;
 use super::{
     Capacity, ColdStart, Config, ConfigRequest, DOWN_AFTER_MS, EgressCa, EventBatch, EventReply,
     Heartbeat, HeartbeatReply, JoinReply, JoinRequest, KeyCopy, NODE_HEADER, ROUTE_HEADER, Routes,
-    SUSPECT_AFTER_MS, SecretPush, SyncReply, TemplateCopy, UsageBatch, check_node_url, hex,
+    SUSPECT_AFTER_MS, SecretPush, SyncReply, TemplateCopy, TenantBytes, UsageBatch, check_node_url,
+    hex,
 };
 use crate::creates::{self, Found, Lookup};
 use crate::db::{
@@ -62,6 +63,7 @@ struct Live {
     capacity: Capacity,
     config_version: u64,
     placing: usize,
+    snapshots: TenantBytes,
 }
 
 pub struct Primary {
@@ -195,6 +197,12 @@ impl Primary {
         );
         clients.insert(node.to_owned(), Arc::clone(&tls));
         Ok(tls)
+    }
+
+    fn snapshots_elsewhere(&self, asking: Option<&str>, own: Option<&TenantBytes>) -> TenantBytes {
+        let live = self.live();
+        let hosts = live.iter().map(|(id, l)| (id.as_str(), &l.snapshots));
+        super::elsewhere(asking, own, hosts)
     }
 
     fn forget(&self, node: &str) {
@@ -411,6 +419,8 @@ async fn heartbeat(
             events_after: app.db.remote_event_cursor(&node.id)?,
             release: app.db.misplaced(&node.id, &reported)?,
             stale: app.db.stale_copies(&node.id, &copies)?,
+            snapshots_elsewhere: p
+                .snapshots_elsewhere(Some(&node.id), Some(&app.sandboxes.snapshots_here())),
         }))
     };
     if node.boot.as_deref() == Some(hb.boot.as_str()) && hb.seq <= node.seq {
@@ -505,10 +515,17 @@ async fn heartbeat(
             capacity: hb.capacity,
             config_version: hb.config_version,
             placing,
+            snapshots: hb.snapshots,
         },
     );
     drop(live);
+    count_snapshots(&app, p);
     reply(&app)
+}
+
+fn count_snapshots(app: &App, p: &Primary) {
+    app.sandboxes
+        .set_snapshots_elsewhere(p.snapshots_elsewhere(None, None));
 }
 
 async fn config(
@@ -737,6 +754,12 @@ fn check_nodes(app: &App) -> Result<()> {
         let age = now - node.last_seen.unwrap_or(node.created_at);
         if age > DOWN_AFTER_MS && node.state != node_state::DOWN {
             app.db.set_node_state(&node.id, node_state::DOWN)?;
+            if let Ok(p) = primary(app) {
+                if let Some(live) = p.live().get_mut(&node.id) {
+                    live.snapshots.clear();
+                }
+                count_snapshots(app, p);
+            }
             eprintln!(
                 "node {} is down: no heartbeat for {} s",
                 node.id,
@@ -2124,6 +2147,7 @@ pub(super) fn remove(app: &App, id: &str, origin: &Origin) -> Result<bool, ApiEr
         return Ok(false);
     }
     p.forget(id);
+    count_snapshots(app, p);
     retire::forget(app, id);
     if edge {
         p.bump();
