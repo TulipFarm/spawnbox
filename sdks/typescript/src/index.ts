@@ -57,6 +57,11 @@ export interface ExecStreamEvent {
   data: unknown;
 }
 
+export interface TtySize {
+  cols: number;
+  rows: number;
+}
+
 export interface StartJobRequest {
   id?: string;
   cmd: string;
@@ -65,6 +70,7 @@ export interface StartJobRequest {
   user?: string;
   timeout_s?: number;
   no_new_privs?: boolean;
+  tty?: Partial<TtySize>;
 }
 
 export interface Job {
@@ -82,6 +88,7 @@ export interface Job {
   stdout_truncated: boolean;
   stderr_truncated: boolean;
   output_removed: boolean;
+  tty: TtySize | null;
 }
 
 export interface JobOutputOptions {

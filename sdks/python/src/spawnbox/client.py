@@ -198,6 +198,7 @@ class Sandbox:
         user: str | None = None,
         timeout_s: int | None = None,
         no_new_privs: bool | None = None,
+        tty: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"cmd": cmd}
         if id is not None:
@@ -212,6 +213,8 @@ class Sandbox:
             payload["timeout_s"] = timeout_s
         if no_new_privs is not None:
             payload["no_new_privs"] = no_new_privs
+        if tty is not None:
+            payload["tty"] = tty
         return self._client.start_job(self.id, payload)
 
     def list_jobs(self) -> list[dict[str, Any]]:

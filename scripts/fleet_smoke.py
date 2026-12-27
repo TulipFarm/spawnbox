@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end checks for repeated creates, background jobs and volume backups on
-a fleet of two real hosts. Uses only the standard library. Prints a JSON report and exits
-non-zero on the first failed check.
+"""End-to-end checks for repeated creates, background jobs, terminal jobs and
+volume backups on a fleet of two real hosts. Uses only the standard library.
+Prints a JSON report and exits non-zero on the first failed check.
 
 It starts a gVisor primary on one host and a Firecracker worker on the other
 over ssh, so a `microvm-only` tenant always lands on the worker. A small TCP
@@ -24,6 +24,8 @@ import sys
 import threading
 import time
 import urllib.parse
+
+from smoke_websocket import WebSocket
 
 PROXY = r'''
 import os, socket, sys, threading, time
@@ -647,6 +649,67 @@ def jobs(f, node):
     c.done(sid)
 
 
+class Viewer:
+    def __init__(self, f, sid, job, key=True, **params):
+        query = urllib.parse.urlencode(params)
+        headers = {"Authorization": "Bearer " + f.key} if key else {}
+        self.ws = WebSocket("127.0.0.1", f.args.port, f"/v1/sandboxes/{sid}/jobs/{job}/attach?{query}", headers)
+        self.output = b""
+        self.last = None
+
+    def read(self, until=None, limit_s=60):
+        deadline = time.monotonic() + limit_s
+        while until is None or until not in self.output:
+            self.ws.sock.settimeout(max(0.1, deadline - time.monotonic()))
+            opcode, payload = self.ws.recv()
+            if opcode in (None, 8):
+                break
+            if opcode == 2:
+                self.output += payload
+            elif opcode == 1:
+                self.last = json.loads(payload)
+        return self
+
+
+def terminals(f, node):
+    c, sid = sandbox(f, node, "terminals", persistent=True, timeout_s=None)
+    job = Job(f, sid, "typed")
+    status, got = job.start(job.line("read a; echo got=$a; stty size; exit 4"), tty={"cols": 100, "rows": 30})
+    check("typed: start", status == 201 and got["tty"] == {"cols": 100, "rows": 30}, (status, got))
+    t = Viewer(f, sid, "typed", cols=90, rows=20)
+    check("typed: attach goes through the primary", t.ws.accepted, t.ws.head)
+    t.ws.send(b"hello\n")
+    t.read()
+    check("typed: input, size and result", b"got=hello\r\n20 90\r\n" in t.output and t.last["type"] == "exit" and t.last["exit_code"] == 4,
+          (t.output, t.last))
+
+    status, got = f.call("POST", f"/v1/sandboxes/{sid}/session-tokens", {"audience": "job", "job": "typed"})
+    check("typed: make a job token", status == 200, (status, got))
+    t = Viewer(f, sid, "typed", key=False, session_token=got["token"], view="true").read()
+    check("typed: a job token shows the job", t.last and t.last["type"] == "exit", (t.ws.head, t.last))
+    t = Viewer(f, sid, "typed", key=False, session_token=got["token"])
+    check("typed: a job token cannot type", t.ws.status == 401, t.ws.head)
+    t = Viewer(f, sid, "nope")
+    check("typed: an error comes back as it is", t.ws.status == 404, t.ws.head)
+
+    job = Job(f, sid, "shown")
+    status, got = job.start("i=0; while [ $i -lt 150 ]; do i=$((i+1)); echo $i; sleep 0.3; done", tty={})
+    check("shown: start", status == 201, (status, got))
+    t = Viewer(f, sid, "shown").read(b"9\r\n")
+    f.primary.stop("sbx-fleet", "KILL")
+    t.read()
+    check("shown: a lost primary ends the connection", t.last["type"] == "attached", t.last)
+    f.start_primary()
+    f.ready()
+    again = Viewer(f, sid, "shown", offset=len(t.output))
+    check("shown: attach again", again.ws.accepted, again.ws.head)
+    again.read(limit_s=90)
+    want = b"".join(b"%d\r\n" % i for i in range(1, 151))
+    check("shown: no output is missing or repeated", t.output + again.output == want and again.last["exit_code"] == 0,
+          (len(t.output), len(again.output), again.last))
+    c.done(sid)
+
+
 class Volume:
     def __init__(self, fleet, node, name):
         self.f = fleet
@@ -812,7 +875,7 @@ def main():
     p.add_argument("--worker-address", required=True, help="private IP address of the worker")
     p.add_argument("--bin", required=True, help="path of spawn-api on both hosts")
     p.add_argument("--old-worker-bin", help="path of an older spawn-api on the worker")
-    p.add_argument("--only", choices=["creates", "jobs", "backups"], help="run only these checks")
+    p.add_argument("--only", choices=["creates", "jobs", "terminals", "backups"], help="run only these checks")
     p.add_argument("--artifacts", required=True, help="path of the artifacts on both hosts")
     p.add_argument("--ssh-config", help="ssh config file")
     p.add_argument("--port", type=int, default=28080, help="local port for the tunnel to the API")
@@ -839,6 +902,8 @@ def main():
             local_crash(f, node)
         if args.only in (None, "jobs"):
             jobs(f, node)
+        if args.only in (None, "terminals"):
+            terminals(f, node)
         if args.only in (None, "backups"):
             backups(f, node)
         f.clean()

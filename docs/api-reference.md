@@ -227,12 +227,15 @@ restarts, and through a pause or a move of the sandbox.
 | `GET /v1/sandboxes/{id}/jobs/{job}` | One job. |
 | `POST /v1/sandboxes/{id}/jobs/{job}:cancel` | Stop a job. The response is the job. |
 | `GET /v1/sandboxes/{id}/jobs/{job}/output` | A part of the output, as raw bytes. |
+| `GET /v1/sandboxes/{id}/jobs/{job}/attach` | A WebSocket to the terminal of a job. |
 
 **Start a job**
 
-- Fields: `cmd` (required), `id`, `cwd`, `env`, `user`, `timeout_s` and
-  `no_new_privs`. `timeout_s` is 1 to 86400, default 3600. A job has no
-  `stdin`. The request can have a maximum of 1 MiB.
+- Fields: `cmd` (required), `id`, `cwd`, `env`, `user`, `timeout_s`,
+  `no_new_privs` and `tty`. `timeout_s` is 1 to 86400, default 3600. The
+  request can have a maximum of 1 MiB.
+- A job has no `stdin`, unless it has a terminal. Refer to
+  [Jobs with a terminal](#jobs-with-a-terminal).
 - `id` has 1 to 64 letters, digits, `-`, `_` or `.`. It starts with a
   letter or a digit. If you do not set it, Spawnbox makes one.
 - Set `id` to repeat the request safely, for example after a lost response.
@@ -261,6 +264,8 @@ restarts, and through a pause or a move of the sandbox.
 - `stdout_bytes` and `stderr_bytes`: the size of the output that is kept.
 - `stdout_truncated` and `stderr_truncated`: the output was cut.
 - `output_removed`: the output is gone.
+- `tty`: the size of its terminal (`cols` and `rows`), or `null`. It is
+  also `null` for a `lost` job.
 
 **Read the output**
 
@@ -281,7 +286,8 @@ restarts, and through a pause or a move of the sandbox.
 **Limits and rules**
 
 - Spawnbox keeps the first 8 MiB of `stdout` and of `stderr` of each job.
-  The job continues after that, but its other output is not kept.
+  The job continues after that, but its other output is not kept. A job
+  with a terminal keeps the last 8 MiB instead.
 - The output of all jobs of a sandbox can have a total of 256 MiB. Above
   this, the output of the oldest finished jobs is removed. The jobs stay
   in the list.
@@ -297,6 +303,68 @@ restarts, and through a pause or a move of the sandbox.
 - The `timeout_s` of the sandbox still applies.
 - A fork copies the processes of the jobs, but not the list of jobs.
 - To start a job starts a `cold` sandbox. To read or cancel a job does not.
+
+#### Jobs with a terminal
+
+Set `tty` to run the command on a terminal. Use this for programs that draw
+on the screen or ask questions, such as coding agents, `top` or a shell.
+Many clients can show the terminal at the same time, and the job continues
+when they all leave.
+
+- `tty` has `cols` and `rows`, each 1 to 1000. The default is 80 by 24, so
+  `"tty": {}` is sufficient. The command has `TERM=xterm-256color`.
+- All output goes to `stdout`, with the control codes of the terminal.
+  `stderr` is empty.
+- Spawnbox keeps the last 8 MiB of the output. `stdout_bytes` and offsets
+  count all bytes that the job wrote. `stdout_truncated` is `true` when the
+  start is gone. A read before the oldest kept byte starts at that byte.
+  Use `X-Spawnbox-Next-Offset` to find your position.
+- A cancel or a timeout sends `SIGTERM`, and `SIGKILL` after 5 s. An
+  interactive shell ignores `SIGTERM`, so it stops after 5 s.
+
+**Attach to the terminal**
+
+Open a WebSocket to `/jobs/{job}/attach`. The query has these fields:
+
+- `offset`: where to start in the output. The default is the last 256 KiB.
+  Use `0` for all output that is kept.
+- `cols` and `rows`: the size of your screen. Send the two together. The
+  program then gets a signal to draw its screen again.
+- `view=true`: show the terminal only. A viewer cannot type or change the
+  size.
+- `session_token`: refer to
+  [Browser session tokens](#browser-session-tokens).
+
+The server sends binary frames with the output, and these text frames:
+
+| Frame | Meaning |
+| --- | --- |
+| `{"type":"attached","offset","cols","rows"}` | The first frame. The output starts at `offset`. |
+| `{"type":"resize","cols","rows"}` | The size changed, for example from a different client. |
+| `{"type":"skipped","offset"}` | Your connection was too slow. The output continues at `offset`. |
+| `{"type":"error","message"}` | A message or some input was not accepted, or the connection is about to close. |
+| `{"type":"exit","exit_code","signal","timed_out","cancelled","duration_ms"}` | The job ended. This is the last frame. |
+
+You can send these frames, with a maximum of 1 MiB each:
+
+- A binary frame, or `{"type":"input","data"}`: input for the program.
+- `{"type":"resize","cols","rows"}`: a new size. The terminal has one
+  size, and the last change applies to all clients.
+
+These are the rules:
+
+- To connect again without a gap, add the lengths of the binary frames to
+  the `offset` of the last `attached` or `skipped` frame. Send the result
+  as `offset`.
+- A finished job sends its output again, then the `exit` frame.
+- If the program does not read its input for 5 s, Spawnbox drops the input
+  and sends an `error` frame.
+- If the sandbox pauses or stops, the server sends an `error` frame and
+  closes the connection. Attach again to resume the sandbox.
+- Spawnbox closes a connection that does not answer pings for 90 s.
+- A job without a terminal, a `lost` job, or output that is gone gives
+  `409 conflict`. An `offset` after the end of the output gives
+  `400 invalid_request`.
 
 ### Files
 
@@ -319,6 +387,8 @@ restarts, and through a pause or a move of the sandbox.
 - At the end, the server sends
   `{"type":"exit","exit_code","signal","duration_ms"}`.
 - If you close the WebSocket, Spawnbox stops the shell.
+- To keep a program when the connection closes, use a
+  [job with a terminal](#jobs-with-a-terminal).
 - A browser can use a session token with the `terminal` audience
   instead of an API key: add `session_token=<token>` to the query.
 
@@ -326,17 +396,20 @@ restarts, and through a pause or a move of the sandbox.
 
 - `POST /v1/sandboxes/{id}/session-tokens` makes a token for one
   sandbox. Fields:
-  - `audience` (required): `terminal` or `preview`.
+  - `audience` (required): `terminal`, `job` or `preview`.
   - `port`: the published port that a `preview` token opens. It is
-    required for `preview`, and not allowed for `terminal`.
+    required for `preview`, and not allowed for the others.
+  - `job`: the ID of the job that a `job` token shows. It is required for
+    `job`, and not allowed for the others.
   - `ttl_s`: 1 to 900, default 900.
 - The response has `token` and `expires_at`. The key must have
-  `sandboxes:write`. A missing or bad `audience` or `port` gives
+  `sandboxes:write`. A missing or bad `audience`, `port` or `job` gives
   `400 invalid_request`.
 - The token is a JWT (HS256) with an `aud` claim. A `terminal` token
-  opens only the terminal of that sandbox. A `preview` token opens only
-  the `private` preview URL of that port. A token does not work on other
-  API calls.
+  opens the terminal of that sandbox, and can attach to its jobs. A `job`
+  token can only attach to that job with `view=true`, so its holder cannot
+  type. A `preview` token opens only the `private` preview URL of that
+  port. A token does not work on other API calls.
 - The token stops at `expires_at`, or when the key that made it is
   revoked.
 - Each new token records a `sandbox.session_token_created` event, with
@@ -832,9 +905,11 @@ Limits:
     `.retiring`, `.retired`, `.removed`, `.fenced` (with `node` and
     `reason`), primary only
   - `exec.started`, `exec.finished` (with the last 64 KiB of output)
-  - `job.started` (with `job`, `cmd`, `cwd`, `user` and `timeout_s`),
-    `job.finished` (with `job`, `exit_code`, `signal`, `timed_out`,
-    `cancelled` and `duration_ms`)
+  - `job.started` (with `job`, `cmd`, `cwd`, `user`, `timeout_s` and
+    `tty`), `job.finished` (with `job`, `exit_code`, `signal`,
+    `timed_out`, `cancelled` and `duration_ms`)
+  - `job.attached` (with `job` and `view`), `job.detached` (with `job`,
+    `view`, `reason` and `duration_ms`)
   - `pty.opened`, `pty.closed`
   - `service.started` (with `pid`), `service.exited` (with `exit`),
     `service.unhealthy` (with `failures`), `service.restarted` (with

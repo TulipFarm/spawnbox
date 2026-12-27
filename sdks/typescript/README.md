@@ -120,7 +120,7 @@ for await (const ev of sandbox.execStream({ cmd: "seq 1 5" })) {
 | `cancelJob(sandboxId, jobId)` / `sandbox.cancelJob(jobId)` | `Promise<Job>` | Stop a job |
 | `jobOutput(sandboxId, jobId, options?)` / `sandbox.jobOutput(jobId, options?)` | `Promise<JobOutput>` | Read up to 1 MiB of output (`{ data, nextOffset, end, truncated }`). Options: `stream`, `offset` and `waitS`, the seconds to wait for output |
 
-`StartJobRequest` fields: `cmd` (required), `id`, `cwd`, `env`, `user`, `timeout_s`, `no_new_privs`.
+`StartJobRequest` fields: `cmd` (required), `id`, `cwd`, `env`, `user`, `timeout_s`, `no_new_privs`, `tty`. `tty: { cols: 120, rows: 40 }` runs the command on a terminal.
 
 ```ts
 const job = await sandbox.startJob({ cmd: "make test", timeout_s: 7200 });

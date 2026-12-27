@@ -130,7 +130,7 @@ for ev in sb.exec_stream("seq 1 5"):
 
 | Method | Returns | Description |
 | --- | --- | --- |
-| `sb.start_job(cmd, *, id=None, cwd=None, env=None, user=None, timeout_s=None, no_new_privs=None)` | `dict[str, Any]` | Start a command in the background. A repeat with the same `id` and fields gives the same job. Without `id`, the SDK makes one |
+| `sb.start_job(cmd, *, id=None, cwd=None, env=None, user=None, timeout_s=None, no_new_privs=None, tty=None)` | `dict[str, Any]` | Start a command in the background. A repeat with the same `id` and fields gives the same job. Without `id`, the SDK makes one. `tty={"cols": 120, "rows": 40}` runs it on a terminal |
 | `sb.list_jobs()` | `list[dict[str, Any]]` | List the jobs, the oldest first |
 | `sb.get_job(job_id)` | `dict[str, Any] \| None` | Get a job, or `None` if `404`. `state` is `running`, `finished` or `lost` |
 | `sb.cancel_job(job_id)` | `dict[str, Any]` | Stop a job |

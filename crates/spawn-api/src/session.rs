@@ -22,6 +22,10 @@ pub fn preview(port: u16) -> String {
     format!("preview:{port}")
 }
 
+pub fn job(id: &str) -> String {
+    format!("job:{id}")
+}
+
 const HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]

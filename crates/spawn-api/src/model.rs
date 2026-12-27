@@ -615,6 +615,36 @@ impl Exec {
     }
 }
 
+const MAX_TTY: u32 = 1000;
+
+pub fn check_tty(cols: Option<u32>, rows: Option<u32>) -> Result<(), ApiError> {
+    for (name, n) in [("cols", cols), ("rows", rows)] {
+        if n.is_some_and(|n| n == 0 || n > MAX_TTY) {
+            return Err(ApiError::invalid(format!("{name} must be 1 to {MAX_TTY}")));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TtySize {
+    pub cols: u32,
+    pub rows: u32,
+}
+
+impl Default for TtySize {
+    fn default() -> Self {
+        Self { cols: 80, rows: 24 }
+    }
+}
+
+impl TtySize {
+    pub fn check(self) -> Result<(), ApiError> {
+        check_tty(Some(self.cols), Some(self.rows))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartJob {
@@ -627,6 +657,7 @@ pub struct StartJob {
     pub timeout_s: Option<u32>,
     #[serde(default)]
     pub no_new_privs: bool,
+    pub tty: Option<TtySize>,
 }
 
 impl StartJob {
@@ -643,6 +674,9 @@ impl StartJob {
             self.user.as_deref(),
             &self.env,
         )?;
+        if let Some(tty) = self.tty {
+            tty.check()?;
+        }
         check_timeout(self.timeout_s, DEFAULT_JOB_TIMEOUT_S, MAX_JOB_TIMEOUT_S)
     }
 }

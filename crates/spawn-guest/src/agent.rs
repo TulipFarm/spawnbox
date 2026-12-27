@@ -16,13 +16,14 @@ use spawn_proto::guest::v1::services_server::{Services, ServicesServer};
 use spawn_proto::guest::v1::volumes_server::{Volumes, VolumesServer};
 use spawn_proto::guest::v1::{
     ApplyRequest, ApplyResponse, ArchiveChunk, ArchiveSummary, ArchiveWriteChunk, ExecEvent,
-    ExecRequest, FileInfo, HelloRequest, HelloResponse, JobOutputRequest, JobOutputResponse,
-    JobRequest, JobStartRequest, JobStartResponse, JobStatus, JobsListRequest, JobsListResponse,
-    ListResponse, MountRequest, MountResponse, PathRequest, PortInput, PortOutput, PtyInput,
-    PtyOutput, ReadChunk, RemoveRequest, RemoveResponse, SealRequest, SealResponse, ServiceEvent,
-    ServiceLogChunk, ServiceLogsRequest, ServiceRestartRequest, ServiceRestartResponse,
-    ServicesListRequest, ServicesListResponse, ServicesStartRequest, ServicesStartResponse,
-    ServicesWatchRequest, UnpackEvent, UnpackRequest, WriteChunk, port_input, pty_input,
+    ExecRequest, FileInfo, HelloRequest, HelloResponse, JobInputRequest, JobInputResponse,
+    JobOutputRequest, JobOutputResponse, JobRequest, JobStartRequest, JobStartResponse, JobStatus,
+    JobsListRequest, JobsListResponse, ListResponse, MountRequest, MountResponse, PathRequest,
+    PortInput, PortOutput, PtyInput, PtyOutput, ReadChunk, RemoveRequest, RemoveResponse,
+    SealRequest, SealResponse, ServiceEvent, ServiceLogChunk, ServiceLogsRequest,
+    ServiceRestartRequest, ServiceRestartResponse, ServicesListRequest, ServicesListResponse,
+    ServicesStartRequest, ServicesStartResponse, ServicesWatchRequest, UnpackEvent, UnpackRequest,
+    WriteChunk, port_input, pty_input,
 };
 use spawn_proto::{GUEST_TCP_PORT, GUEST_VSOCK_PORT, PROTOCOL_VERSION};
 use tokio::net::TcpListener;
@@ -334,6 +335,13 @@ impl Jobs for Agent {
         JobsClient::new(pid1().await?)
             .output(req.into_inner())
             .await
+    }
+
+    async fn input(
+        &self,
+        req: Request<JobInputRequest>,
+    ) -> Result<Response<JobInputResponse>, Status> {
+        JobsClient::new(pid1().await?).input(req.into_inner()).await
     }
 }
 

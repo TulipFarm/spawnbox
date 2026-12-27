@@ -1,8 +1,9 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
@@ -18,8 +19,11 @@ use tokio::sync::{mpsc, oneshot};
 use tonic::{Status, Streaming};
 
 use crate::exec;
+use crate::supervisor::lock;
 
 pub type OutputSender = mpsc::Sender<Result<PtyOutput, Status>>;
+
+pub const TERM: &str = "xterm-256color";
 
 const HANGUP_GRACE: Duration = Duration::from_secs(2);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
@@ -33,39 +37,53 @@ pub struct Session {
 
 pub fn start(req: PtyStart) -> Result<Session, Status> {
     let user = exec::user(&req.user)?;
-    let size = winsize(req.cols, req.rows);
-    let pty = openpty(Some(&size), None).map_err(|e| Status::internal(format!("openpty: {e}")))?;
-    fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
-        .map_err(|e| Status::internal(format!("set the terminal non-blocking: {e}")))?;
-    for fd in [&pty.master, &pty.slave] {
-        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
-            .map_err(|e| Status::internal(format!("set close-on-exec: {e}")))?;
-    }
-
     let mut cmd = Command::new(crate::exec::shell());
     if req.cmd.is_empty() {
         cmd.arg("-l");
     } else {
         cmd.arg("-lc").arg(&req.cmd);
     }
-    let io = |fd: &OwnedFd| -> Result<Stdio, Status> {
-        fd.try_clone()
-            .map(Stdio::from)
-            .map_err(|e| Status::internal(format!("dup terminal: {e}")))
-    };
     cmd.uid(user.uid.as_raw())
         .gid(user.gid.as_raw())
         .env("HOME", &user.dir)
         .env("USER", &user.name)
         .env("LOGNAME", &user.name)
-        .env("TERM", "xterm-256color")
+        .env("TERM", TERM)
         .envs(&req.env)
         .current_dir(exec::cwd(&req.cwd))
-        .stdin(io(&pty.slave)?)
-        .stdout(io(&pty.slave)?)
-        .stderr(io(&pty.slave)?)
         .kill_on_drop(true);
-    let no_new_privs = req.no_new_privs;
+    let size = winsize(req.cols, req.rows);
+    let master = open(cmd.as_std_mut(), &size, req.no_new_privs)?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| Status::failed_precondition(format!("cannot start terminal: {e}")))?;
+    Ok(Session {
+        master: Arc::new(master),
+        child,
+        started: Instant::now(),
+    })
+}
+
+fn open(
+    cmd: &mut std::process::Command,
+    size: &Winsize,
+    no_new_privs: bool,
+) -> Result<AsyncFd<OwnedFd>, Status> {
+    let pty = openpty(Some(size), None).map_err(|e| Status::internal(format!("openpty: {e}")))?;
+    fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
+        .map_err(|e| Status::internal(format!("set the terminal non-blocking: {e}")))?;
+    for fd in [&pty.master, &pty.slave] {
+        fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+            .map_err(|e| Status::internal(format!("set close-on-exec: {e}")))?;
+    }
+    let io = |fd: &OwnedFd| -> Result<Stdio, Status> {
+        fd.try_clone()
+            .map(Stdio::from)
+            .map_err(|e| Status::internal(format!("dup terminal: {e}")))
+    };
+    cmd.stdin(io(&pty.slave)?)
+        .stdout(io(&pty.slave)?)
+        .stderr(io(&pty.slave)?);
     // SAFETY: runs in the forked child before exec and only calls async-signal-safe functions (setsid, ioctl, prctl).
     unsafe {
         cmd.pre_exec(move || {
@@ -84,19 +102,76 @@ pub fn start(req: PtyStart) -> Result<Session, Status> {
             Ok(())
         });
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| Status::failed_precondition(format!("cannot start terminal: {e}")))?;
-    drop(cmd);
-    drop(pty.slave);
     // SAFETY: an OwnedFd is open until dropped and always returns the same descriptor.
-    let master = unsafe { AsyncFd::register(pty.master) }
-        .map_err(|e| Status::internal(format!("watch terminal: {e}")))?;
-    Ok(Session {
-        master: Arc::new(master),
-        child,
-        started: Instant::now(),
-    })
+    unsafe { AsyncFd::register(pty.master) }
+        .map_err(|e| Status::internal(format!("watch terminal: {e}")))
+}
+
+pub struct Terminal {
+    master: Mutex<Option<Arc<AsyncFd<OwnedFd>>>>,
+    size: Mutex<PtySize>,
+    writing: tokio::sync::Mutex<()>,
+}
+
+impl Terminal {
+    pub fn open(
+        cmd: &mut std::process::Command,
+        size: PtySize,
+        no_new_privs: bool,
+    ) -> Result<(Self, Arc<AsyncFd<OwnedFd>>), Status> {
+        let size = winsize(size.cols, size.rows);
+        let master = Arc::new(open(cmd, &size, no_new_privs)?);
+        let terminal = Self {
+            master: Mutex::new(Some(Arc::clone(&master))),
+            size: Mutex::new(PtySize {
+                cols: size.ws_col.into(),
+                rows: size.ws_row.into(),
+            }),
+            writing: tokio::sync::Mutex::default(),
+        };
+        Ok((terminal, master))
+    }
+
+    pub fn size(&self) -> PtySize {
+        *lock(&self.size)
+    }
+
+    pub fn close(&self) {
+        lock(&self.master).take();
+    }
+
+    fn master(&self) -> io::Result<Arc<AsyncFd<OwnedFd>>> {
+        lock(&self.master)
+            .clone()
+            .ok_or_else(|| io::Error::other("the terminal is closed"))
+    }
+
+    pub fn resize(&self, size: PtySize) -> io::Result<()> {
+        let master = self.master()?;
+        let size = winsize(size.cols, size.rows);
+        let new = PtySize {
+            cols: size.ws_col.into(),
+            rows: size.ws_row.into(),
+        };
+        let mut now = lock(&self.size);
+        if *now == new {
+            if let Ok(pgid) = nix::unistd::tcgetpgrp(master.get_ref())
+                && pgid.as_raw() > 1
+            {
+                signal(Some(pgid), Signal::SIGWINCH);
+            }
+        } else {
+            resize(&master, new.cols, new.rows);
+            *now = new;
+        }
+        Ok(())
+    }
+
+    pub async fn write(&self, data: &[u8]) -> io::Result<()> {
+        let master = self.master()?;
+        let _turn = self.writing.lock().await;
+        write_all(&master, data).await
+    }
 }
 
 pub async fn run(mut session: Session, input: Streaming<PtyInput>, tx: OutputSender) {
@@ -237,7 +312,7 @@ fn signal(pgid: Option<Pid>, signal: Signal) {
     }
 }
 
-async fn read(fd: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<usize> {
+pub async fn read(fd: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         let mut guard = fd.readable().await?;
         if let Ok(result) =

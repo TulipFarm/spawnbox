@@ -40,6 +40,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 
+use crate::attach::{self, AttachQuery};
 use crate::creates;
 use crate::db::{self, Db, state};
 use crate::egress::Network;
@@ -1252,6 +1253,7 @@ pub fn router(app: AppState) -> Router {
             get(jobs::get_one).post(jobs::action),
         )
         .route("/v1/sandboxes/{id}/jobs/{job}/output", get(jobs::output))
+        .route("/v1/sandboxes/{id}/jobs/{job}/attach", get(attach::open))
         .route("/v1/sandboxes/{id}/pty", get(terminal::open))
         .route("/v1/sandboxes/{id}/session-tokens", post(session_token))
         .route("/v1/sandboxes/{id}/git:clone", post(git_clone))
@@ -1559,7 +1561,14 @@ fn session_caller(app: &App, req: &Request) -> Result<Option<Caller>, ApiError> 
     let Some(id) = tenancy::sandbox_in_path(path) else {
         return Ok(None);
     };
-    if req.method() != axum::http::Method::GET || path != format!("/v1/sandboxes/{id}/pty") {
+    let job = path
+        .strip_prefix("/v1/sandboxes/")
+        .and_then(|rest| rest.strip_prefix(id))
+        .and_then(|rest| rest.strip_prefix("/jobs/"))
+        .and_then(|rest| rest.strip_suffix("/attach"))
+        .filter(|job| crate::model::is_job_id(job));
+    let pty = path == format!("/v1/sandboxes/{id}/pty");
+    if req.method() != axum::http::Method::GET || !(pty || job.is_some()) {
         return Ok(None);
     }
     let from_header = req
@@ -1573,13 +1582,18 @@ fn session_caller(app: &App, req: &Request) -> Result<Option<Caller>, ApiError> 
         let query = req.uri().query()?;
         crate::ports::take_param(query, crate::session::PTY_PARAM).0
     });
-    match token {
-        Some(token) => Ok(app
-            .sessions
-            .caller(&app.db, &token, id, crate::session::TERMINAL, now_ms())?
-            .map(|(caller, _)| caller)),
-        None => Ok(None),
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let opens = |aud: &str| app.sessions.caller(&app.db, &token, id, aud, now_ms());
+    let mut found = opens(crate::session::TERMINAL)?;
+    if found.is_none()
+        && let Some(job) = job
+        && Query::<AttachQuery>::try_from_uri(req.uri()).is_ok_and(|query| query.view)
+    {
+        found = opens(&crate::session::job(job))?;
     }
+    Ok(found.map(|(caller, _)| caller))
 }
 
 #[derive(Deserialize)]
@@ -1588,21 +1602,28 @@ struct SessionTokenRequest {
     ttl_s: Option<u64>,
     audience: Option<String>,
     port: Option<u16>,
+    job: Option<String>,
 }
 
 impl SessionTokenRequest {
     fn audience(&self) -> Result<String, ApiError> {
-        match (self.audience.as_deref(), self.port) {
-            (Some("terminal"), None) => Ok(crate::session::TERMINAL.to_owned()),
-            (Some("preview"), Some(port)) if port > 0 => Ok(crate::session::preview(port)),
-            (Some("preview"), _) => Err(ApiError::invalid(
+        match (self.audience.as_deref(), self.port, self.job.as_deref()) {
+            (Some("terminal"), None, None) => Ok(crate::session::TERMINAL.to_owned()),
+            (Some("preview"), Some(port), None) if port > 0 => Ok(crate::session::preview(port)),
+            (Some("preview"), _, None) => Err(ApiError::invalid(
                 "a preview token needs port, the published port it opens",
             )),
-            (Some("terminal"), Some(_)) => {
-                Err(ApiError::invalid("port is only for a preview token"))
+            (Some("job"), None, Some(job)) if crate::model::is_job_id(job) => {
+                Ok(crate::session::job(job))
             }
+            (Some("job"), None, _) => Err(ApiError::invalid(
+                "a job token needs job, the id of the job it shows",
+            )),
+            (Some("terminal" | "preview" | "job"), ..) => Err(ApiError::invalid(
+                "port is only for a preview token, and job only for a job token",
+            )),
             _ => Err(ApiError::invalid(
-                "audience must be \"terminal\" or \"preview\"",
+                "audience must be \"terminal\", \"preview\" or \"job\"",
             )),
         }
     }

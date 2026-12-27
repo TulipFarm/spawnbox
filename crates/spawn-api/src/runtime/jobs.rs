@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spawn_proto::guest::v1::jobs_client::JobsClient;
 use spawn_proto::guest::v1::{
-    JobOutputRequest, JobOutputResponse, JobRequest, JobStartRequest, JobStatus, JobsListRequest,
-    JobsListResponse,
+    JobInputRequest, JobOutputRequest, JobOutputResponse, JobRequest, JobStartRequest, JobStatus,
+    JobsListRequest, JobsListResponse, PtySize,
 };
 use tokio::sync::{mpsc, watch};
 use tonic::transport::Channel;
@@ -55,6 +55,7 @@ pub fn status_json(job: &JobStatus) -> Value {
         "stdout_truncated": job.stdout_truncated,
         "stderr_truncated": job.stderr_truncated,
         "output_removed": job.output_removed,
+        "tty": job.tty.map(|tty| json!({ "cols": tty.cols, "rows": tty.rows })),
     })
 }
 
@@ -65,7 +66,8 @@ fn digest(job: &StartJob, timeout_s: u32) -> Vec<u8> {
         job.env,
         job.user,
         timeout_s,
-        job.no_new_privs
+        job.no_new_privs,
+        job.tty
     ]);
     Sha256::digest(fields.to_string()).to_vec()
 }
@@ -85,6 +87,85 @@ fn broken(status: &Status) -> bool {
         status.code(),
         GrpcCode::Unavailable | GrpcCode::Unknown | GrpcCode::Internal | GrpcCode::Cancelled
     )
+}
+
+pub struct Attachment {
+    pub tenant: String,
+    pub status: JobStatus,
+    owner: String,
+    channel: Channel,
+    gone: watch::Receiver<()>,
+    _busy: Busy,
+}
+
+impl Attachment {
+    pub async fn output(
+        &self,
+        offset: u64,
+        wait_ms: u32,
+    ) -> Result<Option<JobOutputResponse>, ApiError> {
+        let request = JobOutputRequest {
+            owner: self.owner.clone(),
+            id: self.status.id.clone(),
+            stderr: false,
+            offset,
+            wait_ms,
+        };
+        read_output(self.channel.clone(), self.gone.clone(), request).await
+    }
+
+    pub async fn input(&self, resize: Option<PtySize>, data: Vec<u8>) -> Result<(), Status> {
+        let request = JobInputRequest {
+            owner: self.owner.clone(),
+            id: self.status.id.clone(),
+            resize,
+            data,
+        };
+        JobsClient::new(self.channel.clone()).input(request).await?;
+        Ok(())
+    }
+
+    pub async fn now(&self) -> Result<JobStatus, ApiError> {
+        find_job(self.channel.clone(), &self.owner, &self.status.id).await
+    }
+}
+
+async fn find_job(channel: Channel, owner: &str, id: &str) -> Result<JobStatus, ApiError> {
+    let request = JobsListRequest {
+        owner: owner.to_owned(),
+        id: id.to_owned(),
+        ..JobsListRequest::default()
+    };
+    let listed = JobsClient::new(channel).list(request).await;
+    listed
+        .map_err(|status| refused(&status))?
+        .into_inner()
+        .jobs
+        .pop()
+        .ok_or_else(|| ApiError::internal("the guest returned no job"))
+}
+
+async fn read_output(
+    channel: Channel,
+    mut gone: watch::Receiver<()>,
+    request: JobOutputRequest,
+) -> Result<Option<JobOutputResponse>, ApiError> {
+    let mut client = JobsClient::new(channel);
+    let status = tokio::select! {
+        read = client.output(request) => match read {
+            Ok(output) => return Ok(Some(output.into_inner())),
+            Err(status) => status,
+        },
+        _ = gone.changed() => return Ok(None),
+    };
+    if broken(&status)
+        && tokio::time::timeout(GONE_WAIT, gone.changed())
+            .await
+            .is_ok()
+    {
+        return Ok(None);
+    }
+    Err(refused(&status))
 }
 
 type Connection = (Channel, watch::Receiver<()>, String);
@@ -119,6 +200,7 @@ impl Sandboxes {
             "cwd": job.cwd,
             "user": job.user,
             "timeout_s": timeout_s,
+            "tty": job.tty.is_some(),
         });
         env.extend(job.env);
         let request = JobStartRequest {
@@ -131,6 +213,10 @@ impl Sandboxes {
             user: job.user.unwrap_or_default(),
             timeout_ms: timeout_s * 1000,
             no_new_privs: job.no_new_privs,
+            tty: job.tty.map(|tty| PtySize {
+                cols: tty.cols,
+                rows: tty.rows,
+            }),
         };
         let reply = JobsClient::new(channel)
             .start(request)
@@ -182,17 +268,34 @@ impl Sandboxes {
         origin: &Origin,
     ) -> Result<JobStatus, ApiError> {
         let opened = self.open(sandbox, origin).await?;
-        let request = JobsListRequest {
+        find_job(opened.channel, sandbox, id).await
+    }
+
+    pub async fn attach_job(
+        &self,
+        sandbox: &str,
+        id: &str,
+        origin: &Origin,
+    ) -> Result<Attachment, ApiError> {
+        let opened = self.open(sandbox, origin).await?;
+        let status = find_job(opened.channel.clone(), sandbox, id).await?;
+        let refuse = |why| ApiError::new(Code::Conflict, format!("job {id:?} {why}"));
+        if status.tty.is_none() {
+            return Err(refuse("has no terminal; start it with tty"));
+        }
+        if status.output_removed {
+            return Err(refuse(
+                "has no output any more, to make room for newer jobs",
+            ));
+        }
+        Ok(Attachment {
+            tenant: opened.tenant,
+            status,
             owner: sandbox.to_owned(),
-            id: id.to_owned(),
-            ..JobsListRequest::default()
-        };
-        let listed = Self::list_jobs(opened.channel, request).await;
-        listed
-            .map_err(|status| refused(&status))?
-            .jobs
-            .pop()
-            .ok_or_else(|| ApiError::internal("the guest returned no job"))
+            channel: opened.channel,
+            gone: opened.gone,
+            _busy: opened.busy,
+        })
     }
 
     pub async fn cancel_job(
@@ -220,26 +323,12 @@ impl Sandboxes {
     ) -> Result<JobOutputResponse, ApiError> {
         let Opened {
             channel,
-            mut gone,
+            gone,
             busy: _busy,
             ..
         } = self.open(&request.owner, origin).await?;
-        let mut client = JobsClient::new(channel);
-        let status = tokio::select! {
-            read = client.output(request) => match read {
-                Ok(output) => return Ok(output.into_inner()),
-                Err(status) => status,
-            },
-            _ = gone.changed() => return Ok(JobOutputResponse::default()),
-        };
-        if broken(&status)
-            && tokio::time::timeout(GONE_WAIT, gone.changed())
-                .await
-                .is_ok()
-        {
-            return Ok(JobOutputResponse::default());
-        }
-        Err(refused(&status))
+        let read = read_output(channel, gone, request).await?;
+        Ok(read.unwrap_or_default())
     }
 
     pub(super) fn watch_jobs(&self, id: &str, started: Option<Started>) {

@@ -102,6 +102,10 @@ service Jobs {
   rpc Cancel(JobRequest) returns (JobStatus);
   // Output bytes from an offset, at most 1 MiB.
   rpc Output(JobOutputRequest) returns (JobOutputResponse);
+  // Types into the terminal of a job, or changes its size.
+  // FAILED_PRECONDITION if the job has no terminal or has finished,
+  // DEADLINE_EXCEEDED if it does not read its input for 5 s.
+  rpc Input(JobInputRequest) returns (JobInputResponse);
 }
 
 message ProtocolVersion {
@@ -452,6 +456,9 @@ message JobStartRequest {
   // Zero means no timeout.
   uint32 timeout_ms = 8;
   bool no_new_privs = 9;
+  // Run on a terminal of this size. All output is then in stdout, and the
+  // last bytes are kept instead of the first.
+  PtySize tty = 10;
 }
 
 message JobStartResponse {
@@ -496,13 +503,16 @@ message JobStatus {
   // 0 while it runs.
   int64 finished_at_ms = 9;
   uint64 duration_ms = 10;
-  // Bytes kept. Output past the limit is dropped and flagged.
+  // Bytes kept. Output past the limit is dropped and flagged. For a job on a
+  // terminal: all bytes so far, also those that are no longer kept.
   uint64 stdout_bytes = 11;
   uint64 stderr_bytes = 12;
   bool stdout_truncated = 13;
   bool stderr_truncated = 14;
   // The output was removed to make room for newer jobs.
   bool output_removed = 15;
+  // The size of the terminal now. Not set for a job without one.
+  PtySize tty = 16;
 }
 
 message JobOutputRequest {
@@ -519,4 +529,20 @@ message JobOutputResponse {
   // No more bytes will come after these.
   bool end = 2;
   bool truncated = 3;
+  // Where `data` starts. Past the requested offset when a terminal's older
+  // output is no longer kept.
+  uint64 offset = 4;
+  // The size of the terminal now. Not set for a job without one.
+  PtySize tty = 5;
 }
+
+message JobInputRequest {
+  string owner = 1;
+  string id = 2;
+  // Applied before `data`. Programs are told to redraw,
+  // also when the size is the same.
+  PtySize resize = 3;
+  bytes data = 4;
+}
+
+message JobInputResponse {}

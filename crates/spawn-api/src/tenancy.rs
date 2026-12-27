@@ -134,7 +134,7 @@ pub fn required_scope(method: &str, path: &str) -> Scope {
         Scope::TemplatesWrite
     } else if under("/v1/secrets") && !read {
         Scope::SecretsWrite
-    } else if read && !path.ends_with("/pty") {
+    } else if read && !path.ends_with("/pty") && !path.ends_with("/attach") {
         Scope::SandboxesRead
     } else {
         Scope::SandboxesWrite
@@ -585,6 +585,8 @@ mod tests {
             ("GET", "/v1/sandboxes", SandboxesRead),
             ("GET", "/v1/sandboxes/sbx_1/files", SandboxesRead),
             ("GET", "/v1/sandboxes/sbx_1/pty", SandboxesWrite),
+            ("GET", "/v1/sandboxes/sbx_1/jobs/a/attach", SandboxesWrite),
+            ("GET", "/v1/sandboxes/sbx_1/jobs/a/output", SandboxesRead),
             ("POST", "/v1/sandboxes/sbx_1:pause", SandboxesWrite),
             ("DELETE", "/v1/sandboxes/sbx_1", SandboxesWrite),
             ("GET", "/v1/templates/py", SandboxesRead),
