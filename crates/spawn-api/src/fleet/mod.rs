@@ -71,6 +71,8 @@ pub struct Capacity {
     #[serde(default)]
     pub memory_pressure: bool,
     pub templates: Vec<ReadyTemplate>,
+    #[serde(default)]
+    pub building: Vec<ReadyTemplate>,
     pub warm: Vec<WarmCount>,
     #[serde(default)]
     pub fingerprint: String,
@@ -300,6 +302,17 @@ pub fn local_capacity(app: &App) -> Capacity {
             })
         })
         .collect();
+    let building = app
+        .templates
+        .building()
+        .into_iter()
+        .map(|(key, spec, limits)| ReadyTemplate {
+            key,
+            spec_sha256: build_hash(&spec),
+            vcpus: limits.vcpus,
+            memory_mib: limits.memory_mib,
+        })
+        .collect();
     let (_, _, pools) = app.sandboxes.warm_pools();
     let warm = pools
         .into_iter()
@@ -320,6 +333,7 @@ pub fn local_capacity(app: &App) -> Capacity {
         memory_limit_mib,
         memory_pressure: app.sandboxes.under_pressure(),
         templates,
+        building,
         warm,
         fingerprint: app.templates.fingerprint().to_owned(),
         cpu: app.templates.cpu().to_owned(),

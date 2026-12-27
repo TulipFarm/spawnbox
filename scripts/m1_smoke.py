@@ -499,6 +499,43 @@ def template_checks():
         "invalid_request",
     )
     report["template_build_id"] = build_id
+    expiry_checks()
+
+def expiry_checks():
+    for bad in (59, -1, 31536001):
+        expect_error(
+            f"expire_unused_s {bad}",
+            *request("POST", "/v1/templates", {"name": "smoke-unused", "expire_unused_s": bad}),
+            400,
+            "invalid_request",
+        )
+    builds = {}
+    for name in ("smoke-unused", "smoke-used"):
+        status, put = request("POST", "/v1/templates", {"name": name, "setup": ["true"]})
+        check(f"put {name}", status == 202 and "expire_unused_s" not in put["template"], (status, put))
+        builds[name] = put["build"]["id"]
+        build = wait_build(name, builds[name])
+        check(f"build {name}", build["state"] == "ready", build)
+    used = create({"template": "smoke-used"})
+    saved = time.monotonic()
+    for name, build in builds.items():
+        status, put = request("POST", "/v1/templates", {"name": name, "setup": ["true"], "expire_unused_s": 60})
+        check(f"a new expiry of {name} starts no build", status == 202 and put["build"]["id"] == build
+              and put["build"]["state"] == "ready" and put["template"]["expire_unused_s"] == 60, (status, put))
+    while request("GET", "/v1/templates/smoke-unused")[0] == 200 and time.monotonic() - saved < 180:
+        time.sleep(2)
+    took = time.monotonic() - saved
+    expect_error("an unused template expires", *request("GET", "/v1/templates/smoke-unused"), 404, "not_found")
+    check("it does not expire early", took >= 58, took)
+    status, got = request("GET", "/v1/events?type=template.deleted&limit=1000")
+    gone = [e["attrs"] for e in got["events"] if e["attrs"].get("reason") == "unused"]
+    check("template.deleted says why", status == 200 and [a["name"] for a in gone] == ["smoke-unused"], got)
+    status, got = request("GET", "/v1/templates/smoke-used")
+    check("a template with a sandbox stays", status == 200 and got["current_build"] == builds["smoke-used"], (status, got))
+    request("DELETE", f"/v1/sandboxes/{used['id']}")
+    status, _ = request("DELETE", "/v1/templates/smoke-used")
+    check("delete smoke-used", status == 204, status)
+    report["template_expired_after_s"] = round(took, 1)
 
 def file_checks(sid):
     blob = bytes(range(256)) * 4
@@ -2149,6 +2186,8 @@ def usage_checks():
     status, info = request("GET", f"/v1/tenants/{tenant}")
     stored = info["usage"]["snapshot_storage_bytes"]
     check("tenant shows snapshot storage", stored > 0 and info["usage"]["monthly_egress_bytes"] > 1000, info)
+    check("snapshot storage has no shared build files", stored < (gib + 0.25) * 2**30, (stored, gib))
+    report["snapshot_storage_bytes"] = stored
 
     expect_error("a wake limit of 0",
                  *request("PATCH", f"/v1/tenants/{tenant}", {"quotas": {"concurrent_wakes": 0}}), 400, "invalid_request")

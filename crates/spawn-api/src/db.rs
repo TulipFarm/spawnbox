@@ -580,6 +580,14 @@ pub struct Template {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateUse {
+    pub tenant: String,
+    pub template: String,
+    pub in_use: bool,
+    pub last: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
     pub seq: i64,
     pub id: String,
@@ -2277,10 +2285,45 @@ impl Db {
         .collect()
     }
 
+    pub fn template_last_uses(&self) -> Result<Vec<TemplateUse>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT tenant, template,
+                    COUNT(CASE WHEN state NOT IN ('deleted', 'failed') THEN 1 END),
+                    MAX(COALESCE(ended_at, created_at))
+             FROM sandboxes GROUP BY tenant, template",
+        )?;
+        stmt.query_map((), |row| {
+            Ok(TemplateUse {
+                tenant: row.get(0)?,
+                template: row.get(1)?,
+                in_use: row.get::<_, i64>(2)? > 0,
+                last: row.get(3)?,
+            })
+        })?
+        .collect()
+    }
+
     pub fn delete_template(&self, name: &str, now: i64) -> Result<bool> {
+        self.delete_template_saved(name, None, now)
+    }
+
+    pub fn delete_template_saved(
+        &self,
+        name: &str,
+        updated_at: Option<i64>,
+        now: i64,
+    ) -> Result<bool> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let deleted = tx.execute("DELETE FROM templates WHERE name = ?1", [name])?;
+        let deleted = tx.execute(
+            "DELETE FROM templates
+             WHERE name = ?1 AND (CAST(?2 AS BIGINT) IS NULL OR updated_at = ?2)",
+            params![name, updated_at],
+        )?;
+        if deleted == 0 && updated_at.is_some() {
+            return Ok(false);
+        }
         tx.execute(
             "UPDATE builds SET state = 'removed', finished_at = COALESCE(finished_at, ?2)
              WHERE template = ?1 AND state IN ('queued', 'ready')",

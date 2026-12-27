@@ -44,6 +44,14 @@ pub const REBUILD_WAIT: Duration = Duration::from_secs(60);
 pub const REBUILD_RETRY: Duration = Duration::from_secs(5 * 60);
 const ROOT_GRACE_MS: i64 = 10 * 60 * 1000;
 
+pub fn without_expiry(spec: &str) -> String {
+    serde_json::from_str::<TemplateSpec>(spec)
+        .ok()
+        .filter(|s| s.expire_unused_s != 0)
+        .and_then(|s| serde_json::to_string(&s.without_expiry()).ok())
+        .unwrap_or_else(|| spec.to_owned())
+}
+
 struct ClaimGuard {
     store: Arc<BuildStore>,
     key: String,
@@ -1155,9 +1163,10 @@ impl Templates {
 
     fn new_build(&self, template: &str, spec: &str) -> Result<db::Build, ApiError> {
         let id = ids::new_id("bld").map_err(ApiError::internal)?;
+        let spec = without_expiry(spec);
         Ok(self
             .db
-            .insert_build(&id, template, spec, &self.fingerprint, now_ms())?)
+            .insert_build(&id, template, &spec, &self.fingerprint, now_ms())?)
     }
 
     fn queue(self: &Arc<Self>, id: String) {
@@ -1575,13 +1584,15 @@ impl Templates {
         self.secrets.specs(ns, &spec.registry_secrets)?;
         let key = scoped(ns, &spec.name);
         let json = serde_json::to_string(&spec).map_err(ApiError::internal)?;
-        let only_min_warm = self
+        let only_settings = self
             .db
             .get_template(&key)?
             .and_then(|t| serde_json::from_str::<TemplateSpec>(&t.spec).ok())
-            .is_some_and(|old| old.min_warm != spec.min_warm);
+            .is_some_and(|old| {
+                old.min_warm != spec.min_warm || old.expire_unused_s != spec.expire_unused_s
+            });
         self.db.put_template(&key, &json, now_ms())?;
-        let same = if only_min_warm {
+        let same = if only_settings {
             self.same_build(&key, &spec)?
         } else {
             None
@@ -1673,6 +1684,61 @@ impl Templates {
             self.retire(old);
         }
         Ok(())
+    }
+
+    pub fn expire_unused(&self, now: i64) -> Result<Vec<String>> {
+        let due: Vec<(db::Template, i64)> = self
+            .db
+            .list_templates()?
+            .into_iter()
+            .filter_map(|t| {
+                let spec: TemplateSpec = serde_json::from_str(&t.spec).ok()?;
+                let after = i64::from(spec.expire_unused_s) * 1000;
+                (after > 0 && now - t.updated_at >= after).then_some((t, after))
+            })
+            .collect();
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        let uses = self.db.template_last_uses()?;
+        let mut gone = Vec::new();
+        for (template, after) in due {
+            let recent = uses.iter().any(|u| {
+                (u.template == template.name
+                    || scoped(Some(&u.tenant), &u.template) == template.name)
+                    && (u.in_use || now - u.last < after)
+            });
+            if recent {
+                continue;
+            }
+            let mut current = self.current();
+            if !self
+                .db
+                .delete_template_saved(&template.name, Some(template.updated_at), now)?
+            {
+                continue;
+            }
+            if let Some(old) = current.remove(&template.name) {
+                self.retire(old);
+            }
+            drop(current);
+            eprintln!("template {:?} was not used and is deleted", template.name);
+            gone.push(template.name);
+        }
+        Ok(gone)
+    }
+
+    pub fn building(&self) -> Vec<(String, String, Limits)> {
+        self.db
+            .builds_in(&[build_state::BUILDING])
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| !b.root)
+            .filter_map(|b| {
+                let spec: TemplateSpec = serde_json::from_str(&b.spec).ok()?;
+                Some((b.template, b.spec, limits(&spec.resources)))
+            })
+            .collect()
     }
 
     pub fn build(&self, ns: Option<&str>, template: &str, id: &str) -> Result<BuildView, ApiError> {
@@ -2075,6 +2141,7 @@ mod tests {
         let key = rebuild_key("py", &spec, "f");
         let warm = TemplateSpec {
             min_warm: 3,
+            expire_unused_s: 60,
             ..spec.clone()
         };
         assert_eq!(rebuild_key("py", &warm, "f"), key);
@@ -2212,6 +2279,58 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(templates.db.start_running(id, 1).unwrap());
+    }
+
+    #[tokio::test]
+    async fn deletes_only_templates_that_nobody_used_in_time() {
+        let dir = std::env::temp_dir().join(format!("spawnbox-expiry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let templates = templates(Db::memory().unwrap(), &dir).await;
+        let hour = 3_600_000;
+        let later = now_ms() + 2 * hour;
+        let mut builds = HashMap::new();
+        for (name, expire_unused_s) in [
+            ("forever", 0),
+            ("unused", 3600),
+            ("used", 3600),
+            ("shared", 3600),
+            ("ended", 3600),
+        ] {
+            let spec = TemplateSpec {
+                name: name.into(),
+                expire_unused_s,
+                ..TemplateSpec::base(Resources::default())
+            };
+            builds.insert(name, publish_build(&templates, &spec));
+        }
+        for (id, name) in [("sbx_u", "used"), ("sbx_s", "shared"), ("sbx_e", "ended")] {
+            let (_, ready) = templates.ready(None, name).unwrap();
+            persistent_sandbox(&templates, id, &ready);
+        }
+        templates
+            .db
+            .set_state("sbx_e", 1, db::state::DELETED, later - hour / 2)
+            .unwrap();
+
+        assert!(templates.expire_unused(now_ms()).unwrap().is_empty());
+        assert_eq!(templates.expire_unused(later).unwrap(), ["unused"]);
+        assert!(templates.get(None, "unused").is_err());
+        assert!(!templates.dir.join(&builds["unused"]).exists());
+        assert!(templates.dir.join(&builds["used"]).exists());
+        assert_eq!(templates.expire_unused(later + hour).unwrap(), ["ended"]);
+
+        let saved = templates.db.get_template("used").unwrap().unwrap();
+        let before = Some(saved.updated_at - 1);
+        assert!(
+            !templates
+                .db
+                .delete_template_saved("used", before, later)
+                .unwrap()
+        );
+        assert!(templates.ready(None, "used").is_ok());
+        assert_eq!(templates.list(None).unwrap().len(), 3);
+        drop(templates);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -3363,6 +3363,8 @@ fn stored_bytes(path: &Path) -> u64 {
             .flatten()
             .map(|entry| stored_bytes(&entry.path()))
             .sum()
+    } else if meta.nlink() > 1 {
+        0
     } else {
         meta.blocks() * 512
     }

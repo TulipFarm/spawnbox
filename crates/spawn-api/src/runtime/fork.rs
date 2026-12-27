@@ -98,6 +98,7 @@ impl Sandboxes {
                 disk_write_iops: source.limits.disk_io.write_iops,
             },
             min_warm: 0,
+            expire_unused_s: 0,
             base: None,
             registry_secrets: Vec::new(),
             snapshot: Some(SnapshotOf {
