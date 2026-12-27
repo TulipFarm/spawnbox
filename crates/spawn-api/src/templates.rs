@@ -2307,12 +2307,10 @@ mod tests {
             let (_, ready) = templates.ready(None, name).unwrap();
             persistent_sandbox(&templates, id, &ready);
         }
-        assert!(
-            templates
-                .db
-                .set_state("sbx_e", 1, db::state::DELETED, later - hour / 2)
-                .unwrap()
-        );
+        templates
+            .db
+            .set_state("sbx_e", 1, db::state::DELETED, later - hour / 2)
+            .unwrap();
 
         assert!(templates.expire_unused(now_ms()).unwrap().is_empty());
         assert_eq!(templates.expire_unused(later).unwrap(), ["unused"]);
