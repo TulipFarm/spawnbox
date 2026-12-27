@@ -30,7 +30,7 @@ const WARMUP_STEP_TIMEOUT: Duration = Duration::from_secs(600);
 const CA_PATH: &str = "/usr/local/share/ca-certificates/spawnbox-egress.crt";
 
 const ROOTFS: &str = "rootfs.ext4";
-const KERNEL: &str = "vmlinux";
+pub const KERNEL: &str = "vmlinux";
 const LAYER: &str = "layer.ext4";
 const IMAGE: &str = "image.ext4";
 const IMAGE_MOUNT: &str = "/spawn/image";
@@ -115,6 +115,13 @@ impl Build {
         for (src, dest) in inputs {
             let _ = std::fs::remove_file(&dest);
             link_or_copy(src, &dest)?;
+        }
+        Ok(())
+    }
+
+    pub fn add_kernel(&self, kernel: &Path) -> Result<()> {
+        if self.backend == Backend::Firecracker && !self.kernel().is_file() {
+            link_or_copy(kernel, &self.kernel())?;
         }
         Ok(())
     }

@@ -962,6 +962,16 @@ call, from a build of that host. A
 
 #### Upgrades and old builds
 
+A new release has another kernel or base disk, so Spawnbox builds each
+template again after an upgrade. Until the new build is ready, new
+sandboxes use the build from before the upgrade. The old build must be
+on this host, its guest must be at most two minor versions apart, and
+Firecracker or gVisor and `--disk-io-engine` must not have changed. If
+one of these is not true, a create request for the template gives
+`503 rebuilding` until its new build is ready; try again. A template
+that you made from a sandbox cannot be built again, so its build stays
+in use under the same conditions.
+
 The guest in a sandbox is part of its template build. A host accepts
 guests up to two minor versions older or newer than its own. A
 persistent sandbox can live longer than that, and the host that starts

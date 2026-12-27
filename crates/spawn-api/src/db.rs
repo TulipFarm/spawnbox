@@ -2389,6 +2389,12 @@ impl Db {
             .optional()
     }
 
+    pub fn had_outdated_build(&self, template: &str) -> Result<bool> {
+        self.conn()
+            .prepare("SELECT 1 FROM builds WHERE template = ?1 AND state = 'outdated' LIMIT 1")?
+            .exists([template])
+    }
+
     pub fn builds_in(&self, states: &[&str]) -> Result<Vec<Build>> {
         if states.is_empty() {
             return Ok(Vec::new());
@@ -2450,6 +2456,22 @@ impl Db {
             params![id, guest],
         )?;
         Ok(())
+    }
+
+    pub fn guest_with_inputs(&self, fingerprint: &str) -> Result<Option<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT spec, guest FROM builds
+             WHERE fingerprint = ?1 AND guest IS NOT NULL AND guest <> '' ORDER BY seq",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([fingerprint], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_>>()?;
+        Ok(rows.into_iter().find_map(|(spec, guest)| {
+            serde_json::from_str::<crate::model::TemplateSpec>(&spec)
+                .is_ok_and(|spec| spec.snapshot.is_none())
+                .then_some(guest)
+        }))
     }
 
     pub fn set_build_uploaded(&self, id: &str, now: i64) -> Result<()> {
