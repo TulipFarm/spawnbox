@@ -155,15 +155,13 @@ impl Terminal {
         };
         let mut now = lock(&self.size);
         if *now == new {
-            if let Ok(pgid) = nix::unistd::tcgetpgrp(master.get_ref())
-                && pgid.as_raw() > 1
-            {
-                signal(Some(pgid), Signal::SIGWINCH);
+            match nix::unistd::tcgetpgrp(master.get_ref()) {
+                Ok(pgid) if pgid.as_raw() > 1 => signal(Some(pgid), Signal::SIGWINCH),
+                _ => resize(&master, new.cols, new.rows % MAX_SIZE + 1),
             }
-        } else {
-            resize(&master, new.cols, new.rows);
-            *now = new;
         }
+        resize(&master, new.cols, new.rows);
+        *now = new;
         Ok(())
     }
 

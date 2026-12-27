@@ -173,9 +173,10 @@ fn read(message: Message) -> Received {
     match message {
         Message::Binary(data) => Received::Typed((None, data.to_vec())),
         Message::Text(text) => match serde_json::from_str(text.as_str()) {
-            Ok(ClientMessage::Resize { cols, rows }) => {
-                Received::Typed((Some(PtySize { cols, rows }), Vec::new()))
-            }
+            Ok(ClientMessage::Resize { cols, rows }) => match (TtySize { cols, rows }).check() {
+                Ok(()) => Received::Typed((Some(PtySize { cols, rows }), Vec::new())),
+                Err(error) => Received::Bad(error.message),
+            },
             Ok(ClientMessage::Input { data }) => Received::Typed((None, data.into_bytes())),
             Err(error) => Received::Bad(format!("bad message: {error}")),
         },
