@@ -181,8 +181,21 @@ class Host:
             self.run(f"sudo systemctl kill --kill-whom=main -s {signal} {unit}", ok=False)
         else:
             self.run(f"sudo systemctl stop {unit}", ok=False)
+        self.stopped(unit)
+
+    def stopped(self, unit):
         gone = f"systemctl is-active {unit}"
         until(f"{unit} stops", 120, lambda: self.run(gone, ok=False) not in ("active", "deactivating"))
+
+    def crash_during(self, unit, start):
+        crash = subprocess.Popen(
+            [*self.ssh, f"read _; sudo systemctl kill --kill-whom=main -s KILL {unit}"],
+            stdin=subprocess.PIPE, text=True)
+        time.sleep(1.5)
+        got = start()
+        crash.communicate("\n")
+        self.stopped(unit)
+        return got
 
 
 class Fleet:
@@ -539,19 +552,9 @@ def old_worker(f, new_bin):
     c.one("old worker", got["id"], f.worker)
     f.works(got["id"])
     c.done(got["id"])
-    kept, sid = sandbox(f, node["id"], "old-jobs", persistent=True, timeout_s=None)
-    status, got = Job(f, sid, "early").start("true")
-    report["old_worker_job"] = [status, got]
-    check("old worker: a job is refused", status in (404, 409), (status, got))
-    kept.done(sid)
     kept, backup, was = copies(f, node["id"], "old-vol")
-    lost = Case(f, "old-lost", "fc")
-    f.proxy("lose-once")
-    status, got = lost.create()
-    check("old worker: a lost reply is an error", status == 502, (status, got))
-    status, got = lost.create()
-    check("old worker: a retry is not blocked", status == 201, (status, got))
-    report["old_worker_after_lost_reply"] = f.rows(f.worker, lost.job)
+    lost_reply(f, node["id"], "old-lost")
+    jobs(f, node["id"])
     f.worker.stop("sbx-fleet")
     f.worker_bin = new_bin
     until("old worker: the primary sees it stop", 60, lambda: f.node()["state"] != "ready")
@@ -827,8 +830,7 @@ def copies(f, node, name):
 def backups(f, node):
     v, backup, was = copies(f, node, "vol")
 
-    cut = v.back_up()
-    f.worker.stop("sbx-fleet", "KILL")
+    cut = f.worker.crash_during("sbx-fleet", v.back_up)
     got = v.backed_up(cut, "failed")
     report["backup_after_worker_crash"] = got["error"]
     until("vol: the worker is down", 90, lambda: f.node()["state"] == "down")
@@ -841,8 +843,7 @@ def backups(f, node):
     f.ready()
     check("vol: the volume is unchanged", v.digest() == was)
 
-    fresh.make(from_backup=backup)
-    f.worker.stop("sbx-fleet", "KILL")
+    f.worker.crash_during("sbx-fleet", lambda: fresh.make(from_backup=backup))
     got = fresh.restored("failed")
     report["restore_after_worker_crash"] = got["error"]
     f.start_worker()
@@ -852,22 +853,19 @@ def backups(f, node):
     check("vol-fresh: a second restore works", fresh.digest() == was)
     fresh.delete()
 
-    v.restore(backup)
-    f.worker.stop("sbx-fleet", "KILL")
+    f.worker.crash_during("sbx-fleet", lambda: v.restore(backup))
     got = v.restored()
     check("vol: a cut in-place restore says so", got["error"], got)
     f.start_worker()
     f.ready()
     check("vol: a cut in-place restore leaves whole files", v.digest() == was)
 
-    cut = v.back_up()
-    f.primary.stop("sbx-fleet", "KILL")
+    cut = f.primary.crash_during("sbx-fleet", v.back_up)
     f.start_primary()
     f.ready()
     v.backed_up(cut, "failed")
     check("vol: the volume is free after a primary crash", v.digest() == was)
-    v.restore(backup)
-    f.primary.stop("sbx-fleet", "KILL")
+    f.primary.crash_during("sbx-fleet", lambda: v.restore(backup))
     f.start_primary()
     f.ready()
     got = v.restored()
