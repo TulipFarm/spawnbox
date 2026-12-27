@@ -251,6 +251,20 @@ export class SandboxBrowser {
   }
 }
 
+export interface VolumeBackup {
+  id: string;
+  volume: string;
+  volume_id: string;
+  tenant: string;
+  size_gib: number;
+  backend: string;
+  state: "creating" | "ready" | "failed";
+  stored_bytes: number;
+  error: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
 export class SpawnboxError extends Error {
   readonly status: number;
   readonly body: string;
@@ -786,12 +800,66 @@ export class SpawnboxClient {
     return this.requestJson<Record<string, unknown>>("GET", `/v1/events${query}`);
   }
 
-  createVolume(name: string, sizeGib?: number): Promise<Record<string, unknown>> {
+  createVolume(
+    name: string,
+    sizeGib?: number,
+    options?: { fromBackup?: string },
+  ): Promise<Record<string, unknown>> {
     const payload: Record<string, unknown> = { name };
     if (sizeGib !== undefined) {
       payload.size_gib = sizeGib;
     }
+    if (options?.fromBackup !== undefined) {
+      payload.from_backup = options.fromBackup;
+    }
     return this.requestJson<Record<string, unknown>>("POST", "/v1/volumes", payload);
+  }
+
+  createVolumeBackup(name: string): Promise<VolumeBackup> {
+    return this.requestJson<VolumeBackup>(
+      "POST",
+      `/v1/volumes/${encodeURIComponent(name)}/backups`,
+    );
+  }
+
+  listVolumeBackups(name: string): Promise<{ backups: VolumeBackup[] }> {
+    return this.requestJson<{ backups: VolumeBackup[] }>(
+      "GET",
+      `/v1/volumes/${encodeURIComponent(name)}/backups`,
+    );
+  }
+
+  async getVolumeBackup(name: string, backupId: string): Promise<VolumeBackup | null> {
+    const res = await this.rawRequest(
+      "GET",
+      `/v1/volumes/${encodeURIComponent(name)}/backups/${encodeURIComponent(backupId)}`,
+    );
+    if (res.status === 404) {
+      return null;
+    }
+    return this.parseJson<VolumeBackup>(res);
+  }
+
+  async deleteVolumeBackup(name: string, backupId: string): Promise<boolean> {
+    const res = await this.rawRequest(
+      "DELETE",
+      `/v1/volumes/${encodeURIComponent(name)}/backups/${encodeURIComponent(backupId)}`,
+    );
+    if (res.status === 404) {
+      return false;
+    }
+    if (!res.ok) {
+      throw new SpawnboxError(res.status, await res.text());
+    }
+    return true;
+  }
+
+  restoreVolume(name: string, backupId: string): Promise<Record<string, unknown>> {
+    return this.requestJson<Record<string, unknown>>(
+      "POST",
+      `/v1/volumes/${encodeURIComponent(name)}:restore`,
+      { backup: backupId },
+    );
   }
 
   listVolumes(): Promise<unknown> {

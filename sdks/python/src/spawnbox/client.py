@@ -727,12 +727,57 @@ class SpawnboxClient:
         return self._request_json("GET", f"/v1/events{query}")
 
     def create_volume(
-        self, name: str, *, size_gib: int | None = None
+        self,
+        name: str,
+        *,
+        size_gib: int | None = None,
+        from_backup: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"name": name}
         if size_gib is not None:
             payload["size_gib"] = size_gib
+        if from_backup is not None:
+            payload["from_backup"] = from_backup
         return self._request_json("POST", "/v1/volumes", payload)
+
+    def create_volume_backup(self, name: str) -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/v1/volumes/{urllib.parse.quote(name, safe='')}/backups"
+        )
+
+    def list_volume_backups(self, name: str) -> dict[str, Any]:
+        return self._request_json(
+            "GET", f"/v1/volumes/{urllib.parse.quote(name, safe='')}/backups"
+        )
+
+    def get_volume_backup(self, name: str, backup_id: str) -> dict[str, Any] | None:
+        status, body = self._raw_request(
+            "GET",
+            f"/v1/volumes/{urllib.parse.quote(name, safe='')}"
+            f"/backups/{urllib.parse.quote(backup_id, safe='')}",
+        )
+        if status == 404:
+            return None
+        return self._parse_json(status, body)
+
+    def delete_volume_backup(self, name: str, backup_id: str) -> bool:
+        status, body = self._raw_request(
+            "DELETE",
+            f"/v1/volumes/{urllib.parse.quote(name, safe='')}"
+            f"/backups/{urllib.parse.quote(backup_id, safe='')}",
+        )
+        if status == 404:
+            return False
+        if not (200 <= status < 300):
+            raise SpawnboxError(status, body.decode("utf-8", errors="replace"))
+        return True
+
+    def restore_volume(self, name: str, backup_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/v1/volumes/{urllib.parse.quote(name, safe='')}:restore",
+            {"backup": backup_id},
+        )
 
     def list_volumes(self) -> Any:
         return self._request_json("GET", "/v1/volumes")
@@ -1090,11 +1135,32 @@ class AsyncSpawnboxClient:
         return await asyncio.to_thread(self._sync.delete_sandbox, sandbox_id)
 
     async def create_volume(
-        self, name: str, *, size_gib: int | None = None
+        self,
+        name: str,
+        *,
+        size_gib: int | None = None,
+        from_backup: str | None = None,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
-            self._sync.create_volume, name, size_gib=size_gib
+            self._sync.create_volume, name, size_gib=size_gib, from_backup=from_backup
         )
+
+    async def create_volume_backup(self, name: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync.create_volume_backup, name)
+
+    async def list_volume_backups(self, name: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync.list_volume_backups, name)
+
+    async def get_volume_backup(
+        self, name: str, backup_id: str
+    ) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._sync.get_volume_backup, name, backup_id)
+
+    async def delete_volume_backup(self, name: str, backup_id: str) -> bool:
+        return await asyncio.to_thread(self._sync.delete_volume_backup, name, backup_id)
+
+    async def restore_volume(self, name: str, backup_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._sync.restore_volume, name, backup_id)
 
     async def list_volumes(self) -> Any:
         return await asyncio.to_thread(self._sync.list_volumes)

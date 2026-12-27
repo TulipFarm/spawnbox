@@ -44,6 +44,7 @@ use crate::creates;
 use crate::db::{self, Db, state};
 use crate::egress::Network;
 use crate::events::{Filter, Origin};
+use crate::fleet::backups::{self, Backups};
 use crate::fleet::pki::Peer;
 use crate::fleet::primary::{self, Primary};
 use crate::fleet::worker::{self, Worker};
@@ -55,8 +56,8 @@ use crate::metering::{HOUR_MS, Meter, Totals, hour_start, month_start};
 use crate::metrics;
 use crate::model::{
     ApiError, BASE_TEMPLATE, Code, CreateSandbox, CreateVolume, Exec, ForkSandbox, GitClone,
-    Resources, SandboxView, SecretInput, SecretView, SnapshotSandbox, TemplateSpec, Timings,
-    VolumeMount, check_user, label_filters, rfc3339_ms,
+    Resources, RestoreVolume, SandboxView, SecretInput, SecretView, SnapshotSandbox, TemplateSpec,
+    Timings, VolumeMount, check_user, label_filters, rfc3339_ms,
 };
 use crate::otlp::Otlp;
 use crate::runtime::{Busy, Parts, Sandboxes, Settings, now_ms};
@@ -342,6 +343,7 @@ pub struct App {
     pub(crate) templates: Arc<Templates>,
     pub(crate) secrets: Arc<Secrets>,
     pub(crate) volumes: Arc<Volumes>,
+    pub(crate) backups: Backups,
     pub db: Db,
     pub preview_url: String,
     pub role: Role,
@@ -645,6 +647,15 @@ async fn run(
             json!({ "reason": "server_restarted" }),
         );
     }
+    let mut cut_backups = Vec::new();
+    if !matches!(role, Role::Worker(_)) {
+        let restores;
+        (cut_backups, restores) = db.interrupt_volume_work(now_ms())?;
+        let stopped = cut_backups.len() + restores;
+        if stopped > 0 {
+            eprintln!("{stopped} volume backups and restores from the last run did not finish");
+        }
+    }
     let lost = db.delete_unfinished(now_ms())?;
     if !lost.is_empty() {
         eprintln!(
@@ -709,6 +720,16 @@ async fn run(
         }
         None => None,
     };
+    if let Some(store) = build_store.clone().filter(|_| !cut_backups.is_empty()) {
+        tokio::spawn(async move {
+            for id in cut_backups {
+                if let Err(error) = store.drop_unfinished_backup(&id).await {
+                    eprintln!("delete the object of backup {id}: {error:#}");
+                }
+            }
+        });
+    }
+    let backups = Backups::new(build_store.clone());
     let wait_for_base = args.database_url.is_none()
         || !db
             .builds_in(&[crate::db::build_state::READY])?
@@ -791,6 +812,7 @@ async fn run(
         templates,
         secrets,
         volumes,
+        backups,
         db,
         preview_url: args.preview_url.clone(),
         sessions,
@@ -1283,7 +1305,18 @@ pub fn router(app: AppState) -> Router {
             get(get_secret).patch(update_secret).delete(delete_secret),
         )
         .route("/v1/volumes", post(create_volume).get(list_volumes))
-        .route("/v1/volumes/{name}", get(get_volume).delete(delete_volume))
+        .route(
+            "/v1/volumes/{name}",
+            get(get_volume).delete(delete_volume).post(restore_volume),
+        )
+        .route(
+            "/v1/volumes/{name}/backups",
+            post(create_volume_backup).get(list_volume_backups),
+        )
+        .route(
+            "/v1/volumes/{name}/backups/{id}",
+            get(get_volume_backup).delete(delete_volume_backup),
+        )
         .route("/v1/tenants", post(create_tenant).get(list_tenants))
         .route(
             "/v1/tenants/{id}",
@@ -2208,8 +2241,27 @@ fn volume_view(app: &App, volume: db::Volume) -> Result<Value, ApiError> {
         "node": node,
         "backend": volume.backend,
         "mounts": mounts,
+        "state": volume.state.as_str(),
+        "backup": volume.backup,
+        "error": volume.error,
         "created_at": rfc3339_ms(volume.created_at),
     }))
+}
+
+fn volume_backup_view(backup: &db::VolumeBackup) -> Value {
+    json!({
+        "id": backup.id,
+        "volume": backup.name,
+        "volume_id": backup.volume,
+        "tenant": backup.tenant,
+        "size_gib": backup.size_gib,
+        "backend": backup.backend,
+        "state": backup.state,
+        "stored_bytes": backup.stored_bytes,
+        "error": backup.error,
+        "created_at": rfc3339_ms(backup.created_at),
+        "finished_at": backup.finished_at.map(rfc3339_ms),
+    })
 }
 
 fn volume_attrs(volume: &db::Volume) -> Value {
@@ -2228,7 +2280,10 @@ async fn create_volume(
         .db
         .get_tenant(ns.as_deref().unwrap_or(DEFAULT_TENANT))?
         .ok_or_else(tenant_not_found)?;
-    let volume = app.volumes.create(&tenant, &req)?;
+    let volume = match &req.from_backup {
+        Some(from) => backups::create_volume(&app, &origin, &tenant, &req, from).await?,
+        None => app.volumes.create(&tenant, &req, None)?,
+    };
     app.sandboxes.hub.record(
         "volume.created",
         &origin,
@@ -2284,6 +2339,78 @@ async fn delete_volume(
         None,
         volume_attrs(&volume),
     );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn restore_volume(
+    State(app): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Extension(origin): Extension<Origin>,
+    Query(query): Query<TenantQuery>,
+    Path(name_action): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let Some((name, "restore")) = name_action.split_once(':') else {
+        return Err(ApiError::new(Code::NotFound, "no such endpoint"));
+    };
+    let ns = namespace(&app, &caller, query.tenant.as_deref())?;
+    let tenant = ns.as_deref().unwrap_or(DEFAULT_TENANT);
+    let req: RestoreVolume = parse(&body)?;
+    let volume = backups::restore(&app, &origin, tenant, name, &req.backup).await?;
+    Ok((StatusCode::ACCEPTED, Json(volume_view(&app, volume)?)))
+}
+
+async fn create_volume_backup(
+    State(app): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Extension(origin): Extension<Origin>,
+    Query(query): Query<TenantQuery>,
+    Path(name): Path<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let ns = namespace(&app, &caller, query.tenant.as_deref())?;
+    let tenant = ns.as_deref().unwrap_or(DEFAULT_TENANT);
+    let backup = backups::create(&app, &origin, tenant, &name).await?;
+    Ok((StatusCode::ACCEPTED, Json(volume_backup_view(&backup))))
+}
+
+async fn list_volume_backups(
+    State(app): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<TenantQuery>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let ns = namespace(&app, &caller, query.tenant.as_deref())?;
+    let backups: Vec<Value> = app
+        .db
+        .volume_backups(ns.as_deref().unwrap_or(DEFAULT_TENANT), &name)?
+        .iter()
+        .map(volume_backup_view)
+        .collect();
+    Ok(Json(json!({ "backups": backups })))
+}
+
+async fn get_volume_backup(
+    State(app): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<TenantQuery>,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let ns = namespace(&app, &caller, query.tenant.as_deref())?;
+    let tenant = ns.as_deref().unwrap_or(DEFAULT_TENANT);
+    let backup = backups::of_volume(&app, tenant, &name, &id)?;
+    Ok(Json(volume_backup_view(&backup)))
+}
+
+async fn delete_volume_backup(
+    State(app): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Extension(origin): Extension<Origin>,
+    Query(query): Query<TenantQuery>,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let ns = namespace(&app, &caller, query.tenant.as_deref())?;
+    let tenant = ns.as_deref().unwrap_or(DEFAULT_TENANT);
+    backups::delete(&app, &origin, tenant, &name, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2485,6 +2612,7 @@ async fn delete_tenant(
         Some(Err(db::InUse::Templates(n))) => Err(in_use("templates", n)),
         Some(Err(db::InUse::Secrets(n))) => Err(in_use("secrets", n)),
         Some(Err(db::InUse::Volumes(n))) => Err(in_use("volumes", n)),
+        Some(Err(db::InUse::VolumeBackups(n))) => Err(in_use("volume backups", n)),
     }
 }
 

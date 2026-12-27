@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use spawn_node::{Attach, Backend};
 
-use crate::db::{self, Db, VolumeRef};
+use crate::db::{self, Db, VolumeRef, VolumeState};
 use crate::ids;
 use crate::metering::{Meter, Rate};
 use crate::model::{ApiError, Code, CreateVolume, VolumeMount};
@@ -53,8 +53,14 @@ impl Volumes {
         self.dir.join(format!("{id}.ext4"))
     }
 
-    pub fn create(&self, tenant: &Tenant, req: &CreateVolume) -> Result<db::Volume, ApiError> {
-        let size_gib = req.check()?;
+    pub fn create(
+        &self,
+        tenant: &Tenant,
+        req: &CreateVolume,
+        from: Option<&db::VolumeBackup>,
+    ) -> Result<db::Volume, ApiError> {
+        let asked = req.check()?;
+        let size_gib = from.map_or(asked, |backup| backup.size_gib);
         tenant
             .quotas
             .admit_volume(self.db.volume_gib(&tenant.id)?, u64::from(size_gib))?;
@@ -66,6 +72,12 @@ impl Volumes {
             node: None,
             backend: None,
             created_at: now_ms(),
+            state: match from {
+                Some(_) => VolumeState::Restoring,
+                None => VolumeState::Ready,
+            },
+            backup: from.map(|backup| backup.id.clone()),
+            error: None,
         };
         if !self.db.insert_volume(&volume)? {
             return Err(ApiError::new(
@@ -91,16 +103,9 @@ impl Volumes {
 
     pub fn delete(&self, tenant: &str, name: &str) -> Result<db::Volume, ApiError> {
         let volume = self.get(tenant, name)?;
-        if let Err(users) = self.db.delete_volume(&volume.id, now_ms())? {
-            let ids: Vec<_> = users.iter().map(|u| u.sandbox.as_str()).collect();
-            return Err(ApiError::new(
-                Code::Conflict,
-                format!(
-                    "volume {name:?} is mounted in {}; delete those sandboxes first",
-                    ids.join(", ")
-                ),
-            ));
-        }
+        self.db
+            .delete_volume(&volume.id, now_ms())?
+            .map_err(|why| blocked(name, why, "delete those sandboxes first"))?;
         if volume.node.is_none() {
             self.remove_file(&volume.id);
         }
@@ -149,6 +154,11 @@ impl Volumes {
                     format!("volume {:?} not found", volume.name),
                 )
             })?;
+            match row.state {
+                VolumeState::Ready => {}
+                VolumeState::Restoring => return Err(busy(&volume.name, db::Busy::Restoring)),
+                VolumeState::Failed => return Err(busy(&volume.name, db::Busy::NotRestored)),
+            }
             let file = self.file(&row.id);
             if let Some(backend) = &row.backend
                 && backend != self.backend.name()
@@ -223,6 +233,29 @@ impl Volumes {
 
 fn now_ms() -> i64 {
     crate::runtime::now_ms()
+}
+
+pub fn busy(name: &str, busy: db::Busy) -> ApiError {
+    let why = match busy {
+        db::Busy::BackingUp => "is being backed up; try again when that finishes",
+        db::Busy::Restoring => "is being restored; try again when that finishes",
+        db::Busy::NotRestored => "could not be restored; restore it again or delete it",
+    };
+    ApiError::new(Code::Conflict, format!("volume {name:?} {why}"))
+}
+
+pub fn blocked(name: &str, why: db::Blocked, advice: &str) -> ApiError {
+    match why {
+        db::Blocked::Gone => ApiError::new(Code::NotFound, format!("volume {name:?} not found")),
+        db::Blocked::Busy(why) => busy(name, why),
+        db::Blocked::Users(users) => {
+            let ids: Vec<_> = users.iter().map(|u| u.sandbox.as_str()).collect();
+            ApiError::new(
+                Code::Conflict,
+                format!("volume {name:?} is mounted in {}; {advice}", ids.join(", ")),
+            )
+        }
+    }
 }
 
 pub fn volume_unavailable(name: &str) -> ApiError {

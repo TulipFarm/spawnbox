@@ -942,6 +942,9 @@ pub async fn wake_cold(app: &App, id: &str, here: bool) -> Result<(), ApiError> 
     let mut _volumes = None;
     if !start.volumes.is_empty() {
         _volumes = Some(p.volume_lock.write().await);
+        if let Some(db::Refused::Busy(name, busy)) = app.db.volume_busy(&start.volumes)? {
+            return Err(crate::volumes::busy(&name, busy));
+        }
         let now = Need::of(app, &start.volumes)?;
         for row in &now.rows {
             if let Some(home) = &row.node
@@ -1396,7 +1399,8 @@ async fn place_any(
     let template = req.template.as_deref().unwrap_or(BASE_TEMPLATE);
     let key = app.templates.key(Some(&tenant.id), template)?;
     let network = app.sandboxes.network_mode(&tenant, req.egress.as_ref());
-    let refs = app.volumes.resolve(&tenant.id, &req.volumes)?;
+    let (mut req, mut body) = (req, body);
+    let mut refs = app.volumes.resolve(&tenant.id, &req.volumes)?;
     let mut need = if refs.is_empty() {
         None
     } else {
@@ -1418,6 +1422,20 @@ async fn place_any(
             let guard = Arc::clone(&p.volume_lock).write_owned().await;
             volumes = Some(Arc::new(VolumeGuard::Write(guard)));
             need = Some(Need::of(app, &refs)?);
+        }
+        let settled = app
+            .db
+            .settle_busy_volumes(&refs)?
+            .map_err(|why| match why {
+                db::Refused::Busy(name, busy) => crate::volumes::busy(&name, busy),
+                other => ApiError::internal(format!("{other:?}")),
+            })?;
+        if settled != refs {
+            (req, body) = with_volumes(req, &body, &settled)?;
+            need = (!settled.is_empty())
+                .then(|| Need::of(app, &settled))
+                .transpose()?;
+            refs = settled;
         }
     }
     req.check_resources()?;
@@ -1509,6 +1527,30 @@ async fn place_any(
         Code::NoCapacity,
         "no host in the fleet has room for this sandbox",
     ))
+}
+
+fn with_volumes(
+    mut req: CreateSandbox,
+    body: &Bytes,
+    settled: &[VolumeRef],
+) -> Result<(CreateSandbox, Bytes), ApiError> {
+    let kept = |name: &str| settled.iter().find(|v| v.name == name);
+    req.volumes.retain_mut(|mount| {
+        kept(&mount.volume)
+            .map(|v| mount.read_only = v.read_only)
+            .is_some()
+    });
+    let mut json: Value = serde_json::from_slice(body).map_err(ApiError::internal)?;
+    if let Some(mounts) = json.get_mut("volumes").and_then(Value::as_array_mut) {
+        mounts.retain_mut(|mount| {
+            let found = mount.get("volume").and_then(Value::as_str).and_then(kept);
+            if let Some(volume) = found {
+                mount["read_only"] = json!(volume.read_only);
+            }
+            found.is_some()
+        });
+    }
+    Ok((req, Bytes::from(json.to_string())))
 }
 
 #[expect(dead_code, reason = "held only to keep the lock")]

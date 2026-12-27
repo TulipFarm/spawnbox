@@ -369,6 +369,10 @@ pub(crate) mod tests {
              DROP TABLE endpoints;
              DROP TABLE create_keys;
              DROP TABLE jobs;
+             DROP TABLE volume_backups;
+             ALTER TABLE volumes DROP COLUMN state;
+             ALTER TABLE volumes DROP COLUMN backup;
+             ALTER TABLE volumes DROP COLUMN error;
              ALTER TABLE nodes DROP COLUMN fenced_at;
              ALTER TABLE nodes DROP COLUMN fenced_by;
              ALTER TABLE builds DROP COLUMN guest;
@@ -379,7 +383,7 @@ pub(crate) mod tests {
         let version: i64 = old
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        old.pragma_update(None, "user_version", version - 7)
+        old.pragma_update(None, "user_version", version - 8)
             .unwrap();
         let json = serde_json::json!({
             "env": { "TOKEN": "sandbox-secret-env" }, "ports": {}, "secrets": [],

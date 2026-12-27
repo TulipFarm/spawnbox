@@ -2,11 +2,13 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use futures_util::stream::BoxStream;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
@@ -19,7 +21,7 @@ use tokio::io::AsyncReadExt;
 use crate::runtime::now_ms;
 
 const MANIFEST_VERSION: u32 = 2;
-const MAGIC: &[u8; 8] = b"SBXBLOB1";
+pub(crate) const MAGIC: &[u8; 8] = b"SBXBLOB1";
 const PAGES_MAGIC: &[u8; 8] = b"SBXPAGE1";
 pub const PART_BYTES_MEM: u64 = 2 * 1024 * 1024;
 const PAGES_HEADER: usize = 24;
@@ -29,6 +31,8 @@ const IO_BYTES: usize = 1024 * 1024;
 const PART_BYTES: usize = 16 * 1024 * 1024;
 const RANGE_BYTES: u64 = 8 * 1024 * 1024;
 const PARALLEL: usize = 8;
+const BACKUP_PARTS: u64 = 9000;
+const BACKUP_READS: usize = 4;
 const BLOCK: usize = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,6 +97,7 @@ pub struct BuildStore {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     url: String,
+    dir: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,8 +107,35 @@ pub enum Claim {
     Unsupported,
 }
 
+pub struct BackupWriter {
+    writer: WriteMultipart,
+    parallel: usize,
+    written: u64,
+}
+
+impl BackupWriter {
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer.wait_for_capacity(self.parallel).await?;
+        self.writer.write(bytes);
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    pub async fn finish(self) -> Result<u64> {
+        self.writer.finish().await?;
+        Ok(self.written)
+    }
+
+    pub async fn abort(self) {
+        if let Err(error) = self.writer.abort().await {
+            eprintln!("abort a backup upload: {error}");
+        }
+    }
+}
+
 impl BuildStore {
     pub fn open(url: &str) -> Result<Self> {
+        let mut dir = None;
         let (store, prefix): (Arc<dyn ObjectStore>, &str) =
             if let Some(rest) = url.strip_prefix("s3://") {
                 let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
@@ -115,9 +147,10 @@ impl BuildStore {
                     .build()
                     .with_context(|| format!("build store {url:?}"))?;
                 (Arc::new(s3), prefix)
-            } else if let Some(dir) = url.strip_prefix("file://") {
-                std::fs::create_dir_all(dir).with_context(|| format!("create {dir}"))?;
-                (Arc::new(LocalFileSystem::new_with_prefix(dir)?), "")
+            } else if let Some(path) = url.strip_prefix("file://") {
+                std::fs::create_dir_all(path).with_context(|| format!("create {path}"))?;
+                dir = Some(PathBuf::from(path));
+                (Arc::new(LocalFileSystem::new_with_prefix(path)?), "")
             } else {
                 bail!("build store {url:?} must start with s3:// or file://");
             };
@@ -125,6 +158,7 @@ impl BuildStore {
             store,
             prefix: Path::parse(prefix.trim_matches('/'))?,
             url: url.to_owned(),
+            dir,
         })
     }
 
@@ -305,6 +339,64 @@ impl BuildStore {
                 Err(error)
             }
         }
+    }
+
+    fn backup_path(&self, id: &str) -> Path {
+        self.prefix.clone().join("backups").join(id)
+    }
+
+    pub async fn write_backup(&self, id: &str, volume_bytes: u64) -> Result<BackupWriter> {
+        let part = usize::try_from(volume_bytes / BACKUP_PARTS)?.max(PART_BYTES);
+        let upload = self.store.put_multipart(&self.backup_path(id)).await?;
+        Ok(BackupWriter {
+            writer: WriteMultipart::new_with_chunk_size(upload, part),
+            parallel: (PARALLEL * PART_BYTES / part).max(2),
+            written: 0,
+        })
+    }
+
+    pub async fn read_backup(&self, id: &str) -> Result<BoxStream<'static, Result<Bytes>>> {
+        let path = self.backup_path(id);
+        let size = self.store.head(&path).await?.size;
+        let store = Arc::clone(&self.store);
+        let ranges = (0..size.div_ceil(RANGE_BYTES)).map(move |i| {
+            let start = i * RANGE_BYTES;
+            start..(start + RANGE_BYTES).min(size)
+        });
+        Ok(stream::iter(ranges)
+            .map(move |range| {
+                let (store, path) = (Arc::clone(&store), path.clone());
+                async move { Ok(store.get_range(&path, range).await?) }
+            })
+            .buffered(BACKUP_READS)
+            .boxed())
+    }
+
+    pub async fn delete_backup(&self, id: &str) -> Result<()> {
+        match self.store.delete(&self.backup_path(id)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub async fn drop_unfinished_backup(&self, id: &str) -> Result<()> {
+        self.delete_backup(id).await?;
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let part = format!("{id}#");
+        let entries = match std::fs::read_dir(dir.join("backups")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&part) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn download(&self, key: &str, dir: &FsPath) -> Result<bool> {
@@ -808,8 +900,6 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn temp(name: &str) -> PathBuf {

@@ -403,6 +403,10 @@ primary.
   copies the volumes of the worker to other hosts, also those of
   persistent sandboxes that the drain made `cold`. The event
   `node.drained` shows `volumes_moved` and `volumes_failed`.
+- [Volume backups](api-reference.md#volume-backups) go through the
+  primary, so only the primary needs `--build-store` for them. If you
+  lose the home of a volume, make a new volume from its backup. The
+  primary puts it on a host with the same backend.
 
 > **CAUTION:** Before you remove a worker, drain it. Make sure that
 > `GET /v1/volumes` shows no volume with the `node` of the worker. If you

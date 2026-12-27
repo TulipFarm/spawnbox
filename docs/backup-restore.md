@@ -30,7 +30,10 @@ A backup does not contain:
 - The memory and disk files of paused sandboxes. After a restore,
   persistent sandboxes become `cold` and start again at the next call;
   ephemeral paused sandboxes become `failed`.
-- Volumes. Copy them yourself if you need them.
+- The data in volumes. Back up each volume with
+  [`POST /v1/volumes/{name}/backups`](api-reference.md#volume-backups).
+  The database backup has the records and keys of the volume backups.
+  Without `secrets.key`, a volume backup cannot be read.
 - `host-id`. A restored primary is a new host, so it fences the
   persistent sandboxes of the old one, as at a failover.
 

@@ -187,10 +187,15 @@ if (ready) {
 
 | Method | Returns | Description |
 | --- | --- | --- |
-| `createVolume(name, sizeGib?)` | `Promise<Record<string, unknown>>` | Create a persistent volume |
+| `createVolume(name, sizeGib?, { fromBackup? })` | `Promise<Record<string, unknown>>` | Create a persistent volume, empty or from a backup |
 | `listVolumes()` | `Promise<unknown>` | List volumes |
 | `getVolume(name)` | `Promise<Record<string, unknown> \| null>` | Get a volume, or `null` if `404` |
 | `deleteVolume(name)` | `Promise<boolean>` | Delete a volume (`false` if `404`) |
+| `createVolumeBackup(name)` | `Promise<VolumeBackup>` | Start a backup. Poll `getVolumeBackup` until `state` is `ready` or `failed` |
+| `listVolumeBackups(name)` | `Promise<{ backups: VolumeBackup[] }>` | List the backups, the newest first |
+| `getVolumeBackup(name, backupId)` | `Promise<VolumeBackup \| null>` | Get a backup, or `null` if `404` |
+| `deleteVolumeBackup(name, backupId)` | `Promise<boolean>` | Delete a backup (`false` if `404`) |
+| `restoreVolume(name, backupId)` | `Promise<Record<string, unknown>>` | Replace the content of a volume. Poll `getVolume` until `state` is `ready` |
 | `listTemplates()` | `Promise<unknown>` | List templates |
 | `getTemplate(name)` | `Promise<Record<string, unknown> \| null>` | Get a template, or `null` if `404` |
 | `putTemplate(spec)` | `Promise<Record<string, unknown>>` | Create or update a template |

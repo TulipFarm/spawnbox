@@ -1,4 +1,5 @@
 pub mod autoscale;
+pub mod backups;
 pub mod edge;
 pub mod forward;
 pub mod migrate;

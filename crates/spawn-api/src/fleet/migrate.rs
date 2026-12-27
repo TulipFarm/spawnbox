@@ -44,9 +44,9 @@ const ROOTFS: &str = "rootfs.ext4";
 fn volume_file(slot: usize) -> &'static str {
     FILES[7 + slot]
 }
-const MAX_HEADER: u32 = 4 * 1024 * 1024;
+pub(super) const MAX_HEADER: u32 = 4 * 1024 * 1024;
 const MAX_FILE: u64 = 1 << 40;
-const ZSTD_LEVEL: i32 = 1;
+pub(super) const ZSTD_LEVEL: i32 = 1;
 const CHUNK: usize = 256 * 1024;
 const WAS_RUNNING: &str = "x-spawnbox-was-running";
 const WAIT_FOR_MOVE: Duration = Duration::from_secs(120);
@@ -196,6 +196,24 @@ pub(super) struct ChannelReader {
     chunk: Bytes,
 }
 
+impl ChannelWriter {
+    pub(super) fn new(tx: mpsc::Sender<io::Result<Bytes>>) -> Self {
+        Self {
+            tx,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl ChannelReader {
+    pub(super) fn new(rx: mpsc::Receiver<io::Result<Bytes>>) -> Self {
+        Self {
+            rx,
+            chunk: Bytes::new(),
+        }
+    }
+}
+
 impl Read for ChannelReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.chunk.is_empty() {
@@ -221,10 +239,7 @@ pub(super) fn reader(body: Body) -> ChannelReader {
             }
         }
     });
-    ChannelReader {
-        rx,
-        chunk: Bytes::new(),
-    }
+    ChannelReader::new(rx)
 }
 
 pub async fn export(app: &App, id: &str) -> Result<Response, ApiError> {
@@ -266,10 +281,7 @@ pub(super) fn stream_package<H: Serialize + Send + 'static>(
 ) -> Body {
     let (tx, rx) = mpsc::channel(8);
     tokio::task::spawn_blocking(move || {
-        let mut out = ChannelWriter {
-            tx: tx.clone(),
-            buf: Vec::new(),
-        };
+        let mut out = ChannelWriter::new(tx.clone());
         let written = write_package(&mut out, &header, &files).and_then(|()| Ok(out.flush()?));
         if let Err(error) = written {
             eprintln!("{what}: {error:#}");
@@ -594,6 +606,9 @@ pub async fn migrate(
         Some(p.volume_lock.write().await)
     };
     for volume in &row.volumes {
+        if let Some(busy) = app.db.volume_work(&volume.volume)? {
+            return Err(crate::volumes::busy(&volume.name, busy));
+        }
         let others: Vec<String> = app
             .db
             .volume_users(&volume.volume)?

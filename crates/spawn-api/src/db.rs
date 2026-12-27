@@ -248,6 +248,24 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL,
         PRIMARY KEY (sandbox, id)
     );",
+    "ALTER TABLE volumes ADD COLUMN state TEXT NOT NULL DEFAULT 'ready';
+    ALTER TABLE volumes ADD COLUMN backup TEXT;
+    ALTER TABLE volumes ADD COLUMN error TEXT;
+    CREATE TABLE volume_backups (
+        id TEXT PRIMARY KEY,
+        tenant TEXT NOT NULL,
+        volume TEXT NOT NULL,
+        name TEXT NOT NULL,
+        size_gib INTEGER NOT NULL,
+        backend TEXT NOT NULL,
+        state TEXT NOT NULL,
+        stored_bytes INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        finished_at INTEGER
+    );
+    CREATE INDEX volume_backups_name ON volume_backups (tenant, name);
+    CREATE INDEX volume_backups_running ON volume_backups (volume) WHERE state = 'creating';",
 ];
 
 const PG_MIGRATIONS: &[&str] = &[
@@ -513,6 +531,25 @@ const PG_MIGRATIONS: &[&str] = &[
         created_at BIGINT NOT NULL,
         PRIMARY KEY (sandbox, id)
     );"#,
+    r#"
+    ALTER TABLE volumes ADD COLUMN state TEXT NOT NULL DEFAULT 'ready';
+    ALTER TABLE volumes ADD COLUMN backup TEXT COLLATE "C";
+    ALTER TABLE volumes ADD COLUMN error TEXT;
+    CREATE TABLE volume_backups (
+        id TEXT COLLATE "C" PRIMARY KEY,
+        tenant TEXT COLLATE "C" NOT NULL,
+        volume TEXT COLLATE "C" NOT NULL,
+        name TEXT COLLATE "C" NOT NULL,
+        size_gib BIGINT NOT NULL,
+        backend TEXT NOT NULL,
+        state TEXT NOT NULL,
+        stored_bytes BIGINT NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at BIGINT NOT NULL,
+        finished_at BIGINT
+    );
+    CREATE INDEX volume_backups_name ON volume_backups (tenant, name);
+    CREATE INDEX volume_backups_running ON volume_backups (volume) WHERE state = 'creating';"#,
 ];
 
 pub mod state {
@@ -576,6 +613,7 @@ pub enum InUse {
     Templates(i64),
     Secrets(i64),
     Volumes(i64),
+    VolumeBackups(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -598,6 +636,73 @@ pub struct Volume {
     pub node: Option<String>,
     pub backend: Option<String>,
     pub created_at: i64,
+    #[serde(skip)]
+    pub state: VolumeState,
+    #[serde(skip)]
+    pub backup: Option<String>,
+    #[serde(skip)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VolumeState {
+    #[default]
+    Ready,
+    Restoring,
+    Failed,
+}
+
+impl VolumeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Restoring => "restoring",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        match text {
+            "ready" => Self::Ready,
+            "restoring" => Self::Restoring,
+            _ => Self::Failed,
+        }
+    }
+}
+
+pub mod backup_state {
+    pub const CREATING: &str = "creating";
+    pub const READY: &str = "ready";
+    pub const FAILED: &str = "failed";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeBackup {
+    pub id: String,
+    pub tenant: String,
+    pub volume: String,
+    pub name: String,
+    pub size_gib: u32,
+    pub backend: String,
+    pub state: String,
+    pub stored_bytes: u64,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    BackingUp,
+    Restoring,
+    NotRestored,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Blocked {
+    Gone,
+    Users(Vec<VolumeUser>),
+    Busy(Busy),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -695,6 +800,7 @@ pub struct StartEnv {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
     Volume(String),
+    Busy(String, Busy),
     Persistent(u64),
 }
 
@@ -979,6 +1085,7 @@ impl Db {
         let secrets = count(&format!("SELECT count(*) FROM secrets WHERE {owned}"))?;
         let volumes =
             count("SELECT count(*) FROM volumes WHERE tenant = ?1 AND deleted_at IS NULL")?;
+        let backups = count("SELECT count(*) FROM volume_backups WHERE tenant = ?1")?;
         let in_use = if sandboxes > 0 {
             Some(InUse::Sandboxes(sandboxes))
         } else if templates > 0 {
@@ -987,6 +1094,8 @@ impl Db {
             Some(InUse::Secrets(secrets))
         } else if volumes > 0 {
             Some(InUse::Volumes(volumes))
+        } else if backups > 0 {
+            Some(InUse::VolumeBackups(backups))
         } else {
             None
         };
@@ -1006,14 +1115,9 @@ impl Db {
         Ok(Some(Ok(())))
     }
 
-    pub fn insert_sandbox(&self, sandbox: &Sandbox) -> Result<Result<(), String>> {
+    pub fn insert_sandbox(&self, sandbox: &Sandbox) -> Result<Result<(), Refused>> {
         let mut copy = sandbox.clone();
-        Ok(self
-            .insert(&mut copy, None, None)?
-            .map_err(|refused| match refused {
-                Refused::Volume(name) => name,
-                Refused::Persistent(_) => unreachable!("only persistent sandboxes count"),
-            }))
+        self.insert(&mut copy, None, None)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -1021,13 +1125,8 @@ impl Db {
         &self,
         sandbox: &mut Sandbox,
         create_key: Option<&str>,
-    ) -> Result<Result<(), String>> {
-        Ok(self
-            .insert(sandbox, None, create_key)?
-            .map_err(|refused| match refused {
-                Refused::Volume(name) => name,
-                Refused::Persistent(_) => unreachable!("only persistent sandboxes count"),
-            }))
+    ) -> Result<Result<(), Refused>> {
+        self.insert(sandbox, None, create_key)
     }
 
     #[cfg(test)]
@@ -1060,24 +1159,11 @@ impl Db {
     ) -> Result<Result<(), Refused>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let mut resolved = Vec::with_capacity(sandbox.volumes.len());
-        for volume in &sandbox.volumes {
-            let mut volume = volume.clone();
-            if let Some(name) = volume_taken(&tx, &volume, &sandbox.id)? {
-                match volume.on_conflict {
-                    crate::model::VolumeConflict::Fail => return Ok(Err(Refused::Volume(name))),
-                    crate::model::VolumeConflict::Skip => continue,
-                    crate::model::VolumeConflict::ReadOnly => {
-                        volume.read_only = true;
-                        if volume_taken(&tx, &volume, &sandbox.id)?.is_some() {
-                            continue;
-                        }
-                    }
-                }
-            }
-            resolved.push(volume);
-        }
-        sandbox.volumes = resolved;
+        let settled = settle(&sandbox.volumes, |v| volume_taken(&tx, v, &sandbox.id))?;
+        sandbox.volumes = match settled {
+            Ok(volumes) => volumes,
+            Err(refused) => return Ok(Err(refused)),
+        };
         if let Some((_, Some(limit))) = start {
             let in_use: i64 = tx.query_row(
                 "SELECT count(*) FROM sandboxes
@@ -1457,7 +1543,23 @@ impl Db {
         claim: &str,
         deadline: i64,
     ) -> Result<Option<i64>> {
-        self.conn()
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let volumes: Option<String> = tx
+            .query_row("SELECT volumes FROM sandboxes WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        let volumes: Vec<VolumeRef> = volumes
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        for volume in &volumes {
+            if volume_busy(&tx, volume)?.is_some() {
+                return Ok(None);
+            }
+        }
+        let generation = tx
             .query_row(
                 "UPDATE sandboxes
                  SET state = 'starting', generation = generation + 1, claim = ?2,
@@ -1467,7 +1569,9 @@ impl Db {
                 params![id, claim, deadline, node],
                 |r| r.get(0),
             )
-            .optional()
+            .optional()?;
+        tx.commit()?;
+        Ok(generation)
     }
 
     pub fn finish_cold_start(
@@ -1686,8 +1790,9 @@ impl Db {
 
     pub fn insert_volume(&self, volume: &Volume) -> Result<bool> {
         let added = self.conn().execute(
-            "INSERT INTO volumes (id, tenant, name, size_gib, node, backend, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO volumes
+             (id, tenant, name, size_gib, node, backend, created_at, state, backup)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT DO NOTHING",
             params![
                 volume.id,
@@ -1697,6 +1802,8 @@ impl Db {
                 volume.node,
                 volume.backend,
                 volume.created_at,
+                volume.state.as_str(),
+                volume.backup,
             ],
         )?;
         Ok(added == 1)
@@ -1770,12 +1877,15 @@ impl Db {
         Ok(())
     }
 
-    pub fn delete_volume(&self, id: &str, now: i64) -> Result<Result<(), Vec<VolumeUser>>> {
+    pub fn delete_volume(&self, id: &str, now: i64) -> Result<Result<(), Blocked>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let users = volume_users(&tx, id, "")?;
         if !users.is_empty() {
-            return Ok(Err(users));
+            return Ok(Err(Blocked::Users(users)));
+        }
+        if let Some(busy @ (Busy::BackingUp | Busy::Restoring)) = busy_with(&tx, id)? {
+            return Ok(Err(Blocked::Busy(busy)));
         }
         tx.execute(
             "UPDATE volumes SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
@@ -1790,18 +1900,187 @@ impl Db {
     }
 
     pub fn volume_holders(&self, id: &str) -> Result<Vec<VolumeUser>> {
+        volume_holders(&self.conn(), id)
+    }
+
+    pub fn volume_busy(&self, volumes: &[VolumeRef]) -> Result<Option<Refused>> {
         let conn = self.conn();
-        let cold: HashSet<String> = conn
-            .query_all(
-                "SELECT id FROM sandboxes WHERE volumes LIKE '%' || ?1 || '%' AND state = 'cold'",
-                [id],
-            )?
-            .iter()
-            .map(|row| row.get(0))
-            .collect::<Result<_>>()?;
-        let mut users = volume_users(&conn, id, "")?;
-        users.retain(|u| !cold.contains(&u.sandbox));
-        Ok(users)
+        for volume in volumes {
+            if let Some(refused) = volume_busy(&conn, volume)? {
+                return Ok(Some(refused));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn volume_work(&self, id: &str) -> Result<Option<Busy>> {
+        busy_with(&self.conn(), id)
+    }
+
+    pub fn settle_busy_volumes(
+        &self,
+        volumes: &[VolumeRef],
+    ) -> Result<Result<Vec<VolumeRef>, Refused>> {
+        let conn = self.conn();
+        settle(volumes, |v| volume_busy(&conn, v))
+    }
+
+    pub fn begin_volume_backup(&self, backup: &VolumeBackup) -> Result<Result<(), Blocked>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if !volume_exists(&tx, &backup.volume)? {
+            return Ok(Err(Blocked::Gone));
+        }
+        if let Some(busy) = busy_with(&tx, &backup.volume)? {
+            return Ok(Err(Blocked::Busy(busy)));
+        }
+        let mut users = volume_holders(&tx, &backup.volume)?;
+        users.retain(|u| !u.read_only);
+        if !users.is_empty() {
+            return Ok(Err(Blocked::Users(users)));
+        }
+        tx.execute(
+            "INSERT INTO volume_backups
+             (id, tenant, volume, name, size_gib, backend, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'creating', ?7)",
+            params![
+                backup.id,
+                backup.tenant,
+                backup.volume,
+                backup.name,
+                backup.size_gib,
+                backup.backend,
+                backup.created_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Ok(()))
+    }
+
+    pub fn finish_volume_backup(
+        &self,
+        id: &str,
+        stored: std::result::Result<u64, &str>,
+        now: i64,
+    ) -> Result<bool> {
+        let (state, bytes, error) = match stored {
+            Ok(bytes) => (backup_state::READY, bytes, None),
+            Err(error) => (backup_state::FAILED, 0, Some(error)),
+        };
+        Ok(self.conn().execute(
+            "UPDATE volume_backups SET state = ?2, stored_bytes = ?3, error = ?4, finished_at = ?5
+             WHERE id = ?1 AND state = 'creating'",
+            params![
+                id,
+                state,
+                i64::try_from(bytes).unwrap_or(i64::MAX),
+                error,
+                now,
+            ],
+        )? > 0)
+    }
+
+    pub fn volume_backups(&self, tenant: &str, name: &str) -> Result<Vec<VolumeBackup>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {VOLUME_BACKUP_COLUMNS} FROM volume_backups
+             WHERE tenant = ?1 AND name = ?2 ORDER BY created_at DESC, id DESC"
+        ))?;
+        stmt.query_map([tenant, name], volume_backup_from_row)?
+            .collect()
+    }
+
+    pub fn volume_backup(&self, tenant: &str, id: &str) -> Result<Option<VolumeBackup>> {
+        self.conn()
+            .query_row(
+                &format!(
+                    "SELECT {VOLUME_BACKUP_COLUMNS} FROM volume_backups
+                     WHERE tenant = ?1 AND id = ?2"
+                ),
+                [tenant, id],
+                volume_backup_from_row,
+            )
+            .optional()
+    }
+
+    pub fn delete_volume_backup(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM volume_backups WHERE id = ?1", [id])?
+            > 0)
+    }
+
+    pub fn restores_from(&self, backup: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT name FROM volumes
+             WHERE backup = ?1 AND state = 'restoring' AND deleted_at IS NULL ORDER BY name",
+        )?;
+        stmt.query_map([backup], |row| row.get(0))?.collect()
+    }
+
+    pub fn begin_volume_restore(&self, id: &str, backup: &str) -> Result<Result<(), Blocked>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if !volume_exists(&tx, id)? {
+            return Ok(Err(Blocked::Gone));
+        }
+        if let Some(busy @ (Busy::BackingUp | Busy::Restoring)) = busy_with(&tx, id)? {
+            return Ok(Err(Blocked::Busy(busy)));
+        }
+        let users = volume_holders(&tx, id)?;
+        if !users.is_empty() {
+            return Ok(Err(Blocked::Users(users)));
+        }
+        tx.execute(
+            "UPDATE volumes SET state = 'restoring', backup = ?2, error = NULL
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, backup],
+        )?;
+        tx.commit()?;
+        Ok(Ok(()))
+    }
+
+    pub fn finish_volume_restore(
+        &self,
+        id: &str,
+        node: Option<&str>,
+        backend: &str,
+    ) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE volumes SET state = 'ready', error = NULL, node = ?2, backend = ?3
+             WHERE id = ?1 AND state = 'restoring' AND deleted_at IS NULL",
+            params![id, node, backend],
+        )? > 0)
+    }
+
+    pub fn fail_volume_restore(&self, id: &str, error: &str) -> Result<()> {
+        self.conn().execute(
+            &format!("UPDATE volumes SET {FAIL_RESTORE} WHERE id = ?2 AND state = 'restoring'"),
+            params![error, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn interrupt_volume_work(&self, now: i64) -> Result<(Vec<String>, usize)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let error = "the server stopped before this finished";
+        let backups = tx
+            .prepare("SELECT id FROM volume_backups WHERE state = 'creating'")?
+            .query_map((), |row| row.get(0))?
+            .collect::<Result<Vec<String>>>()?;
+        tx.execute(
+            "UPDATE volume_backups SET state = 'failed', error = ?1, finished_at = ?2
+             WHERE state = 'creating'",
+            params![error, now],
+        )?;
+        let restores = tx.execute(
+            &format!("UPDATE volumes SET {FAIL_RESTORE} WHERE state = 'restoring'"),
+            [error],
+        )?;
+        tx.commit()?;
+        Ok((backups, restores))
     }
 
     pub fn volume_gib(&self, tenant: &str) -> Result<u64> {
@@ -1819,7 +2098,7 @@ impl Db {
             "SELECT {VOLUME_COLUMNS}, deleted_at FROM volumes
              WHERE deleted_at IS NULL OR deleted_at > ?1"
         ))?;
-        stmt.query_map([since], |row| Ok((volume_from_row(row)?, row.get(7)?)))?
+        stmt.query_map([since], |row| Ok((volume_from_row(row)?, row.get(10)?)))?
             .collect()
     }
 
@@ -3467,6 +3746,7 @@ const IMPORT_TABLES: &[&str] = &[
     "endpoints",
     "create_keys",
     "jobs",
+    "volume_backups",
 ];
 
 impl Db {
@@ -3555,7 +3835,12 @@ const SANDBOX_COLUMNS: &str = "id, state, template, labels, created_at, expires_
     secrets, egress, idle_pause_s, paused_at, tenant, node, vcpus, memory_mib, volumes, \
     persistent, generation, cold_starts, last_cold_start_at, first_start";
 const SANDBOX_COLUMN_COUNT: usize = 21;
-const VOLUME_COLUMNS: &str = "id, tenant, name, size_gib, node, backend, created_at";
+const VOLUME_COLUMNS: &str =
+    "id, tenant, name, size_gib, node, backend, created_at, state, backup, error";
+const VOLUME_BACKUP_COLUMNS: &str = "id, tenant, volume, name, size_gib, backend, state, \
+    stored_bytes, error, created_at, finished_at";
+const FAIL_RESTORE: &str =
+    "state = CASE WHEN backend IS NULL THEN 'failed' ELSE 'ready' END, error = ?1";
 const ENDPOINT_COLUMNS: &str = "tenant, name, sandbox, port, generation, created_at, updated_at";
 const KEY_COLUMNS: &str = "id, tenant, scopes, name, created_at, revoked_at";
 const TENANT_COLUMNS: &str = "id, name, quotas, egress, created_at, updated_at, isolation";
@@ -3710,6 +3995,25 @@ fn volume_from_row(row: &Row) -> Result<Volume> {
         node: row.get(4)?,
         backend: row.get(5)?,
         created_at: row.get(6)?,
+        state: VolumeState::parse(&row.get::<_, String>(7)?),
+        backup: row.get(8)?,
+        error: row.get(9)?,
+    })
+}
+
+fn volume_backup_from_row(row: &Row) -> Result<VolumeBackup> {
+    Ok(VolumeBackup {
+        id: row.get(0)?,
+        tenant: row.get(1)?,
+        volume: row.get(2)?,
+        name: row.get(3)?,
+        size_gib: row.get(4)?,
+        backend: row.get(5)?,
+        state: row.get(6)?,
+        stored_bytes: row.get::<_, i64>(7)?.unsigned_abs(),
+        error: row.get(8)?,
+        created_at: row.get(9)?,
+        finished_at: row.get(10)?,
     })
 }
 
@@ -3742,12 +4046,90 @@ fn volume_users(conn: &Conn, id: &str, except: &str) -> Result<Vec<VolumeUser>> 
     Ok(users)
 }
 
-fn volume_taken(conn: &Conn, volume: &VolumeRef, except: &str) -> Result<Option<String>> {
-    let users = volume_users(conn, &volume.volume, except)?;
-    let taken = users
+fn volume_holders(conn: &Conn, id: &str) -> Result<Vec<VolumeUser>> {
+    let cold: HashSet<String> = conn
+        .query_all(
+            "SELECT id FROM sandboxes WHERE volumes LIKE '%' || ?1 || '%' AND state = 'cold'",
+            [id],
+        )?
         .iter()
-        .any(|user| !user.read_only || !volume.read_only);
-    Ok(taken.then(|| volume.name.clone()))
+        .map(|row| row.get(0))
+        .collect::<Result<_>>()?;
+    let mut users = volume_users(conn, id, "")?;
+    users.retain(|u| !cold.contains(&u.sandbox));
+    Ok(users)
+}
+
+fn volume_exists(conn: &Conn, id: &str) -> Result<bool> {
+    let found: i64 = conn.query_row(
+        "SELECT count(*) FROM volumes WHERE id = ?1 AND deleted_at IS NULL",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(found > 0)
+}
+
+fn busy_with(conn: &Conn, id: &str) -> Result<Option<Busy>> {
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM volumes WHERE id = ?1 AND deleted_at IS NULL",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match state.as_deref().map(VolumeState::parse) {
+        Some(VolumeState::Restoring) => return Ok(Some(Busy::Restoring)),
+        Some(VolumeState::Failed) => return Ok(Some(Busy::NotRestored)),
+        Some(VolumeState::Ready) | None => {}
+    }
+    let running: i64 = conn.query_row(
+        "SELECT count(*) FROM volume_backups WHERE volume = ?1 AND state = 'creating'",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok((running > 0).then_some(Busy::BackingUp))
+}
+
+fn volume_busy(conn: &Conn, volume: &VolumeRef) -> Result<Option<Refused>> {
+    Ok(busy_with(conn, &volume.volume)?
+        .filter(|busy| *busy != Busy::BackingUp || !volume.read_only)
+        .map(|busy| Refused::Busy(volume.name.clone(), busy)))
+}
+
+fn volume_taken(conn: &Conn, volume: &VolumeRef, except: &str) -> Result<Option<Refused>> {
+    let users = volume_users(conn, &volume.volume, except)?;
+    if users
+        .iter()
+        .any(|user| !user.read_only || !volume.read_only)
+    {
+        return Ok(Some(Refused::Volume(volume.name.clone())));
+    }
+    volume_busy(conn, volume)
+}
+
+fn settle(
+    volumes: &[VolumeRef],
+    taken: impl Fn(&VolumeRef) -> Result<Option<Refused>>,
+) -> Result<Result<Vec<VolumeRef>, Refused>> {
+    use crate::model::VolumeConflict;
+    let mut settled = Vec::with_capacity(volumes.len());
+    for volume in volumes {
+        let mut volume = volume.clone();
+        if let Some(refused) = taken(&volume)? {
+            match volume.on_conflict {
+                VolumeConflict::Fail => return Ok(Err(refused)),
+                VolumeConflict::Skip => continue,
+                VolumeConflict::ReadOnly => {
+                    volume.read_only = true;
+                    if taken(&volume)?.is_some() {
+                        continue;
+                    }
+                }
+            }
+        }
+        settled.push(volume);
+    }
+    Ok(Ok(settled))
 }
 
 fn now_ms() -> i64 {
@@ -4174,6 +4556,9 @@ pub(crate) mod tests {
             node: None,
             backend: Some("firecracker".into()),
             created_at: 1,
+            state: VolumeState::Ready,
+            backup: None,
+            error: None,
         }
     }
 
@@ -4255,7 +4640,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         let taken = db.insert_sandbox(&with_volume("sbx_r", true)).unwrap();
-        assert_eq!(taken, Err("data".to_owned()));
+        assert_eq!(taken, Err(Refused::Volume("data".to_owned())));
         assert!(db.delete_volume("vol_1", 5).unwrap().is_err());
         db.set_state("sbx_w", 1, state::DELETED, 5).unwrap();
         db.insert_sandbox(&with_volume("sbx_r1", true))
@@ -4265,8 +4650,169 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         let taken = db.insert_sandbox(&with_volume("sbx_w2", false)).unwrap();
-        assert_eq!(taken, Err("data".to_owned()));
+        assert_eq!(taken, Err(Refused::Volume("data".to_owned())));
         assert_eq!(db.volume_users("vol_1").unwrap().len(), 2);
+    }
+
+    fn volume_backup(id: &str) -> VolumeBackup {
+        VolumeBackup {
+            id: id.into(),
+            tenant: "default".into(),
+            volume: "vol_1".into(),
+            name: "data".into(),
+            size_gib: 1,
+            backend: "firecracker".into(),
+            state: backup_state::CREATING.into(),
+            stored_bytes: 0,
+            error: None,
+            created_at: 1,
+            finished_at: None,
+        }
+    }
+
+    fn cold_writer(db: &Db, id: &str) {
+        let mut writer = persistent(id, state::RUNNING);
+        writer.volumes = with_volume(id, false).volumes;
+        db.insert_persistent(&writer, &start_record(id, "b1"), None)
+            .unwrap()
+            .unwrap();
+        db.set_cold(id, 1).unwrap();
+    }
+
+    #[test]
+    fn a_volume_has_no_writer_while_it_is_backed_up() {
+        let db = Db::memory().unwrap();
+        db.insert_volume(&volume("vol_1", "data")).unwrap();
+        for held in [state::RUNNING, state::PAUSED] {
+            db.insert_sandbox(&with_volume("sbx_w", false))
+                .unwrap()
+                .unwrap();
+            db.set_state("sbx_w", 1, held, 2).unwrap();
+            let refused = db.begin_volume_backup(&volume_backup("vbk_0")).unwrap();
+            assert!(matches!(refused, Err(Blocked::Users(users)) if users.len() == 1));
+            db.set_state("sbx_w", 1, state::DELETED, 3).unwrap();
+            db.conn()
+                .execute("DELETE FROM sandboxes WHERE id = 'sbx_w'", ())
+                .unwrap();
+        }
+
+        db.insert_sandbox(&with_volume("sbx_r", true))
+            .unwrap()
+            .unwrap();
+        db.begin_volume_backup(&volume_backup("vbk_1"))
+            .unwrap()
+            .unwrap();
+        db.insert_sandbox(&with_volume("sbx_r2", true))
+            .unwrap()
+            .unwrap();
+        for reader in ["sbx_r", "sbx_r2"] {
+            db.set_state(reader, 1, state::DELETED, 3).unwrap();
+        }
+        let backing_up = Refused::Busy("data".to_owned(), Busy::BackingUp);
+        assert_eq!(
+            db.insert_sandbox(&with_volume("sbx_w2", false)).unwrap(),
+            Err(backing_up)
+        );
+        let busy = || Err(Blocked::Busy(Busy::BackingUp));
+        assert_eq!(
+            db.begin_volume_backup(&volume_backup("vbk_2")).unwrap(),
+            busy()
+        );
+        assert_eq!(db.begin_volume_restore("vol_1", "vbk_0").unwrap(), busy());
+        assert_eq!(db.delete_volume("vol_1", 5).unwrap(), busy());
+
+        assert!(db.finish_volume_backup("vbk_1", Ok(7), 9).unwrap());
+        assert!(!db.finish_volume_backup("vbk_1", Err("late"), 9).unwrap());
+        let done = db.volume_backup("default", "vbk_1").unwrap().unwrap();
+        assert_eq!((done.state.as_str(), done.stored_bytes), ("ready", 7));
+        assert_eq!(db.volume_backup("other", "vbk_1").unwrap(), None);
+
+        cold_writer(&db, "sbx_c");
+        db.begin_volume_backup(&volume_backup("vbk_2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.claim_cold("sbx_c", None, "c", 100).unwrap(), None);
+        db.finish_volume_backup("vbk_2", Ok(7), 9).unwrap();
+        assert_eq!(db.claim_cold("sbx_c", None, "c", 100).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn a_volume_is_not_mounted_until_its_restore_ends_well() {
+        let db = Db::memory().unwrap();
+        let fresh = Volume {
+            backend: None,
+            state: VolumeState::Restoring,
+            backup: Some("vbk_1".into()),
+            ..volume("vol_1", "data")
+        };
+        db.insert_volume(&fresh).unwrap();
+        assert_eq!(db.restores_from("vbk_1").unwrap(), ["data"]);
+        let refused = |busy| Err(Refused::Busy("data".to_owned(), busy));
+        for read_only in [true, false] {
+            assert_eq!(
+                db.insert_sandbox(&with_volume("sbx_a", read_only)).unwrap(),
+                refused(Busy::Restoring)
+            );
+        }
+        db.fail_volume_restore("vol_1", "damaged").unwrap();
+        let failed = db.get_volume_by_id("vol_1").unwrap().unwrap();
+        assert_eq!(failed.state, VolumeState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("damaged"));
+        assert_eq!(
+            db.insert_sandbox(&with_volume("sbx_a", true)).unwrap(),
+            refused(Busy::NotRestored)
+        );
+        assert!(
+            !db.finish_volume_restore("vol_1", None, "firecracker")
+                .unwrap()
+        );
+
+        db.begin_volume_restore("vol_1", "vbk_2").unwrap().unwrap();
+        assert!(
+            db.finish_volume_restore("vol_1", Some("nod_a"), "firecracker")
+                .unwrap()
+        );
+        assert_eq!(db.restores_from("vbk_2").unwrap(), [""; 0]);
+        cold_writer(&db, "sbx_c");
+        db.begin_volume_restore("vol_1", "vbk_3").unwrap().unwrap();
+        assert_eq!(db.claim_cold("sbx_c", None, "c", 100).unwrap(), None);
+        db.fail_volume_restore("vol_1", "host lost").unwrap();
+        let kept = db.get_volume_by_id("vol_1").unwrap().unwrap();
+        assert_eq!(kept.state, VolumeState::Ready);
+        assert_eq!(kept.node.as_deref(), Some("nod_a"));
+        assert_eq!(kept.error.as_deref(), Some("host lost"));
+        assert_eq!(db.claim_cold("sbx_c", None, "c", 100).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn a_restart_frees_volumes_and_leaves_no_half_restored_one_usable() {
+        let db = Db::memory().unwrap();
+        db.insert_volume(&volume("vol_1", "data")).unwrap();
+        db.insert_volume(&Volume {
+            backend: None,
+            state: VolumeState::Restoring,
+            backup: Some("vbk_0".into()),
+            ..volume("vol_2", "fresh")
+        })
+        .unwrap();
+        db.insert_volume(&volume("vol_3", "in-place")).unwrap();
+        db.begin_volume_backup(&volume_backup("vbk_1"))
+            .unwrap()
+            .unwrap();
+        db.begin_volume_restore("vol_3", "vbk_0").unwrap().unwrap();
+        assert_eq!(
+            db.interrupt_volume_work(9).unwrap(),
+            (vec!["vbk_1".to_string()], 2)
+        );
+        assert_eq!(db.interrupt_volume_work(9).unwrap(), (vec![], 0));
+        let state = |id: &str| db.get_volume_by_id(id).unwrap().unwrap().state;
+        assert_eq!(db.volume_work("vol_1").unwrap(), None);
+        assert_eq!(state("vol_2"), VolumeState::Failed);
+        assert_eq!(state("vol_3"), VolumeState::Ready);
+        let backup = db.volume_backup("default", "vbk_1").unwrap().unwrap();
+        assert_eq!(backup.state, backup_state::FAILED);
+        assert_eq!(backup.finished_at, Some(9));
+        assert!(!db.finish_volume_backup("vbk_1", Ok(7), 10).unwrap());
     }
 
     #[test]
