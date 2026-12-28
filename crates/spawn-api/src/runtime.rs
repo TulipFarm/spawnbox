@@ -1607,8 +1607,18 @@ impl Sandboxes {
             ));
         }
         if sandbox.state != state::DELETED {
-            self.db
-                .set_state(id, sandbox.generation, state::DELETED, now_ms())?;
+            if sandbox.node.is_none() {
+                self.db
+                    .set_state(id, sandbox.generation, state::DELETED, now_ms())?;
+            } else if !self.db.delete_failed_mirror(id)? {
+                if self.get(id)?.state == state::DELETED {
+                    return Ok(());
+                }
+                return Err(ApiError::new(
+                    Code::Conflict,
+                    "sandbox changed while it was being deleted; try again",
+                ));
+            }
             self.event(
                 "sandbox.killed",
                 origin,

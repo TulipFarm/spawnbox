@@ -3470,6 +3470,15 @@ impl Db {
         Ok(())
     }
 
+    pub fn delete_failed_mirror(&self, id: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE sandboxes SET state = 'deleted'
+             WHERE id = ?1 AND node IS NOT NULL AND state = 'failed'",
+            [id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn end_mirrors(
         &self,
         node: &str,
@@ -5652,6 +5661,38 @@ pub(crate) mod tests {
         let mirror = db.get_sandbox("sbx_m").unwrap().unwrap();
         assert_eq!(mirror.state, state::DELETED);
         assert_eq!(mirror.node.as_deref(), Some("nod_a"));
+    }
+
+    #[test]
+    fn only_failed_mirrors_are_deleted_here() {
+        let db = Db::memory().unwrap();
+        for (id, state) in [("sbx_f", state::FAILED), ("sbx_r", state::RUNNING)] {
+            db.put_mirror("nod_a", &sandbox(id, state), 5).unwrap();
+        }
+        db.insert_sandbox(&sandbox("sbx_local", state::FAILED))
+            .unwrap()
+            .unwrap();
+
+        assert!(db.delete_failed_mirror("sbx_f").unwrap());
+        assert!(!db.delete_failed_mirror("sbx_f").unwrap());
+        assert!(!db.delete_failed_mirror("sbx_r").unwrap());
+        assert!(!db.delete_failed_mirror("sbx_local").unwrap());
+        db.put_mirror("nod_a", &sandbox("sbx_f", state::FAILED), 9)
+            .unwrap();
+
+        let row = |id| db.get_sandbox(id).unwrap().unwrap();
+        assert_eq!(row("sbx_f").state, state::DELETED);
+        assert_eq!(row("sbx_r").state, state::RUNNING);
+        assert_eq!(row("sbx_local").state, state::FAILED);
+        let ended: Option<i64> = db
+            .conn()
+            .query_row(
+                "SELECT ended_at FROM sandboxes WHERE id = 'sbx_f'",
+                (),
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ended, Some(5));
     }
 
     #[test]
