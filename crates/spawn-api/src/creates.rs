@@ -76,7 +76,7 @@ pub async fn once(
     body: Bytes,
     create: impl Future<Output = Result<Response, ApiError>> + Send + 'static,
 ) -> Result<Response, ApiError> {
-    let digest = digest(&body)?;
+    let digest = digest(&body, &["tenant"])?;
     finish(async move {
         let gate = app.creates.gate(&tenant, &key);
         let _turn = gate.lock().await;
@@ -132,10 +132,10 @@ fn held(app: &App, tenant: &str, key: &str) -> Result<Option<CreateKey>, ApiErro
         .filter(|held| held.created_at >= since))
 }
 
-fn digest(body: &Bytes) -> Result<Vec<u8>, ApiError> {
+pub fn digest(body: &Bytes, except: &[&str]) -> Result<Vec<u8>, ApiError> {
     let mut body: Value = parse(body)?;
     if let Some(fields) = body.as_object_mut() {
-        fields.remove("tenant");
+        fields.retain(|name, _| !except.contains(&name.as_str()));
     }
     body.sort_all_objects();
     Ok(Sha256::digest(body.to_string()).to_vec())

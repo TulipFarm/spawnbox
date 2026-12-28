@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 
+use super::demand::{self, Caller, Demand, Plan, Room, Size, Want};
 use super::primary::{self, Primary};
 use super::{Capacity, hex, local_capacity};
 use crate::db::{NodeRow, ScaleRequest, node_kind, node_state, retire_origin, retire_state};
@@ -179,15 +180,6 @@ fn starting(node: &NodeRow, now: i64) -> bool {
         && now - node.created_at < START_LIMIT_MS
 }
 
-fn soon_ready(hosts: &[Capacity], template: &str) -> bool {
-    hosts.iter().any(|host| {
-        host.free_slots > 0
-            && host.building.iter().any(|t| {
-                t.key == template && u64::from(t.memory_mib) <= host.memory_unreserved_mib()
-            })
-    })
-}
-
 fn fleet_load(hosts: &[Capacity]) -> Option<f64> {
     let (mut used, mut slots, mut mem_used, mut mem_total) = (0u64, 0u64, 0u64, 0u64);
     let (mut reserved, mut limit) = (0u64, 0u64);
@@ -222,12 +214,6 @@ fn fleet_load(hosts: &[Capacity]) -> Option<f64> {
 struct Status {
     trend: Trend,
     warming: usize,
-}
-
-#[derive(Clone, Debug, Default)]
-struct Refusal {
-    pending: bool,
-    template: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -280,26 +266,26 @@ fn prune_warming(
 pub struct Autoscaler {
     settings: Settings,
     status: Mutex<Status>,
-    refused: Mutex<Refusal>,
+    demand: Mutex<Demand>,
     needed: Mutex<HashMap<String, i64>>,
+    last_refused: Mutex<Option<String>>,
     wake: Notify,
 }
 
 impl Autoscaler {
-    pub fn refused(&self, template: Option<String>) {
-        if let Some(key) = &template {
-            self.needed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key.clone(), now_ms());
-        }
-        let mut guard = self.refused.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending = true;
-        if template.is_some() {
-            guard.template = template;
-        }
-        drop(guard);
+    pub fn refused(&self, caller: Caller, want: Want) {
+        let now = now_ms();
+        self.needed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(want.template.clone(), now);
+        *self.last_refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(want.template.clone());
+        self.demand().refused(caller, want, now);
         self.wake.notify_one();
+    }
+
+    pub fn settled(&self, caller: &Caller) {
+        self.demand().settled(caller);
     }
 
     pub fn recently_refused(&self, now: i64) -> HashSet<String> {
@@ -312,9 +298,15 @@ impl Autoscaler {
         self.wake.notify_one();
     }
 
-    fn take_refusal(&self) -> Refusal {
-        let mut guard = self.refused.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *guard)
+    fn demand(&self) -> MutexGuard<'_, Demand> {
+        self.demand.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn last_refused(&self) -> Option<String> {
+        self.last_refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -324,7 +316,93 @@ struct Memory {
     retry_at: HashMap<String, i64>,
     sent: HashSet<String>,
     warming: HashMap<String, Warming>,
-    last_refused_template: Option<String>,
+    building: HashMap<String, HashMap<String, i64>>,
+}
+
+fn with_waiting(decision: Decision, plan: &Plan) -> Decision {
+    match decision {
+        Decision::Up(reason, n) if n >= plan.launch => Decision::Up(reason, n),
+        _ if plan.launch > 0 => {
+            let reason = match plan.unplaced {
+                1 => "a create found no room".to_owned(),
+                n => format!("{n} creates found no room"),
+            };
+            Decision::Up(reason, plan.launch)
+        }
+        Decision::Down(_) if plan.waiting > 0 => Decision::Wait,
+        other => other,
+    }
+}
+
+fn reported(node: &NodeRow) -> Option<Capacity> {
+    let mut report: Value = serde_json::from_str(node.report.as_deref()?).ok()?;
+    serde_json::from_value(report.get_mut("capacity")?.take()).ok()
+}
+
+impl Memory {
+    fn room(
+        &mut self,
+        id: &str,
+        capacity: &Capacity,
+        placing: usize,
+        primary: bool,
+        now: i64,
+    ) -> Room {
+        let since = self.building.entry(id.to_owned()).or_default();
+        since.retain(|key, _| capacity.building.iter().any(|t| t.key == *key));
+        let building = capacity
+            .building
+            .iter()
+            .filter(|t| now - *since.entry(t.key.clone()).or_insert(now) < WARMUP_LIMIT_MS)
+            .cloned()
+            .collect();
+        Room {
+            slots: capacity.free_slots.saturating_sub(placing),
+            memory_mib: capacity.memory_room_mib(),
+            backend: capacity.backend.clone(),
+            primary,
+            any: false,
+            ready: capacity.templates.clone(),
+            building,
+        }
+    }
+
+    fn worker_rooms(
+        &mut self,
+        s: &Settings,
+        workers: &[&NodeRow],
+        live: &HashMap<String, (Capacity, usize)>,
+        size: Option<&Size>,
+        asked: usize,
+        now: i64,
+    ) -> Vec<Room> {
+        let new = workers.iter().filter(|n| starting(n, now)).count();
+        let mut rooms: Vec<Room> = size
+            .into_iter()
+            .flat_map(|size| std::iter::repeat_n(size.room(), asked + new))
+            .collect();
+        for node in workers.iter().filter(|n| !n.draining) {
+            let stored;
+            let (capacity, placing) = match live.get(&node.id) {
+                Some((capacity, placing)) if node.state == node_state::READY => {
+                    (capacity, *placing)
+                }
+                None if node.state != node_state::DOWN => match reported(node) {
+                    Some(capacity) => {
+                        stored = capacity;
+                        (&stored, 0)
+                    }
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let mut room = self.room(&node.id, capacity, placing, false, now);
+            room.any =
+                self.warming.contains_key(&node.id) || now - node.created_at < s.worker_warmup_ms;
+            rooms.push(room);
+        }
+        rooms
+    }
 }
 
 pub fn start(app: AppState, settings: Settings) -> Result<tokio::task::JoinHandle<()>> {
@@ -338,8 +416,9 @@ pub fn start(app: AppState, settings: Settings) -> Result<tokio::task::JoinHandl
     let scaler = Arc::new(Autoscaler {
         settings,
         status: Mutex::default(),
-        refused: Mutex::default(),
+        demand: Mutex::default(),
         needed: Mutex::default(),
+        last_refused: Mutex::default(),
         wake: Notify::new(),
     });
     if p.autoscaler.set(Arc::clone(&scaler)).is_err() {
@@ -364,18 +443,8 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
     let p = primary::primary(app).map_err(|e| anyhow!(e.message))?;
     let now = now_ms();
     let nodes = app.db.list_nodes()?;
-    let refusal = scaler.take_refusal();
-    let soon = match &refusal.template {
-        Some(key) => soon_ready(&ready_hosts(app, p)?, key),
-        None => false,
-    };
-    let mut fleet = Fleet {
-        refused: refusal.pending && !soon,
-        ..Fleet::default()
-    };
-    if refusal.template.is_some() {
-        memory.last_refused_template = refusal.template;
-    }
+    let mut fleet = Fleet::default();
+    let mut asked = 0;
     let open = app.db.scale_requests(true, u32::MAX)?;
     let open_ids: HashSet<String> = open.iter().map(|r| r.id.clone()).collect();
     memory.retry_at.retain(|id, _| open_ids.contains(id));
@@ -391,7 +460,7 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
                             node.to_owned(),
                             Warming {
                                 until_ms: now + s.worker_warmup_ms,
-                                template: memory.last_refused_template.clone(),
+                                template: scaler.last_refused(),
                             },
                         );
                     }
@@ -406,6 +475,7 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
                     }
                 } else {
                     fleet.pending_up += 1;
+                    asked += usize::from(now - request.created_at < START_LIMIT_MS);
                     if due && !memory.sent.contains(&request.id) {
                         send_up(app, p, s, &request, memory, now).await;
                     }
@@ -467,6 +537,9 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
     let nodes = app.db.list_nodes()?;
     let counts = app.db.node_sandbox_counts()?;
     let live: HashMap<String, Capacity> = p.capacities().into_iter().collect();
+    memory
+        .building
+        .retain(|id, _| id.is_empty() || nodes.iter().any(|n| n.id == *id));
     prune_warming(&mut memory.warming, &nodes, &live, s.worker_warmup_ms, now);
     let retiring: HashSet<String> = open_retirements.into_iter().map(|r| r.node).collect();
     let workers: Vec<&NodeRow> = nodes
@@ -485,12 +558,32 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
     fleet.warming = memory.warming.len();
     memory.trend.update(fleet.load, s, now);
 
-    match decide(s, &fleet, &memory.trend, now) {
+    let size = app
+        .db
+        .newest_worker_report()?
+        .as_ref()
+        .and_then(reported)
+        .as_ref()
+        .and_then(Size::of);
+    let mut rooms = memory.worker_rooms(s, &workers, &p.loads(), size.as_ref(), asked, now);
+    rooms.push(memory.room("", &local_capacity(app), 0, true, now));
+    let entries = scaler.demand().entries(now);
+    let spare = s.max_workers.saturating_sub(fleet.total);
+    let plan = demand::plan(entries, rooms, size.as_ref(), spare, |tenant| {
+        let quotas = app.db.get_tenant(tenant).ok().flatten()?.quotas;
+        Some((quotas, app.sandboxes.usage(tenant)))
+    });
+    scaler.demand().learn(&plan);
+    fleet.refused = size.is_none() && plan.unplaced > 0;
+
+    match with_waiting(decide(s, &fleet, &memory.trend, now), &plan) {
         Decision::Wait => {}
         Decision::Up(reason, n) => {
             memory.trend = Trend::default();
             for _ in 0..n {
-                scale_up(app, p, s, &reason, memory, now).await?;
+                if let Err(error) = scale_up(app, p, s, &reason, memory, now).await {
+                    eprintln!("autoscale: {UP}: {error:#}");
+                }
             }
         }
         Decision::Down(reason) => {
@@ -1203,13 +1296,136 @@ mod tests {
         assert!(warming.is_empty());
     }
 
+    fn planned(launch: usize, waiting: usize) -> Plan {
+        let mut plan = Plan::default();
+        (plan.launch, plan.waiting, plan.unplaced) = (launch, waiting, waiting);
+        plan
+    }
+
     #[test]
-    fn a_refusal_waits_only_for_a_host_with_room_that_builds_that_template() {
-        assert!(soon_ready(&[building("browser", 1, 4096)], "browser"));
-        assert!(!soon_ready(&[building("browser", 1, 4096)], "claude"));
-        assert!(!soon_ready(&[building("browser", 0, 4096)], "browser"));
-        assert!(!soon_ready(&[building("browser", 1, 16_384)], "browser"));
-        assert!(!soon_ready(&[], "browser"));
+    fn waiting_creates_and_other_reasons_ask_for_the_larger_number() {
+        let up = |n| Decision::Up("load".into(), n);
+        let n = |d: Decision| match d {
+            Decision::Up(reason, n) => (reason, n),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(n(with_waiting(up(1), &planned(3, 9))).1, 3);
+        assert_eq!(n(with_waiting(up(5), &planned(2, 9))), ("load".into(), 5));
+        assert_eq!(n(with_waiting(up(1), &planned(0, 0))), ("load".into(), 1));
+        assert_eq!(
+            n(with_waiting(Decision::Wait, &planned(2, 9))),
+            ("9 creates found no room".into(), 2)
+        );
+        assert_eq!(
+            n(with_waiting(Decision::Wait, &planned(1, 1))),
+            ("a create found no room".into(), 1)
+        );
+        assert_eq!(with_waiting(Decision::Wait, &planned(0, 4)), Decision::Wait);
+    }
+
+    #[test]
+    fn no_worker_goes_while_a_create_waits() {
+        let down = || Decision::Down("idle".into());
+        assert_eq!(with_waiting(down(), &planned(0, 1)), Decision::Wait);
+        assert_eq!(with_waiting(down(), &planned(0, 0)), down());
+    }
+
+    fn sized() -> Capacity {
+        Capacity {
+            slots: 10,
+            free_slots: 6,
+            memory_total_mib: 8_000,
+            memory_available_mib: 5_000,
+            memory_limit_mib: 7_000,
+            memory_reserved_mib: 1_000,
+            backend: "gvisor".into(),
+            ..building("browser", 6, 7_000)
+        }
+    }
+
+    fn seen(id: &str, state: &str, at: i64) -> NodeRow {
+        NodeRow {
+            report: Some(json!({ "capacity": sized() }).to_string()),
+            ..joined(id, state, Some(at))
+        }
+    }
+
+    #[test]
+    fn a_host_offers_what_a_create_could_take() {
+        let mut memory = Memory::default();
+        let room = memory.room("nod_a", &sized(), 2, false, 0);
+        assert_eq!((room.slots, room.memory_mib), (4, 5_000));
+        assert_eq!(room.building.len(), 1);
+        assert!(!room.primary && !room.any);
+        let pressed = Capacity {
+            memory_pressure: true,
+            ..sized()
+        };
+        assert_eq!(memory.room("nod_a", &pressed, 9, true, 0).memory_mib, 0);
+        assert_eq!(memory.room("nod_a", &pressed, 9, true, 0).slots, 0);
+    }
+
+    #[test]
+    fn a_build_that_never_ends_stops_counting() {
+        let mut memory = Memory::default();
+        let mut builds = |now| memory.room("nod_a", &sized(), 0, false, now).building.len();
+        assert_eq!(builds(0), 1);
+        assert_eq!(builds(WARMUP_LIMIT_MS - 1), 1);
+        assert_eq!(builds(WARMUP_LIMIT_MS), 0);
+        assert_eq!(
+            memory
+                .room("nod_b", &sized(), 0, false, WARMUP_LIMIT_MS)
+                .building
+                .len(),
+            1
+        );
+        memory.room("nod_a", &Capacity::default(), 0, false, WARMUP_LIMIT_MS);
+        assert_eq!(
+            memory
+                .room("nod_a", &sized(), 0, false, WARMUP_LIMIT_MS)
+                .building
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn workers_on_their_way_count_as_empty_ones() {
+        let s = settings();
+        let size = Size::of(&sized());
+        let count = |nodes: &[NodeRow], live: &[&str], asked: usize, now: i64| {
+            let nodes: Vec<&NodeRow> = nodes.iter().collect();
+            let live = live.iter().map(|id| ((*id).into(), (sized(), 0))).collect();
+            let rooms =
+                Memory::default().worker_rooms(&s, &nodes, &live, size.as_ref(), asked, now);
+            let mut found: Vec<(usize, bool)> = rooms.iter().map(|r| (r.slots, r.any)).collect();
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(count(&[], &[], 2, 0), [(10, true), (10, true)]);
+        let new = joined("nod_a", node_state::SUSPECT, None);
+        assert_eq!(count(std::slice::from_ref(&new), &[], 0, 0), [(10, true)]);
+        assert_eq!(count(&[new], &[], 0, START_LIMIT_MS), []);
+        let up = seen("nod_a", node_state::READY, 1);
+        let old = s.worker_warmup_ms;
+        assert_eq!(
+            count(std::slice::from_ref(&up), &["nod_a"], 0, 1),
+            [(6, true)]
+        );
+        assert_eq!(
+            count(std::slice::from_ref(&up), &["nod_a"], 0, old),
+            [(6, false)]
+        );
+        assert_eq!(count(std::slice::from_ref(&up), &[], 0, old), [(6, false)]);
+        let gone = seen("nod_a", node_state::DOWN, 1);
+        assert_eq!(count(&[gone], &["nod_a"], 0, old), []);
+        let late = seen("nod_a", node_state::SUSPECT, 1);
+        assert_eq!(count(&[late], &["nod_a"], 0, old), []);
+        let drained = NodeRow {
+            draining: true,
+            ..up
+        };
+        assert_eq!(count(&[drained], &["nod_a"], 0, old), []);
     }
 
     #[test]

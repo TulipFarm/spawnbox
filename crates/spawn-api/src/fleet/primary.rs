@@ -22,6 +22,7 @@ use time::format_description::well_known::Rfc3339;
 use tower::ServiceExt;
 
 use super::autoscale::Autoscaler;
+use super::demand::{Caller, Want};
 use super::forward::{self, Failure};
 use super::migrate::{self, MigrateInput, Moves};
 use super::pki::{FleetCa, Identity, Peer};
@@ -41,11 +42,12 @@ use crate::db::{
 use crate::events::Origin;
 use crate::ids;
 use crate::model::{
-    ApiError, BASE_TEMPLATE, Code, CreateSandbox, ForkSandbox, TemplateSpec, rfc3339_ms,
+    ApiError, BASE_TEMPLATE, Code, CreateSandbox, ForkSandbox, TemplateSpec, VolumeMount,
+    rfc3339_ms,
 };
 use crate::runtime::{COLD_START_CLAIM, MAX_FORK, now_ms};
 use crate::server::{App, AppState, parse};
-use crate::tenancy::{Tenant, scoped};
+use crate::tenancy::{Isolation, Tenant, scoped};
 use crate::traces::{self, Traced};
 
 const COLD_START_SLACK: std::time::Duration = std::time::Duration::from_secs(15);
@@ -138,6 +140,13 @@ impl Primary {
         self.live()
             .iter()
             .map(|(id, l)| (id.clone(), l.capacity.clone()))
+            .collect()
+    }
+
+    pub fn loads(&self) -> HashMap<String, (Capacity, usize)> {
+        self.live()
+            .iter()
+            .map(|(id, l)| (id.clone(), (l.capacity.clone(), l.placing)))
             .collect()
     }
 
@@ -1380,31 +1389,88 @@ pub async fn create(
         &mut origin,
         vec![KeyValue::new("spawnbox.tenant", tenant.id.clone())],
     );
-    let persistent = req.persistent;
-    let template_key = app
-        .templates
-        .key(
-            Some(&tenant.id),
-            req.template.as_deref().unwrap_or(BASE_TEMPLATE),
-        )
-        .ok();
+    let asking = primary(app)
+        .ok()
+        .filter(|p| should_notify_autoscaler(req.persistent, p.persistent_anywhere))
+        .and_then(|p| p.autoscaler.get())
+        .and_then(|scaler| Some((scaler, Asking::of(app, &tenant, &req, headers, &body)?)));
     let placed = place_any(app, tenant, req, headers, body, origin, &span).await;
+    let mut refused = false;
     if let Err(error) = &placed {
         span.fail(error.message.clone());
-        if error.code == Code::NoCapacity {
+        refused = error.code == Code::NoCapacity;
+        if refused {
             crate::metrics::inc(
                 "spawnbox_fleet_create_refused_total",
                 vec![("reason", "no_capacity".into())],
             );
-            if let Ok(p) = primary(app)
-                && should_notify_autoscaler(persistent, p.persistent_anywhere)
-                && let Some(scaler) = p.autoscaler.get()
-            {
-                scaler.refused(template_key);
-            }
+        }
+    }
+    if let Some((scaler, asking)) = asking {
+        match refused.then(|| asking.want(app)).flatten() {
+            Some(want) => scaler.refused(asking.caller, want),
+            None => scaler.settled(&asking.caller),
         }
     }
     placed
+}
+
+struct Asking {
+    caller: Caller,
+    template: String,
+    isolation: Isolation,
+    vcpus: Option<u32>,
+    memory_mib: Option<u32>,
+    volumes: Vec<VolumeMount>,
+}
+
+impl Asking {
+    fn of(
+        app: &App,
+        tenant: &Tenant,
+        req: &CreateSandbox,
+        headers: &HeaderMap,
+        body: &Bytes,
+    ) -> Option<Self> {
+        let template = req.template.as_deref().unwrap_or(BASE_TEMPLATE);
+        Some(Self {
+            caller: Caller {
+                tenant: tenant.id.clone(),
+                key: crate::creates::key_of(headers).ok()?,
+                request: crate::creates::digest(body, &["tenant", "timeout_s"]).ok()?,
+            },
+            template: app.templates.key(Some(&tenant.id), template).ok()?,
+            isolation: tenant.isolation,
+            vcpus: req.vcpus,
+            memory_mib: req.memory_mib,
+            volumes: req.volumes.clone(),
+        })
+    }
+
+    fn want(&self, app: &App) -> Option<Want> {
+        let template = app.db.get_template(&self.template).ok().flatten()?;
+        let spec: TemplateSpec = serde_json::from_str(&template.spec).ok()?;
+        let made = crate::templates::limits(&spec.resources);
+        let vcpus = self
+            .vcpus
+            .map_or(made.vcpus, |v| u8::try_from(v).unwrap_or(u8::MAX));
+        let memory_mib = self.memory_mib.unwrap_or(made.memory_mib);
+        let need = app
+            .volumes
+            .resolve(&self.caller.tenant, &self.volumes)
+            .and_then(|refs| Need::of(app, &refs))
+            .ok();
+        Some(Want {
+            template: self.template.clone(),
+            build: Some(super::build_hash(&template.spec)),
+            vcpus,
+            memory_mib,
+            custom: vcpus != made.vcpus || memory_mib != made.memory_mib,
+            isolation: self.isolation,
+            backend: need.as_ref().and_then(|n| n.backend.clone()),
+            pinned: need.is_some_and(|n| n.is_simple() && !n.homes.is_empty()),
+        })
+    }
 }
 
 fn should_notify_autoscaler(persistent: bool, persistent_anywhere: bool) -> bool {
