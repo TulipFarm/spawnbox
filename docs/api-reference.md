@@ -46,10 +46,10 @@ after a short wait, with backoff.
 | `running` | The VM runs. | `paused`, `deleted`; `cold` (persistent) or `failed`/`deleted` (ephemeral) when the VM is lost |
 | `paused` | Memory and disk are saved in `<data-dir>/paused/<id>`, and the VM is stopped. | `running` at a resume; `deleted`; `cold` (persistent) or `failed` (ephemeral) if the files cannot be used |
 | `cold` | Persistent only. No VM and no saved memory. The start record (template build, env, secrets, network rules, volumes, services, ports) is kept. | `starting` at the next exec, new job, file, terminal, clone, preview or resume call; `deleted` |
-| `failed` | The sandbox could not start or lost its VM. It ends. | None |
+| `failed` | The sandbox could not start or lost its VM. It ends. | `deleted` when it is deleted |
 | `deleted` | The sandbox was deleted, expired or lost. It ends. | None |
 
-`failed` and `deleted` are final. These events show the changes:
+A `failed` or `deleted` sandbox never runs again. These events show the changes:
 
 | Change | Event | Reason |
 | --- | --- | --- |

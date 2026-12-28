@@ -467,6 +467,47 @@ def worker_restart(f):
     c.done(got["id"])
 
 
+def failed_delete(f, node):
+    def fail(name):
+        c = Case(f, name, "fc")
+        status, got = c.create()
+        check(f"{name}: create", status == 201 and got["node"] == node, (status, got))
+        sid = got["id"]
+        vm = sid.replace("_", "-")
+        f.worker.run(f"sudo pkill -9 -f -- '--id {vm}( |$)'")
+        until(f"{name}: the primary knows it failed", 60,
+              lambda: f.rows(f.primary, c.job) == [[sid, "failed"]])
+        return sid
+
+    def gone(name, sid):
+        for attempt in ("a delete", "a second delete"):
+            status, got = f.call("DELETE", f"/v1/sandboxes/{sid}")
+            check(f"{name}: {attempt} works", status == 204, (status, got))
+            status, got = f.call("GET", f"/v1/sandboxes/{sid}")
+            check(f"{name}: the sandbox is deleted after {attempt}", got.get("state") == "deleted", (status, got))
+        status, got = f.call("GET", f"/v1/sandboxes/{sid}/events?type=sandbox.killed")
+        check(f"{name}: one delete is recorded", status == 200 and len(got["events"]) == 1, (status, got))
+
+    def reports_again(name):
+        seen = f.node()["last_seen"]
+        until(f"{name}: the worker reports again", 60, lambda: f.node()["last_seen"] != seen)
+
+    near = fail("failed-worker-up")
+    gone("failed, worker up", near)
+    reports_again("failed, worker up")
+    status, got = f.call("GET", f"/v1/sandboxes/{near}")
+    check("failed, worker up: a later report does not undo it", got.get("state") == "deleted", (status, got))
+
+    far = fail("failed-worker-down")
+    f.worker.stop("sbx-fleet", "KILL")
+    gone("failed, worker down", far)
+    f.start_worker()
+    reports_again("failed, worker down")
+    f.ready()
+    status, got = f.call("GET", f"/v1/sandboxes/{far}")
+    check("failed, worker down: its return does not undo it", got.get("state") == "deleted", (status, got))
+
+
 def worker_down(f):
     c = Case(f, "worker-down", "fc")
     f.proxy("lose-once")
@@ -1162,7 +1203,7 @@ def main():
     p.add_argument("--worker-address", required=True, help="private IP address of the worker")
     p.add_argument("--bin", required=True, help="path of spawn-api on both hosts")
     p.add_argument("--old-worker-bin", help="path of an older spawn-api on the worker")
-    p.add_argument("--only", choices=["creates", "jobs", "terminals", "backups", "limits", "autoscale"], help="run only these checks")
+    p.add_argument("--only", choices=["creates", "failed", "jobs", "terminals", "backups", "limits", "autoscale"], help="run only these checks")
     p.add_argument("--artifacts", required=True, help="path of the artifacts on both hosts")
     p.add_argument("--ssh-config", help="ssh config file")
     p.add_argument("--port", type=int, default=28080, help="local port for the tunnel to the API")
@@ -1189,8 +1230,11 @@ def main():
             primary_crash(f, "primary-crash")
             primary_crash(f, "primary-crash-persistent", persistent=True, timeout_s=None)
             worker_restart(f)
+            failed_delete(f, node)
             worker_down(f)
             local_crash(f, node)
+        if args.only == "failed":
+            failed_delete(f, node)
         if args.only in (None, "jobs"):
             jobs(f, node)
         if args.only in (None, "terminals"):
