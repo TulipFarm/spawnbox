@@ -1088,7 +1088,11 @@ cancel a scale down, one change at a time. Refused creates are planned
 apart (`fleet/demand.rs`): the primary keeps each waiting create once,
 however often it retries, and a pure `plan()` places them, largest first,
 on ready hosts, then on workers on their way, then on new workers of the
-size the newest worker reported. The larger of the two answers wins. The
+size the newest worker reported. While creates wait, each check first asks
+the ready workers for their room (`/fleet/v1/capacity`), as a heartbeat can
+be older than the creates that filled a worker. A waiting create with a try
+under way is not placed, as that room may already include it. The larger of
+the two answers wins. The
 list is only in memory: after a restart it fills again from the retries,
 and the open `scale_requests` keep it from asking twice. Scale up makes a join token
 and runs the hook. Scale down drains the emptiest worker with

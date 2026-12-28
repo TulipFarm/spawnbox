@@ -1082,9 +1082,10 @@ def burst(f, flags, calls):
     check("autoscale: the worker takes two of five", len(served) == 2, served)
     until("autoscale: a burst asks for more workers", 30, lambda: asked() - before)
     first_after = round(time.monotonic() - began, 1)
-    until("autoscale: three waiting creates launch two workers in two checks", 20,
-          lambda: len(asked() - before) >= 2)
-    report["autoscale_burst"] = {"first_after_s": first_after, "both_after_s": round(time.monotonic() - began, 1)}
+    until("autoscale: three waiting creates launch two workers", 20, lambda: len(asked() - before) >= 2)
+    both_after = round(time.monotonic() - began, 1)
+    report["autoscale_burst"] = {"first_after_s": first_after, "both_after_s": both_after}
+    check("autoscale: both at once, not at the next check", both_after - first_after < 5, report["autoscale_burst"])
     time.sleep(12)
     first = asked() - before
     report["autoscale_burst"]["launched"] = len(first)

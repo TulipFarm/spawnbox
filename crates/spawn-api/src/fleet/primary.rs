@@ -1393,7 +1393,10 @@ pub async fn create(
         .ok()
         .filter(|p| should_notify_autoscaler(req.persistent, p.persistent_anywhere))
         .and_then(|p| p.autoscaler.get())
-        .and_then(|scaler| Some((scaler, Asking::of(app, &tenant, &req, headers, &body)?)));
+        .and_then(|scaler| {
+            let asking = Asking::of(app, &tenant, &req, headers, &body)?;
+            Some((scaler, scaler.attempt(&asking.caller), asking))
+        });
     let placed = place_any(app, tenant, req, headers, body, origin, &span).await;
     let mut refused = false;
     if let Err(error) = &placed {
@@ -1406,9 +1409,12 @@ pub async fn create(
             );
         }
     }
-    if let Some((scaler, asking)) = asking {
+    if let Some((scaler, attempt, asking)) = asking {
         match refused.then(|| asking.want(app)).flatten() {
-            Some(want) => scaler.refused(asking.caller, want),
+            Some(want) => {
+                drop(attempt);
+                scaler.refused(asking.caller, want);
+            }
             None => scaler.settled(&asking.caller),
         }
     }

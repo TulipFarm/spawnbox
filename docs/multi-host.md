@@ -808,10 +808,10 @@ retrying, as `Retry-After: 30` asks.
 - **Room that exists or is coming counts first.** That is free room on
   ready hosts that have the template or are building it, workers that are
   starting or getting ready, and `scale_up` requests made in the last 10
-  minutes. The primary asks only for the workers that the rest need. A
-  worker reports its room every 5 seconds, so just after creates filled one,
-  the first request can be too small. The next check, 10 seconds later, asks
-  for the rest.
+  minutes. The primary asks only for the workers that the rest need. While
+  creates wait, it first asks each ready worker for its room right now. A
+  worker that does not answer within 2 seconds, or is too old to know the
+  question, counts with its last report, up to 5 seconds old.
 - **The size of a new worker** is taken from the newest worker that ever
   sent a report, even if it was removed since. Before the first worker
   reports, the size is not known, so the primary asks for one worker and
