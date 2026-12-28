@@ -3,8 +3,10 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{self, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +14,7 @@ use sha2::{Digest, Sha256};
 use spawn_egress::Attached;
 use spawn_node::firecracker::{IoEngine, Limits};
 use spawn_node::{Backend, Build, HOT_FILE, KERNEL, Log, Node, Recipe, Slot};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::db::{self, Db, build_state};
 use crate::egress::Network;
@@ -41,7 +43,7 @@ const CACHE_GRACE_MS: i64 = 10 * 60 * 1000;
 const FRESH_SNAPSHOT: Duration = Duration::from_secs(60);
 const CLAIM_STALE: Duration = Duration::from_secs(180);
 const CLAIM_REFRESH: Duration = Duration::from_secs(30);
-const CLAIM_POLL: Duration = Duration::from_secs(5);
+const CLAIM_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5_000 });
 static CLAIMS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 pub const REBUILD_WAIT: Duration = Duration::from_secs(60);
 pub const REBUILD_RETRY: Duration = Duration::from_secs(5 * 60);
@@ -53,6 +55,13 @@ pub fn without_expiry(spec: &str) -> String {
         .filter(|s| s.expire_unused_s != 0)
         .and_then(|s| serde_json::to_string(&s.without_expiry()).ok())
         .unwrap_or_else(|| spec.to_owned())
+}
+
+type Place = Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
+
+enum Turn {
+    Go(Option<ClaimGuard>),
+    Held { template: String, key: String },
 }
 
 struct ClaimGuard {
@@ -238,7 +247,7 @@ pub struct Templates {
     compat: String,
     extra: Vec<u8>,
     defaults: Resources,
-    builds: Semaphore,
+    builds: Arc<Semaphore>,
     current: Mutex<HashMap<String, Arc<ReadyBuild>>>,
     kept: Mutex<HashMap<String, Arc<ReadyBuild>>>,
     closing: AtomicBool,
@@ -361,7 +370,7 @@ impl Templates {
             compat,
             extra,
             defaults,
-            builds: Semaphore::new(max_builds),
+            builds: Arc::new(Semaphore::new(max_builds)),
             current: Mutex::new(HashMap::new()),
             kept: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
@@ -1358,18 +1367,54 @@ impl Templates {
     }
 
     fn queue(self: &Arc<Self>, id: String) {
+        let place = self.place();
         let this = Arc::clone(self);
-        tokio::spawn(async move { this.run(id).await });
+        tokio::spawn(async move { this.run_from(id, place).await });
+    }
+
+    fn place(&self) -> Place {
+        let mut permit = Box::pin(Arc::clone(&self.builds).acquire_owned());
+        match permit
+            .as_mut()
+            .poll(&mut task::Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(permit) => Box::pin(std::future::ready(permit)),
+            Poll::Pending => permit,
+        }
     }
 
     async fn run(self: Arc<Self>, id: String) {
-        let claim = self.wait_turn(&id).await;
-        let Ok(permit) = self.builds.acquire().await else {
+        let place = self.place();
+        self.run_from(id, place).await;
+    }
+
+    async fn run_from(self: Arc<Self>, id: String, place: Place) {
+        let Ok(permit) = place.await else {
             return;
         };
-        let result = self.try_run(&id, claim.as_ref()).await;
+        let mut permit = Some(permit);
+        let mut waited = false;
+        let claim = loop {
+            let (template, key) = match self.turn(&id).await {
+                Turn::Go(claim) => break claim,
+                Turn::Held { template, key } => (template, key),
+            };
+            drop(permit.take());
+            if !waited {
+                eprintln!("template {template:?} ({id}) is being built on another host; waiting");
+                waited = true;
+            }
+            tokio::time::sleep(CLAIM_POLL).await;
+            tokio::select! {
+                () = self.stored(&key) => break None,
+                next = self.place() => match next {
+                    Ok(next) => permit = Some(next),
+                    Err(_) => return,
+                },
+            }
+        };
+        let result = self.try_run(&id, claim.as_ref(), permit).await;
         drop(claim);
-        drop(permit);
         let Err(error) = result else {
             if self.store.is_some() {
                 let this = Arc::clone(&self);
@@ -1392,46 +1437,49 @@ impl Templates {
         }
     }
 
-    async fn wait_turn(&self, id: &str) -> Option<ClaimGuard> {
-        let store = self.store.as_ref()?;
-        let mut waited = false;
-        loop {
-            let build = self.db.get_build(id).ok()??;
-            if build.state != build_state::QUEUED || self.closing.load(Ordering::SeqCst) {
-                return None;
-            }
-            let (spec, _, key) = self.inputs_of(&build).ok()?;
-            if spec.snapshot.is_some() {
-                return None;
-            }
-            if store.has(&key).await.unwrap_or(false) {
-                return None;
-            }
-            match store.claim(&key, CLAIM_STALE).await {
-                Ok(store::Claim::Mine) => return Some(ClaimGuard::new(Arc::clone(store), key)),
-                Ok(store::Claim::Held) => {
-                    if !waited {
-                        eprintln!(
-                            "template {:?} ({id}) is being built on another host; waiting",
-                            build.template
-                        );
-                        waited = true;
-                    }
-                }
-                Ok(store::Claim::Unsupported) => {
-                    if !CLAIMS_UNSUPPORTED.swap(true, Ordering::SeqCst) {
-                        eprintln!(
-                            "warning: the build store has no create-only writes; hosts may build the same template at once"
-                        );
-                    }
-                    return None;
-                }
-                Err(error) => {
-                    eprintln!("build {id}: claim in the build store: {error:#}");
-                    return None;
-                }
-            }
+    async fn stored(&self, key: &str) {
+        let Some(store) = &self.store else {
+            return std::future::pending().await;
+        };
+        while !store.has(key).await.unwrap_or(false) {
             tokio::time::sleep(CLAIM_POLL).await;
+        }
+    }
+
+    async fn turn(&self, id: &str) -> Turn {
+        let Some(store) = &self.store else {
+            return Turn::Go(None);
+        };
+        let Ok(Some(build)) = self.db.get_build(id) else {
+            return Turn::Go(None);
+        };
+        if build.state != build_state::QUEUED || self.closing.load(Ordering::SeqCst) {
+            return Turn::Go(None);
+        }
+        let Ok((spec, _, key)) = self.inputs_of(&build) else {
+            return Turn::Go(None);
+        };
+        if spec.snapshot.is_some() || store.has(&key).await.unwrap_or(false) {
+            return Turn::Go(None);
+        }
+        match store.claim(&key, CLAIM_STALE).await {
+            Ok(store::Claim::Mine) => Turn::Go(Some(ClaimGuard::new(Arc::clone(store), key))),
+            Ok(store::Claim::Held) => Turn::Held {
+                template: build.template,
+                key,
+            },
+            Ok(store::Claim::Unsupported) => {
+                if !CLAIMS_UNSUPPORTED.swap(true, Ordering::SeqCst) {
+                    eprintln!(
+                        "warning: the build store has no create-only writes; hosts may build the same template at once"
+                    );
+                }
+                Turn::Go(None)
+            }
+            Err(error) => {
+                eprintln!("build {id}: claim in the build store: {error:#}");
+                Turn::Go(None)
+            }
         }
     }
 
@@ -1460,7 +1508,12 @@ impl Templates {
             .is_ok_and(|used| used >= self.cache_bytes)
     }
 
-    async fn try_run(&self, id: &str, claim: Option<&ClaimGuard>) -> Result<()> {
+    async fn try_run(
+        &self,
+        id: &str,
+        claim: Option<&ClaimGuard>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<()> {
         let Some(mut build) = self.db.get_build(id)? else {
             return Ok(());
         };
@@ -1525,6 +1578,10 @@ impl Templates {
             remove_all_but_log(&dir);
             bail!("the snapshot was saved on another host and the build store does not have it");
         }
+        let _permit = match permit {
+            Some(permit) => permit,
+            None => self.place().await?,
+        };
         let index = self.slots.take().await;
         let wanted = match self.wanted(&build) {
             Ok(wanted) => wanted,
@@ -2412,7 +2469,7 @@ mod tests {
             compat: "c".into(),
             extra: Vec::new(),
             defaults: Resources::default(),
-            builds: Semaphore::new(1),
+            builds: Arc::new(Semaphore::new(1)),
             current: Mutex::new(HashMap::new()),
             kept: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
@@ -2489,6 +2546,104 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(templates.db.start_running(id, 1).unwrap());
+    }
+
+    async fn with_store(name: &str) -> (Arc<Templates>, Arc<BuildStore>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("spawnbox-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut templates = templates(Db::memory().unwrap(), &dir).await;
+        std::fs::create_dir_all(&templates.dir).unwrap();
+        let url = format!("file://{}", dir.join("store").display());
+        let store = Arc::new(BuildStore::open(&url).unwrap());
+        Arc::get_mut(&mut templates).unwrap().store = Some(Arc::clone(&store));
+        (templates, store, dir)
+    }
+
+    fn queued(templates: &Arc<Templates>, name: &str) -> (String, String) {
+        let json = format!(r#"{{"name":"{name}"}}"#);
+        templates.db.put_template(name, &json, now_ms()).unwrap();
+        let build = templates.new_build(name, &json).unwrap();
+        let key = templates.inputs_of(&build).unwrap().2;
+        templates.queue(build.id.clone());
+        (build.id, key)
+    }
+
+    fn state_of(templates: &Templates, id: &str) -> String {
+        templates.db.get_build(id).unwrap().unwrap().state
+    }
+
+    async fn reaches(templates: &Templates, id: &str, state: &str) {
+        for _ in 0..500 {
+            if state_of(templates, id) == state {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{id} is {}, not {state}", state_of(templates, id));
+    }
+
+    #[tokio::test]
+    async fn claims_a_build_only_when_it_can_start() {
+        let (templates, store, dir) = with_store("claim-late").await;
+        let busy = templates.builds.acquire().await.unwrap();
+        let (_, key) = queued(&templates, "waiting");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            store.claim(&key, CLAIM_STALE).await.unwrap(),
+            store::Claim::Mine
+        );
+        drop(busy);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_build_store_keeps_the_order_of_the_queue() {
+        let (templates, _, dir) = with_store("queue-order").await;
+        let busy = templates.builds.acquire().await.unwrap();
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            ids.push(queued(&templates, &format!("t{i}")).0);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(busy);
+        for id in &ids {
+            reaches(&templates, id, build_state::FAILED).await;
+        }
+        let ends: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let build = templates.db.get_build(id).unwrap().unwrap();
+                (build.started_at, build.finished_at)
+            })
+            .collect();
+        assert!(ends.is_sorted(), "{ends:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_build_on_another_host_holds_no_slot_and_skips_the_queue_when_stored() {
+        let (templates, store, dir) = with_store("claim-held").await;
+        let busy = templates.builds.acquire().await.unwrap();
+        let (held, key) = queued(&templates, "held");
+        assert_eq!(
+            store.claim(&key, CLAIM_STALE).await.unwrap(),
+            store::Claim::Mine
+        );
+        drop(busy);
+        let (other, _) = queued(&templates, "other");
+        reaches(&templates, &other, build_state::FAILED).await;
+        assert_eq!(state_of(&templates, &held), build_state::QUEUED);
+
+        let busy = templates.builds.acquire().await.unwrap();
+        let manifests = dir.join("store").join("builds");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(manifests.join(format!("{key}.json")), b"broken").unwrap();
+        reaches(&templates, &held, build_state::BUILDING).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(state_of(&templates, &held), build_state::BUILDING);
+        drop(busy);
+        reaches(&templates, &held, build_state::FAILED).await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
