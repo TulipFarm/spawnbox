@@ -63,6 +63,10 @@ for try in \$(seq 20); do
   if curl -fsSL https://raw.githubusercontent.com/TulipFarm/spawnbox/main/install.sh -o "\$installer" && ${SPAWNBOX_VERSION:+SPAWNBOX_VERSION="$SPAWNBOX_VERSION" }sh "\$installer"; then
     break
   fi
+  if systemctl is-enabled --quiet spawnbox; then
+    echo "Spawnbox is installed; systemd keeps starting it until it joins"
+    break
+  fi
   [ "\$try" -lt 20 ] || exit 1
   sleep 60
 done

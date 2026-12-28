@@ -670,6 +670,9 @@ How it decides:
 - [`aws-hook.sh`](deploy/aws/terraform/aws-hook.sh): the hook. A new
   worker installs Spawnbox with the
   [install command](#step-4-install-spawnbox) and joins with its token.
+  If the install fails, the worker tries again each minute. If the
+  install is complete but the worker cannot join yet, the worker does not
+  install again: systemd starts the service until it joins.
 
 1. Make the parts. Use private subnets in the VPC of the primary:
 
@@ -699,6 +702,11 @@ To change new workers, add these to `/etc/spawnbox/aws-hook.env`:
 - `SPAWNBOX_WORKER_ARGS`: more flags for each worker. The Terraform
   variable `worker_args` defaults to `"--self-fence --fence-after-s 60"`
   so unreachable workers stop serving on their own.
+  Add `--build-store s3://bucket/prefix` so that a new worker downloads
+  template builds and does not build each one. Then the launch template
+  must have an instance profile that can use the bucket, and the primary
+  must have `iam:PassRole` for its role. The
+  Terraform files do not make these.
 - `SPAWNBOX_BOOTSTRAP_MODE`: `install` (default) downloads and runs
   `install.sh` on boot; `preinstalled` starts the `spawnbox` service
   already baked into `ami_id` for faster joins and no GitHub dependency.
