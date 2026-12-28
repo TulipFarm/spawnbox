@@ -2176,7 +2176,7 @@ fn build_view(build: &db::Build, log: Option<String>) -> BuildView {
     }
 }
 
-fn limits(resources: &Resources) -> Limits {
+pub fn limits(resources: &Resources) -> Limits {
     Limits {
         vcpus: resources
             .vcpus

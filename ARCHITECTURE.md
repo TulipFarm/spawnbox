@@ -1084,10 +1084,16 @@ sequenceDiagram
 (`fleet/autoscale.rs`) checks every 10 s. Load is the larger of used
 slots and used memory over the primary and ready, undrained workers. A
 pure `decide()` turns the load trend into wait, scale up, scale down or
-cancel a scale down, one change at a time. Scale up makes a join token
+cancel a scale down, one change at a time. Refused creates are planned
+apart (`fleet/demand.rs`): the primary keeps each waiting create once,
+however often it retries, and a pure `plan()` places them, largest first,
+on ready hosts, then on workers on their way, then on new workers of the
+size the newest worker reported. The larger of the two answers wins. The
+list is only in memory: after a restart it fills again from the retries,
+and the open `scale_requests` keep it from asking twice. Scale up makes a join token
 and runs the hook. Scale down drains the emptiest worker with
 migration, and runs the hook and removes the node only when it has no
-sandboxes or volumes. A new worker holds further changes until it has a
+sandboxes or volumes. A new worker holds changes for load until it has a
 ready build of the refused template: up to 10 minutes without a first
 heartbeat, and up to 30 minutes while its heartbeats (`capacity.building`)
 say it builds that template. Refused templates go first in the worker's

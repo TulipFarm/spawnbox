@@ -609,8 +609,10 @@ How it decides:
 - The load is the largest of the used slots, the used memory and the
   reserved memory, for the primary and the ready workers that are not
   drained. A host that is short of memory counts as full.
-- If a create gets `503 no_capacity`, the primary asks for one more
-  worker at once. It does not wait for `--autoscale-up-after-s`.
+- If creates get `503 no_capacity`, the primary asks at once for as many
+  workers as those creates need. It does not wait for
+  `--autoscale-up-after-s`. See
+  [How a burst is counted](#how-a-burst-is-counted).
   Persistent sandboxes only trigger scale-up when
   `--persistent-placement any` is enabled; with the default `primary`,
   a worker cannot host them.
@@ -619,7 +621,7 @@ How it decides:
   (`scale_up`).
 - After a new worker joins, it still needs time to start and to build
   templates before it can host sandboxes. Until then, the autoscaler does
-  not ask for another worker:
+  not ask for another worker because of the load, and does not retire one:
   - A worker that has not sent its first report holds decisions for up to
     10 minutes.
   - While the worker builds the template that was refused, it holds
@@ -628,8 +630,9 @@ How it decides:
     `--autoscale-worker-warmup-s` (default `180`).
 
   The hold ends as soon as the worker has a ready build of the template
-  that was refused, or goes down after its first report. If you need many
-  workers at once, raise `--autoscale-min-workers`.
+  that was refused, or goes down after its first report. Refused creates
+  do not wait for the hold: a new worker counts as room for them, so the
+  primary asks only for what does not fit on it.
 - New workers build the templates that were refused in the last 15 minutes
   first.
 - If there are fewer workers than `--autoscale-min-workers`, the primary
@@ -643,7 +646,7 @@ How it decides:
   [retires](#retire-a-worker-safely) the worker with the fewest
   sandboxes. When it is `ready_to_terminate`, the primary calls the hook
   to stop the machine (`scale_down`), then removes the worker.
-- Otherwise it asks for one worker at a time, and it never goes above
+- For load it asks for one worker at a time, and it never goes above
   `--autoscale-max-workers`. Retiring workers do not count. If the load
   goes up while a worker retires, the primary asks for a new worker.
 - A new worker must join within 30 minutes. If none does, the primary
@@ -789,4 +792,32 @@ curl -s -H "$A" http://127.0.0.1:8080/v1/nodes/autoscale
 
 The events `autoscale.requested`, `autoscale.done`, `autoscale.failed`,
 `node.retiring` and `node.retired` show each request and retirement.
+
+#### How a burst is counted
+
+The primary keeps a list, in memory, of the creates it refused for lack of
+room. A create leaves the list when it succeeds, when it fails for another
+reason, or 90 seconds after its last refusal. Clients must therefore keep
+retrying, as `Retry-After: 30` asks.
+
+- **A retry is not a second create.** Creates are told apart by tenant and
+  `Idempotency-Key`. Without a key, the request body is used, except
+  `timeout_s`. Two creates with the same body and no key count as one, so
+  send a key, or give each create its own label. A client that sends a new
+  key with the same body on each retry also counts once.
+- **Room that exists or is coming counts first.** That is free room on
+  ready hosts that have the template or are building it, workers that are
+  starting or getting ready, and `scale_up` requests made in the last 10
+  minutes. The primary asks only for the workers that the rest need. A
+  worker reports its room every 5 seconds, so just after creates filled one,
+  the first request can be too small. The next check, 10 seconds later, asks
+  for the rest.
+- **The size of a new worker** is taken from the newest worker that ever
+  sent a report, even if it was removed since. Before the first worker
+  reports, the size is not known, so the primary asks for one worker and
+  plans the rest when it reports.
+- **Some creates do not count:** those that no new worker could host
+  (too large, another backend, or volumes that live on one host), and those
+  above the tenant's quotas.
+- While a create that counts is waiting, no worker is retired.
 

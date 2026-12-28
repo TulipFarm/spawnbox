@@ -3044,6 +3044,20 @@ impl Db {
         stmt.query_map((), node_from_row)?.collect()
     }
 
+    pub fn newest_worker_report(&self) -> Result<Option<NodeRow>> {
+        self.conn()
+            .query_row(
+                &format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes
+                     WHERE kind = 'worker' AND report IS NOT NULL
+                     ORDER BY created_at DESC, id LIMIT 1"
+                ),
+                (),
+                node_from_row,
+            )
+            .optional()
+    }
+
     pub fn node_seen(&self, seen: &NodeRow) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE nodes SET url = ?2, boot = ?3, seq = ?4, report = ?5, last_seen = ?6,

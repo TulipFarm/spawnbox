@@ -1045,12 +1045,73 @@ def limits(f, node):
     near()
 
 
+def burst(f, flags, calls):
+    memory = f.node()["capacity"]["memory_limit_mib"] * 2 // 5
+    status, got = f.call("POST", "/v1/templates", {
+        "name": "big", "setup": ["true"], "resources": {"vcpus": 1, "memory_mib": memory, "disk_gib": 1}})
+    check("autoscale: make a template two of which fill a worker", status == 202, (status, got))
+    build = f"/v1/templates/big/builds/{got['build']['id']}"
+    until("autoscale: the primary builds that too", 400, lambda: f.call("GET", build)[1]["state"] == "ready")
+    until("autoscale: so does the worker", 400, lambda: any(
+        t["key"].endswith("big") for t in f.node()["capacity"]["templates"]))
+    waiting = {f"burst-{i}" for i in range(5)}
+    served = {}
+    turn = 0
+
+    def attempt(job):
+        return job, *f.call("POST", "/v1/sandboxes", {
+            "tenant": "fc", "template": "big", "labels": {"job": job}, "timeout_s": 1800 - turn})
+
+    def attempts():
+        nonlocal turn
+        turn += 1
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            for job, status, got in pool.map(attempt, sorted(waiting)):
+                check(f"autoscale: {job} is served or refused", status == 201 or code(got) == "no_capacity",
+                      (status, got))
+                if status == 201:
+                    waiting.discard(job)
+                    served[job] = got["id"]
+
+    def asked():
+        return {call[1] for call in calls() if call[0] == "scale_up"}
+
+    before = asked()
+    began = time.monotonic()
+    attempts()
+    check("autoscale: the worker takes two of five", len(served) == 2, served)
+    until("autoscale: a burst asks for more workers", 30, lambda: asked() - before)
+    first_after = round(time.monotonic() - began, 1)
+    until("autoscale: three waiting creates launch two workers in two checks", 20,
+          lambda: len(asked() - before) >= 2)
+    report["autoscale_burst"] = {"first_after_s": first_after, "both_after_s": round(time.monotonic() - began, 1)}
+    time.sleep(12)
+    first = asked() - before
+    report["autoscale_burst"]["launched"] = len(first)
+    check("autoscale: they launch no third", len(first) == 2, first)
+    for _ in range(4):
+        time.sleep(10)
+        attempts()
+    check("autoscale: retries with another timeout_s launch no more", asked() - before == first, asked())
+    f.primary.stop("sbx-fleet", signal="KILL")
+    f.start_primary(*flags)
+    for _ in range(6):
+        attempts()
+        time.sleep(10)
+    f.ready()
+    check("autoscale: a restart in the burst launches no more", asked() - before == first, asked())
+    report["autoscale_burst"]["served"] = len(served)
+    for sid in served.values():
+        status, got = f.call("DELETE", f"/v1/sandboxes/{sid}")
+        check("delete", status == 204, (status, got))
+
+
 def autoscale(f):
     log = "/var/tmp/spawnbox-fleet-scale.log"
     hook = "/var/tmp/spawnbox-fleet-hook.sh"
     f.primary.run(f"sudo rm -f {log} {hook} && sudo tee {hook} >/dev/null && sudo chmod 755 {hook}", stdin=HOOK)
-    f.up_primary(f.args.bin, "--autoscale-hook", hook, "--autoscale-max-workers", "4",
-                 "--autoscale-worker-warmup-s", "30")
+    flags = ["--autoscale-hook", hook, "--autoscale-max-workers", "4", "--autoscale-worker-warmup-s", "30"]
+    f.up_primary(f.args.bin, *flags)
     status, got = f.call("POST", "/v1/tenants", {"id": "fc", "isolation": "microvm-only"})
     check("autoscale: make the microvm-only tenant", status == 201, (status, got))
     status, got = f.call("POST", "/v1/templates", {"name": "slow", "setup": ["sleep 120"]})
@@ -1087,6 +1148,7 @@ def autoscale(f):
     report["autoscale_calls"] = ran
     check("autoscale: one refused create launches one worker", len(ran) == 1, ran)
     c.done(got["id"])
+    burst(f, flags, calls)
     f.clean()
     f.primary.run(f"sudo rm -f {log} {hook}")
 
