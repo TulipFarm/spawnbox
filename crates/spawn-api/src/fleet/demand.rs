@@ -50,6 +50,7 @@ pub struct Entry {
     want: Want,
     first: i64,
     distrust: bool,
+    trying: bool,
 }
 
 #[derive(Debug)]
@@ -65,7 +66,7 @@ struct Held {
 }
 
 #[derive(Debug, Default)]
-pub struct Demand(HashMap<Slot, Held>);
+pub struct Demand(HashMap<Slot, Held>, HashMap<Slot, usize>);
 
 impl Demand {
     pub fn refused(&mut self, caller: Caller, want: Want, now: i64) {
@@ -113,8 +114,26 @@ impl Demand {
         }
     }
 
+    pub fn began(&mut self, caller: &Caller) {
+        *self.1.entry(caller.slot()).or_default() += 1;
+    }
+
+    pub fn ended(&mut self, caller: &Caller) {
+        let slot = caller.slot();
+        if let Some(tries) = self.1.get_mut(&slot) {
+            *tries -= 1;
+            if *tries == 0 {
+                self.1.remove(&slot);
+            }
+        }
+    }
+
     pub fn settled(&mut self, caller: &Caller) {
         self.0.remove(&caller.slot());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub fn entries(&mut self, now: i64) -> Vec<Entry> {
@@ -127,6 +146,7 @@ impl Demand {
                 want: h.want.clone(),
                 first: h.first,
                 distrust: h.misses >= MAX_MISSES,
+                trying: self.1.contains_key(slot),
             })
             .collect()
     }
@@ -251,6 +271,8 @@ pub fn plan(
                 .as_ref()
                 .is_none_or(|room| room.fits(&e.want, false).is_some())
     });
+    let trying = entries.iter().filter(|e| e.trying).count();
+    entries.retain(|e| !e.trying);
     entries.sort_by_key(|e| (Reverse((e.want.memory_mib, e.want.vcpus)), e.first));
     let mut used: HashMap<String, Option<(Quotas, Usage)>> = HashMap::new();
     entries.retain(|e| {
@@ -270,7 +292,7 @@ pub fn plan(
     });
     rooms.sort_by_key(|room| room.any);
     let mut found = Plan {
-        waiting: entries.len(),
+        waiting: entries.len() + trying,
         ..Plan::default()
     };
     let mut new: Vec<Room> = Vec::new();
@@ -430,6 +452,39 @@ mod tests {
         }
         assert_eq!(launches(&mut demand, vec![], 0), 2);
         assert_eq!(launches(&mut demand, vec![size().room()], 0), 1);
+    }
+
+    #[test]
+    fn a_retry_under_way_is_not_counted_on_top_of_the_room_it_takes() {
+        let mut demand = burst(1);
+        let retry = caller("k0", "r0");
+        demand.began(&retry);
+        let got = plan(demand.entries(1), vec![full()], Some(&size()), 4, open);
+        assert_eq!((got.launch, got.waiting, got.unplaced), (0, 1, 0));
+        demand.ended(&retry);
+        demand.refused(retry, want(2048), 2);
+        assert_eq!(launches(&mut demand, vec![full()], 2), 1);
+    }
+
+    #[test]
+    fn a_create_counts_again_only_when_no_try_of_it_is_under_way() {
+        let mut demand = burst(1);
+        let retry = caller("k0", "r0");
+        demand.began(&retry);
+        demand.began(&retry);
+        demand.ended(&retry);
+        assert_eq!(launches(&mut demand, vec![full()], 1), 0);
+        demand.ended(&retry);
+        assert_eq!(launches(&mut demand, vec![full()], 1), 1);
+    }
+
+    #[test]
+    fn a_try_under_way_hides_no_other_create() {
+        let mut demand = burst(4);
+        demand.began(&caller("k0", "r0"));
+        demand.began(&caller("new", "r9"));
+        let got = plan(demand.entries(1), vec![full()], Some(&size()), 4, open);
+        assert_eq!((got.launch, got.waiting, got.unplaced), (1, 4, 3));
     }
 
     #[test]

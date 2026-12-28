@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 
 use super::demand::{self, Caller, Demand, Plan, Room, Size, Want};
+use super::forward;
 use super::primary::{self, Primary};
 use super::{Capacity, hex, local_capacity};
 use crate::db::{NodeRow, ScaleRequest, node_kind, node_state, retire_origin, retire_state};
@@ -23,6 +24,8 @@ use crate::runtime::now_ms;
 use crate::server::{App, AppState};
 
 const TICK: Duration = Duration::from_secs(10);
+const TICK_GAP: Duration = Duration::from_millis(250);
+const ASK_TIMEOUT: Duration = Duration::from_secs(2);
 const JOIN_TTL_MS: i64 = 30 * 60_000;
 const RETRY_MS: i64 = 5 * 60_000;
 const GONE_AFTER_MS: i64 = 10 * 60_000;
@@ -284,8 +287,20 @@ impl Autoscaler {
         self.wake.notify_one();
     }
 
+    pub fn attempt(self: &Arc<Self>, caller: &Caller) -> Attempt {
+        self.demand().began(caller);
+        Attempt {
+            scaler: Arc::clone(self),
+            caller: caller.clone(),
+        }
+    }
+
     pub fn settled(&self, caller: &Caller) {
-        self.demand().settled(caller);
+        let mut demand = self.demand();
+        demand.settled(caller);
+        if !demand.is_empty() {
+            self.wake.notify_one();
+        }
     }
 
     pub fn recently_refused(&self, now: i64) -> HashSet<String> {
@@ -307,6 +322,17 @@ impl Autoscaler {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+}
+
+pub struct Attempt {
+    scaler: Arc<Autoscaler>,
+    caller: Caller,
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.scaler.demand().ended(&self.caller);
     }
 }
 
@@ -434,8 +460,26 @@ pub fn start(app: AppState, settings: Settings) -> Result<tokio::task::JoinHandl
             if let Err(error) = tick(&app, &scaler, &mut memory).await {
                 eprintln!("autoscale: {error:#}");
             }
+            tokio::time::sleep(TICK_GAP).await;
         }
     }))
+}
+
+async fn room_now(p: &Primary, workers: &[&NodeRow]) -> HashMap<String, (Capacity, usize)> {
+    let asked = workers.iter().filter_map(|node| {
+        let tls = p.client(&node.id).ok()?;
+        Some(async move {
+            let body = json!({});
+            let call = forward::call(tls, &node.url, "/fleet/v1/capacity", None, &body);
+            let capacity: Capacity = tokio::time::timeout(ASK_TIMEOUT, call).await.ok()?.ok()?;
+            Some((node.id.clone(), (capacity, 0)))
+        })
+    });
+    futures_util::future::join_all(asked)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Result<()> {
@@ -565,7 +609,11 @@ async fn tick(app: &AppState, scaler: &Autoscaler, memory: &mut Memory) -> Resul
         .and_then(reported)
         .as_ref()
         .and_then(Size::of);
-    let mut rooms = memory.worker_rooms(s, &workers, &p.loads(), size.as_ref(), asked, now);
+    let mut loads = p.loads();
+    if !scaler.demand().is_empty() {
+        loads.extend(room_now(p, &active).await);
+    }
+    let mut rooms = memory.worker_rooms(s, &workers, &loads, size.as_ref(), asked, now);
     rooms.push(memory.room("", &local_capacity(app), 0, true, now));
     let entries = scaler.demand().entries(now);
     let spare = s.max_workers.saturating_sub(fleet.total);

@@ -21,9 +21,9 @@ use super::forward::Failure;
 use super::migrate;
 use super::pki::{self, Identity, Peer};
 use super::{
-    ColdStart, Config, ConfigRequest, EgressCa, EventBatch, EventReply, HEARTBEAT_EVERY, Heartbeat,
-    HeartbeatReply, JoinReply, JoinRequest, NODE_HEADER, REPORT_ENDED_MS, ROUTE_HEADER, SELF_NODE,
-    SecretPush, SyncReply, UsageBatch, local_capacity, unhex,
+    Capacity, ColdStart, Config, ConfigRequest, EgressCa, EventBatch, EventReply, HEARTBEAT_EVERY,
+    Heartbeat, HeartbeatReply, JoinReply, JoinRequest, NODE_HEADER, REPORT_ENDED_MS, ROUTE_HEADER,
+    SELF_NODE, SecretPush, SyncReply, UsageBatch, local_capacity, unhex,
 };
 use crate::creates;
 use crate::db;
@@ -410,6 +410,7 @@ pub fn router(app: AppState) -> Router {
     let fallback_app = Arc::clone(&app);
     Router::new()
         .route("/fleet/v1/sync", post(sync_now))
+        .route("/fleet/v1/capacity", post(capacity_here))
         .route("/fleet/v1/secrets", post(take_secrets))
         .route("/fleet/v1/creates", post(created_here))
         .route("/fleet/v1/cold-start", post(cold_start_here))
@@ -474,6 +475,10 @@ async fn sync_now(State(app): State<AppState>) -> Response {
         Ok(config_version) => Json(SyncReply { config_version }).into_response(),
         Err(error) => error.into_response(),
     }
+}
+
+async fn capacity_here(State(app): State<AppState>) -> Json<Capacity> {
+    Json(local_capacity(&app))
 }
 
 async fn created_here(
